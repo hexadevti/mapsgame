@@ -1,0 +1,113 @@
+{
+ "asphalt_02": {
+  "dims_mm": [
+   3000.000238418579,
+   3000
+  ],
+  "name": "Asphalt 02",
+  "authors": [
+   "Rob Tuytel"
+  ],
+  "url": "https://polyhaven.com/a/asphalt_02"
+ },
+ "concrete_tiles": {
+  "dims_mm": [
+   1850.0001430511475,
+   1850.0001430511475
+  ],
+  "name": "Concrete Tiles",
+  "authors": [
+   "Dimitrios Savva"
+  ],
+  "url": "https://polyhaven.com/a/concrete_tiles"
+ },
+ "painted_plaster_wall": {
+  "dims_mm": [
+   2000,
+   2000
+  ],
+  "name": "Painted Plaster Wall",
+  "authors": [
+   "Amal Kumar"
+  ],
+  "url": "https://polyhaven.com/a/painted_plaster_wall"
+ },
+ "red_brick": {
+  "dims_mm": [
+   1399.999976158142,
+   1399.999976158142
+  ],
+  "name": "Red Brick",
+  "authors": [
+   "Rob Tuytel"
+  ],
+  "url": "https://polyhaven.com/a/red_brick"
+ },
+ "rectangular_facade_tiles": {
+  "dims_mm": [
+   2000,
+   2000
+  ],
+  "name": "Rectangular Facade Tiles",
+  "authors": [
+   "Charlotte Baglioni"
+  ],
+  "url": "https://polyhaven.com/a/rectangular_facade_tiles"
+ },
+ "concrete_wall_008": {
+  "dims_mm": [
+   2710.0000381469727,
+   2710.0000381469727
+  ],
+  "name": "Concrete Wall 008",
+  "authors": [
+   "Dario Barresi",
+   "Charlotte Baglioni"
+  ],
+  "url": "https://polyhaven.com/a/concrete_wall_008"
+ },
+ "concrete_tile_facade": {
+  "dims_mm": [
+   2089.9999141693115,
+   2089.9999141693115
+  ],
+  "name": "Concrete Tile Facade",
+  "authors": [
+   "Charlotte Baglioni"
+  ],
+  "url": "https://polyhaven.com/a/concrete_tile_facade"
+ },
+ "clay_roof_tiles_02": {
+  "dims_mm": [
+   2500,
+   2500
+  ],
+  "name": "Clay Roof Tiles 02",
+  "authors": [
+   "Amal Kumar"
+  ],
+  "url": "https://polyhaven.com/a/clay_roof_tiles_02"
+ },
+ "rough_concrete": {
+  "dims_mm": [
+   1230.0000190734863,
+   1230.0000190734863
+  ],
+  "name": "Rough Concrete",
+  "authors": [
+   "Dimitrios Savva"
+  ],
+  "url": "https://polyhaven.com/a/rough_concrete"
+ },
+ "bark_brown_02": {
+  "dims_mm": [
+   999.9990463256836,
+   999.998927116394
+  ],
+  "name": "Bark Brown 02",
+  "authors": [
+   "Rob Tuytel"
+  ],
+  "url": "https://polyhaven.com/a/bark_brown_02"
+ }
+}

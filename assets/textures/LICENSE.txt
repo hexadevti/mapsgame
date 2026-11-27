@@ -1,0 +1,2 @@
+Texturas de https://polyhaven.com/ — licença CC0 (domínio público).
+Autores e páginas de cada uma: veja sources.json nesta pasta.

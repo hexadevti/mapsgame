@@ -1,0 +1,87 @@
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; background: #0b1220; font-family: system-ui, Segoe UI, Roboto, sans-serif; color: #e8f0ff; }
+#map { position: absolute; inset: 0; background: #dfeaf7; } /* = fog-color: tapa vãos no horizonte */
+.hidden { display: none !important; }
+
+/* ---------- Overlays ---------- */
+.overlay { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; background: rgba(6, 12, 24, 0.55); backdrop-filter: blur(3px); z-index: 10; }
+.panel { width: min(560px, 92vw); max-height: 90vh; overflow: auto; background: rgba(14, 24, 44, 0.92); border: 1px solid rgba(140, 180, 255, 0.25); border-radius: 14px; padding: 24px 28px; box-shadow: 0 20px 60px rgba(0,0,0,.5); }
+.panel.center { text-align: center; }
+h1 { margin: 0 0 4px; font-size: 28px; }
+.sub { margin: 0 0 18px; color: #9fb3d8; }
+
+#search-form { display: flex; gap: 8px; }
+#search-input { flex: 1; padding: 10px 12px; border-radius: 8px; border: 1px solid #34507e; background: #0b1630; color: #e8f0ff; font-size: 15px; }
+button { padding: 10px 16px; border-radius: 8px; border: 0; background: #2f6fed; color: white; font-size: 15px; cursor: pointer; }
+button:hover { background: #4a84ff; }
+#resume-btn { width: 100%; margin-top: 16px; background: #1e9e5a; }
+
+#search-results { margin-top: 8px; display: flex; flex-direction: column; gap: 4px; }
+#search-results button { text-align: left; background: #13234a; font-size: 13px; }
+#search-results button:hover { background: #22396e; }
+
+#city-list { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 8px; margin-top: 16px; }
+#city-list button { background: #17284f; text-align: left; }
+#city-list button:hover { background: #2a4380; }
+#city-list .country { display: block; font-size: 11px; color: #8ea6d6; }
+
+.help { margin-top: 18px; color: #b8c8e8; }
+.help summary { cursor: pointer; }
+.help table { margin-top: 8px; font-size: 14px; border-spacing: 8px 4px; }
+kbd { background: #24365e; border-radius: 4px; padding: 1px 6px; font-family: inherit; font-size: 12px; border: 1px solid #3c5488; }
+
+.maplibregl-ctrl-attrib { font-size: 10px; }
+
+/* ---------- Escolha do ponto ---------- */
+#pick-banner { position: absolute; top: 16px; left: 50%; transform: translateX(-50%); z-index: 6; background: rgba(14, 24, 44, 0.92); border: 1px solid rgba(140, 180, 255, 0.35); border-radius: 10px; padding: 10px 18px; text-align: center; display: flex; flex-direction: column; gap: 4px; box-shadow: 0 8px 30px rgba(0,0,0,.4); }
+#pick-banner span { font-size: 13px; color: #9fb3d8; }
+.picking .maplibregl-canvas { cursor: crosshair !important; }
+
+/* ---------- Barra do visualizador ---------- */
+#viewer-ui { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 6; display: flex; align-items: center; gap: 8px; background: rgba(14, 24, 44, 0.88); border: 1px solid rgba(140, 180, 255, 0.3); border-radius: 12px; padding: 8px 10px; box-shadow: 0 8px 30px rgba(0,0,0,.4); }
+#viewer-ui button { padding: 8px 12px; font-size: 14px; background: #24365e; white-space: nowrap; }
+#viewer-ui button:hover { background: #2f4a80; }
+#place-name { font-weight: 600; padding: 0 8px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#place-name:empty { display: none; }
+#viewer-hint { position: absolute; left: 50%; bottom: calc(100% + 10px); transform: translateX(-50%); z-index: 6; font-size: 12px; color: #e8f0ff; background: rgba(10, 14, 22, 0.6); padding: 4px 12px; border-radius: 8px; pointer-events: none; white-space: nowrap; }
+.free-cam .maplibregl-canvas { cursor: default; }
+[data-cam="pan"] .maplibregl-canvas { cursor: grabbing; }
+[data-cam="look"] .maplibregl-canvas, [data-cam="orbit"] .maplibregl-canvas { cursor: move; }
+#loading-more { position: absolute; top: 14px; right: 14px; z-index: 6; font-size: 13px; background: rgba(14, 24, 44, 0.85); padding: 6px 12px; border-radius: 8px; }
+
+/* progresso da montagem */
+#progress { margin-top: 14px; text-align: left; }
+#progress .track, #loading-more .mini-track { height: 8px; border-radius: 4px; background: rgba(140, 180, 255, 0.15); overflow: hidden; }
+#progress-bar, #loading-more-bar { height: 100%; width: 0; background: linear-gradient(90deg, #2f6fed, #5fb4ff); transition: width .25s ease-out; }
+#progress-pct { margin-top: 6px; text-align: right; font-size: 13px; color: #9fb3d8; font-variant-numeric: tabular-nums; }
+#progress-list { list-style: none; margin: 10px 0 0; padding: 0; font-size: 13px; line-height: 1.7; columns: 2; column-gap: 18px; }
+#progress-list li { color: #6c7fa3; break-inside: avoid; font-variant-numeric: tabular-nums; }
+#progress-list li.run { color: #e8f0ff; }
+#progress-list li.done { color: #7fd69a; }
+#progress-list li.fail { color: #f0b060; }
+#loading-more .mini-track { height: 4px; margin-top: 5px; width: 160px; }
+@media (max-width: 520px) { #progress-list { columns: 1; } }
+
+/* ---------- Painel de camadas ---------- */
+#layers-panel { position: absolute; right: 14px; bottom: 80px; z-index: 7; width: 300px; max-height: calc(100vh - 120px); overflow: auto; background: rgba(14, 24, 44, 0.94); border: 1px solid rgba(140, 180, 255, 0.3); border-radius: 12px; padding: 10px 14px 12px; box-shadow: 0 8px 30px rgba(0,0,0,.45); font-size: 13px; }
+#layers-panel .lp-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
+#layers-panel .lp-head button { padding: 2px 8px; font-size: 13px; background: transparent; color: #9fb3d8; }
+#layers-panel .lp-head button:hover { background: #24365e; color: #e8f0ff; }
+#layers-panel .lp-group { margin: 10px 0 4px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: #8ea6d6; }
+#layers-panel label { display: flex; align-items: center; gap: 7px; padding: 3px 0; cursor: pointer; }
+#layers-panel label small { color: #8ea6d6; }
+#layers-panel input[type=checkbox] { accent-color: #4a84ff; margin: 0; }
+#layers-panel .lp-sub { padding-left: 20px; }
+#layers-panel .lp-sub.off { opacity: .45; }
+#layers-panel .lp-range input { flex: 1; accent-color: #4a84ff; }
+#layers-panel .lp-note { margin: 10px 0 0; font-size: 12px; line-height: 1.4; color: #9fb3d8; }
+#layers-btn.on { background: #2f6fed; }
+
+/* motor novo */
+#scene3d { position: absolute; inset: 0; width: 100%; height: 100%; display: block; z-index: 1; touch-action: none; }
+#scene3d.hidden { display: none; }
+body[data-cam="pan"] #scene3d { cursor: grabbing; }
+body[data-cam="look"] #scene3d, body[data-cam="orbit"] #scene3d { cursor: move; }
+#attrib3d { position: absolute; right: 6px; bottom: 4px; z-index: 5; font: 11px system-ui, sans-serif; color: #333; background: rgba(255,255,255,.7); padding: 2px 6px; border-radius: 4px; }
+#attrib3d a { color: inherit; }
+#stats3d { position: absolute; left: 8px; bottom: 8px; z-index: 7; font: 12px monospace; color: #fff; background: rgba(0,0,0,.55); padding: 4px 8px; border-radius: 4px; pointer-events: none; }

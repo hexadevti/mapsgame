@@ -1,0 +1,467 @@
+// Mundo em blocos: escolhe quais tiles mostrar (quadtree por distância à câmera), pede aos workers,
+// cria as malhas e descarta o que ficou longe. Nada de malha gigante: cada bloco é independente,
+// o three descarta (frustum) os que estão fora da vista e o nível de detalhe cai com a distância.
+//
+// Coordenadas do mundo: metros a partir da origem escolhida; x = leste, y = altura, z = sul.
+
+import * as THREE from 'three';
+
+const C = 40075016.686;
+const DEG = Math.PI / 180;
+const MIN_Z = 12, MAX_Z = 16;
+const SPLIT = 1.25;          // divide o tile quando a câmera está a menos de SPLIT × (tamanho) dele
+const MAX_CACHED = 150;      // blocos guardados (visíveis ou não) antes de descartar os mais antigos
+const BUILD_BUDGET_MS = 6;   // tempo por quadro para transformar blocos recebidos em malhas
+
+const key = (z, x, y) => `${z}/${x}/${y}`;
+
+export class World {
+  constructor(scene, renderer) {
+    this.scene = scene;
+    this.renderer = renderer;
+    this.root = new THREE.Group();
+    scene.add(this.root);
+    this.chunks = new Map();     // key -> chunk
+    this.arrived = [];           // respostas dos workers esperando virar malha
+    this.visible = new Set();
+    this.reqId = 0;
+    this.pending = new Map();    // id -> { resolve, reject } (consultas de altura)
+    this.generation = 0;
+    this.stats = { requested: 0, built: 0, failed: 0 };
+    this.wallStamp = 0;
+    this.changed = false;        // conjunto visível mudou (para refazer sombra)
+
+    const n = Math.max(2, Math.min(4, (navigator.hardwareConcurrency || 4) - 2));
+    this.workers = Array.from({ length: n }, () => {
+      const w = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+      w.onmessage = (e) => this.onMessage(e.data);
+      w.onerror = (e) => console.error('[worker]', e.message);
+      w.busy = 0;
+      return w;
+    });
+
+    const aniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
+    this.aniso = aniso;
+    this.matRoad = new THREE.MeshLambertMaterial({ vertexColors: true, polygonOffset: true, polygonOffsetFactor: -2, polygonOffsetUnits: -2 });
+    this.matBld = new THREE.MeshLambertMaterial({ vertexColors: true });
+    // sombra pelas faces de trás (objetos fechados): a sombra nasce colada na base, sem margem de bias
+    this.matBld.shadowSide = THREE.BackSide;
+    // pontes, pilares, muros e emboques (camada "Ruas realistas"): projetam sombra
+    this.matStruct = new THREE.MeshLambertMaterial({ vertexColors: true });
+    this.opts = { realRoads: false, riverBeds: false };
+    this.matTree = new THREE.MeshLambertMaterial({ vertexColors: true });
+    this.matTree.shadowSide = THREE.BackSide;
+    this.treeGeo = makeTreeGeometry();
+    // sombra de contato no pé das árvores (escurece o chão por multiplicação; só nos blocos perto)
+    this.aoGeo = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
+    this.matAO = makeContactMaterial();
+  }
+
+  /** Muda uma opção dos blocos; os blocos z16 são refeitos aos poucos (os atuais ficam na tela até lá). */
+  setOption(k, v) {
+    if (this.opts[k] === v) return;
+    this.opts = { ...this.opts, [k]: v };
+    for (const c of this.chunks.values()) if (k === 'riverBeds' || c.z === MAX_Z) c.stale = true; // leito dos rios muda o relevo de todos os níveis
+  }
+
+  // ------------------------------------------------------------ projeção
+  setOrigin(lng, lat) {
+    this.clear();
+    this.generation++;
+    this.lng0 = lng; this.lat0 = lat;
+    this.mx0 = (lng + 180) / 360;
+    this.my0 = (1 - Math.log(Math.tan(lat * DEG) + 1 / Math.cos(lat * DEG)) / Math.PI) / 2;
+    this.K = C * Math.cos(lat * DEG); // metros por unidade de Mercator na latitude da origem
+  }
+  toLocal(lng, lat) {
+    const mx = (lng + 180) / 360, my = (1 - Math.log(Math.tan(lat * DEG) + 1 / Math.cos(lat * DEG)) / Math.PI) / 2;
+    return { x: (mx - this.mx0) * this.K, z: (my - this.my0) * this.K };
+  }
+  toLngLat(x, z) {
+    const mx = x / this.K + this.mx0, my = z / this.K + this.my0;
+    return { lng: mx * 360 - 180, lat: Math.atan(Math.sinh(Math.PI * (1 - 2 * my))) / DEG };
+  }
+  tileBox(z, x, y) {
+    const n = 2 ** z, S = this.K / n;
+    return { x0: (x / n - this.mx0) * this.K, z0: (y / n - this.my0) * this.K, S };
+  }
+
+  // ------------------------------------------------------------ workers
+  workerFor(z, x, y) {
+    // irmãos do mesmo tile vetorial z14 vão para o mesmo worker (aproveita o tile já decodificado)
+    const s = Math.max(0, z - 14), h = ((x >> s) * 73856093) ^ ((y >> s) * 19349663);
+    return this.workers[Math.abs(h) % this.workers.length];
+  }
+  onMessage(msg) {
+    if (msg.type === 'height') {
+      const p = this.pending.get(msg.id); this.pending.delete(msg.id);
+      if (p) msg.ok ? p.resolve(msg.h) : p.reject(new Error(msg.error));
+      return;
+    }
+    const c = this.byId?.get(msg.id);
+    if (!c) { msg.tex?.close?.(); return; }
+    this.byId.delete(msg.id);
+    c.worker.busy--;
+    c.loading = false;
+    if (!msg.ok) {
+      console.warn('[bloco]', c.key, msg.error);
+      if (c.state === 'ready') return; // refazendo: fica o que já estava
+      c.state = 'failed'; c.retryAt = performance.now() + 4000; this.stats.failed++;
+      return;
+    }
+    this.arrived.push({ c, msg });
+  }
+  queryHeight(lng, lat) {
+    const id = ++this.reqId;
+    return new Promise((resolve, reject) => {
+      this.pending.set(id, { resolve, reject });
+      this.workers[0].postMessage({ type: 'height', id, lng, lat });
+    });
+  }
+
+  // ------------------------------------------------------------ quadtree
+  update(cam, groundY) {
+    if (this.K == null) return;
+    const now = performance.now();
+    const cx = cam.x, cz = cam.z, hy = Math.max(0, cam.y - groundY);
+    const wantLeaves = [];
+    const touched = new Set();
+    const self = this;
+
+    // devolve { list, complete } — blocos prontos que cobrem este nó
+    function visit(z, x, y) {
+      const k = key(z, x, y);
+      touched.add(k);
+      const b = self.tileBox(z, x, y);
+      const dx = Math.max(b.x0 - cx, 0, cx - (b.x0 + b.S)), dz = Math.max(b.z0 - cz, 0, cz - (b.z0 + b.S));
+      const dist = Math.hypot(dx, dz, hy);
+      const c = self.chunks.get(k);
+      if (z < MAX_Z && dist < SPLIT * b.S) {
+        const parts = [visit(z + 1, 2 * x, 2 * y), visit(z + 1, 2 * x + 1, 2 * y), visit(z + 1, 2 * x, 2 * y + 1), visit(z + 1, 2 * x + 1, 2 * y + 1)];
+        if (parts.every((p) => p.complete)) return { list: parts.flatMap((p) => p.list), complete: true };
+        if (c?.state === 'ready') return { list: [c], complete: true };
+        return { list: parts.flatMap((p) => p.list), complete: false };
+      }
+      wantLeaves.push({ z, x, y, k, dist });
+      if (c?.state === 'ready') return { list: [c], complete: true };
+      // afastando: os 4 filhos ainda prontos cobrem enquanto este carrega
+      const kids = [[2 * x, 2 * y], [2 * x + 1, 2 * y], [2 * x, 2 * y + 1], [2 * x + 1, 2 * y + 1]].map(([a, bb]) => self.chunks.get(key(z + 1, a, bb)));
+      if (kids.every((q) => q?.state === 'ready')) { kids.forEach((q) => touched.add(q.key)); return { list: kids, complete: true }; }
+      return { list: [], complete: false };
+    }
+
+    // raízes: 3×3 tiles z12 em volta da câmera (~27 km de lado)
+    const n = 2 ** MIN_Z;
+    const mx = cx / this.K + this.mx0, my = cz / this.K + this.my0;
+    const rx = Math.floor(mx * n), ry = Math.floor(my * n);
+    const show = [];
+    for (let j = -1; j <= 1; j++) {
+      for (let i = -1; i <= 1; i++) {
+        const y = ry + j;
+        if (y < 0 || y >= n) continue;
+        show.push(...visit(MIN_Z, (rx + i + n) % n, y).list);
+      }
+    }
+
+    // visibilidade
+    const nextVis = new Set(show);
+    for (const c of this.visible) if (!nextVis.has(c)) { c.group.visible = false; this.changed = true; }
+    for (const c of nextVis) { if (!c.group.visible) { c.group.visible = true; this.changed = true; } c.used = now; }
+    this.visible = nextVis;
+    for (const k of touched) { const c = this.chunks.get(k); if (c) c.used = now; }
+
+    // pedidos: os que faltam, mais perto primeiro (fora da vista conta como mais longe)
+    const missing = wantLeaves.filter((l) => {
+      const c = this.chunks.get(l.k);
+      return !c || (c.state === 'failed' && now > c.retryAt) || (c.stale && c.state === 'ready' && !c.loading);
+    });
+    missing.sort((a, b) => a.dist - b.dist);
+    this.missing = missing.length;
+    this.nearMissing = wantLeaves.filter((l) => l.z >= 15 && this.chunks.get(l.k)?.state !== 'ready').length;
+    for (const l of missing) {
+      const w = this.workerFor(l.z, l.x, l.y);
+      if (w.busy >= 2) continue;
+      this.request(l, w);
+    }
+
+    this.evict(touched);
+  }
+
+  request(l, w) {
+    const b = this.tileBox(l.z, l.x, l.y);
+    const id = ++this.reqId;
+    let c = this.chunks.get(l.k);
+    if (!c) {
+      c = { key: l.k, z: l.z, x: l.x, y: l.y, box: b, group: new THREE.Group(), state: 'loading', used: performance.now() };
+      c.group.visible = false;
+      c.group.position.set(b.x0, 0, b.z0);
+      this.chunks.set(l.k, c);
+    }
+    if (c.state !== 'ready') c.state = 'loading';
+    c.loading = true; c.stale = false; c.worker = w; c.gen = this.generation;
+    (this.byId ??= new Map()).set(id, c);
+    w.busy++;
+    this.stats.requested++;
+    w.postMessage({ type: 'chunk', id, z: l.z, x: l.x, y: l.y, S: b.S, opts: this.opts });
+  }
+
+  // transforma respostas em malhas, com limite de tempo por quadro
+  pump() {
+    const t0 = performance.now();
+    while (this.arrived.length && performance.now() - t0 < BUILD_BUDGET_MS) {
+      const { c, msg } = this.arrived.shift();
+      if (c.gen !== this.generation || this.chunks.get(c.key) !== c) { msg.tex?.close?.(); continue; }
+      this.buildMeshes(c, msg);
+    }
+  }
+
+  buildMeshes(c, msg) {
+    const g = c.group;
+    if (g.children.length) { // bloco refeito: troca as malhas antigas
+      for (const o of [...g.children]) { this.disposeObj(o); g.remove(o); }
+      c.bld = c.ground = c.walls = c.streets = null;
+    }
+    const geo = (o) => {
+      const bg = new THREE.BufferGeometry();
+      bg.setAttribute('position', new THREE.BufferAttribute(o.pos, 3));
+      bg.setAttribute('normal', new THREE.BufferAttribute(o.nrm, 3));
+      if (o.col) bg.setAttribute('color', new THREE.BufferAttribute(o.col, 3));
+      if (o.uv) bg.setAttribute('uv', new THREE.BufferAttribute(o.uv, 2));
+      bg.setIndex(new THREE.BufferAttribute(o.idx, 1));
+      return bg;
+    };
+    const tex = new THREE.Texture(msg.tex);
+    tex.flipY = false;
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.anisotropy = this.aniso;
+    tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
+    tex.needsUpdate = true;
+    const groundMat = new THREE.MeshLambertMaterial({ map: tex, side: THREE.DoubleSide, alphaTest: msg.holes ? 0.5 : 0 });
+    const ground = new THREE.Mesh(geo(msg.ground), groundMat);
+    ground.receiveShadow = true;
+    ground.userData.ground = true;
+    g.add(ground);
+    c.N = msg.N; c.S = msg.S; c.heights = msg.ground.pos; c.minH = msg.minH; c.maxH = msg.maxH;
+    c.ground = ground;
+    if (msg.roads) {
+      const r = new THREE.Mesh(geo(msg.roads), this.matRoad);
+      r.receiveShadow = true;
+      g.add(r);
+    }
+    if (msg.struct) {
+      const s = new THREE.Mesh(geo(msg.struct), this.matStruct);
+      s.castShadow = true; s.receiveShadow = true;
+      g.add(s);
+    }
+    if (msg.bld) {
+      const b = new THREE.Mesh(geo(msg.bld), this.matBld);
+      b.castShadow = true; b.receiveShadow = true;
+      b.userData.solid = true;
+      g.add(b);
+      c.bld = b;
+    }
+    if (msg.walls) c.walls = wallGrid(msg.walls, msg.S);
+    if (msg.streets) c.streets = msg.streets;
+    if (msg.trees) {
+      const t = msg.trees, n = t.length / 5;
+      const im = new THREE.InstancedMesh(this.treeGeo, this.matTree, n);
+      const mtx = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), p = new THREE.Vector3(), col = new THREE.Color();
+      const up = new THREE.Vector3(0, 1, 0);
+      for (let i = 0; i < n; i++) {
+        const k = i * 5, sc = t[k + 3], v = t[k + 4];
+        q.setFromAxisAngle(up, v * Math.PI * 2);
+        s.set(sc, sc * (0.9 + v * 0.25), sc);
+        p.set(t[k], t[k + 1], t[k + 2]);
+        im.setMatrixAt(i, mtx.compose(p, q, s));
+        im.setColorAt(i, col.setRGB(0.85 + v * 0.25, 0.9 + (1 - v) * 0.15, 0.8 + v * 0.1));
+      }
+      im.computeBoundingSphere();
+      im.castShadow = true; im.receiveShadow = true;
+      g.add(im);
+      if (c.z >= 15) {
+        const ao = new THREE.InstancedMesh(this.aoGeo, this.matAO, n);
+        for (let i = 0; i < n; i++) {
+          const k = i * 5, sc = t[k + 3] * 6.5;
+          p.set(t[k], t[k + 1] + 0.06, t[k + 2]); s.set(sc, 1, sc); q.identity();
+          ao.setMatrixAt(i, mtx.compose(p, q, s));
+        }
+        ao.computeBoundingSphere();
+        ao.renderOrder = 1;
+        g.add(ao);
+      }
+    }
+    if (!g.parent) this.root.add(g);
+    c.state = 'ready';
+    this.stats.built++;
+    this.changed = true;
+  }
+
+  evict(touched) {
+    if (this.chunks.size <= MAX_CACHED) return;
+    const old = [...this.chunks.values()].filter((c) => !touched.has(c.key) && c.state !== 'loading').sort((a, b) => a.used - b.used);
+    let extra = this.chunks.size - MAX_CACHED;
+    for (const c of old) {
+      if (extra-- <= 0) break;
+      this.dispose(c);
+    }
+  }
+  disposeObj(o) {
+    if (o.geometry && o.geometry !== this.treeGeo && o.geometry !== this.aoGeo) o.geometry.dispose();
+    if (o.material && o.material !== this.matRoad && o.material !== this.matBld && o.material !== this.matTree && o.material !== this.matAO && o.material !== this.matStruct) {
+      o.material.map?.dispose(); o.material.dispose();
+    }
+    if (o.isInstancedMesh) o.dispose();
+  }
+  dispose(c) {
+    c.group.traverse((o) => this.disposeObj(o));
+    this.root.remove(c.group);
+    this.chunks.delete(c.key);
+    this.visible.delete(c);
+  }
+  clear() {
+    for (const c of [...this.chunks.values()]) this.dispose(c);
+    for (const { msg } of this.arrived) msg.tex?.close?.();
+    this.arrived = [];
+    this.byId = new Map();
+    for (const w of this.workers) w.busy = 0;
+    this.visible = new Set();
+  }
+
+  // ------------------------------------------------------------ consultas
+  /** Altura do chão (m) no ponto, do bloco pronto mais detalhado; null se nenhum cobre. */
+  heightAt(x, z) {
+    if (this.K == null) return null;
+    const mx = x / this.K + this.mx0, my = z / this.K + this.my0;
+    for (let zz = MAX_Z; zz >= MIN_Z; zz--) {
+      const n = 2 ** zz, tx = Math.floor(mx * n), ty = Math.floor(my * n);
+      const c = this.chunks.get(key(zz, tx, ty));
+      if (!c || c.state !== 'ready') continue;
+      const N = c.N, d = c.S / N, W = N + 1, P = c.heights;
+      let u = (x - c.box.x0) / d, v = (z - c.box.z0) / d;
+      u = Math.min(N, Math.max(0, u)); v = Math.min(N, Math.max(0, v));
+      const i = Math.min(N - 1, Math.floor(u)), j = Math.min(N - 1, Math.floor(v)), fx = u - i, fy = v - j;
+      const h = (ii, jj) => P[(jj * W + ii) * 3 + 1];
+      const h00 = h(i, j), h10 = h(i + 1, j), h01 = h(i, j + 1), h11 = h(i + 1, j + 1);
+      return fx + fy <= 1 ? h00 + fx * (h10 - h00) + fy * (h01 - h00) : h11 + (1 - fx) * (h01 - h11) + (1 - fy) * (h10 - h11);
+    }
+    return null;
+  }
+
+  /**
+   * Paredes (coordenadas do mundo) perto de (x,z), dos blocos z16 prontos em volta.
+   * Devolve quantos segmentos foram escritos em this.wallBuf: [x0,z0,x1,z1,base,topo] por segmento.
+   */
+  wallsNear(x, z, r) {
+    const out = this.wallBuf ??= [];
+    let n = 0;
+    if (this.K == null) return 0;
+    const t = 2 ** MAX_Z, tx = Math.floor((x / this.K + this.mx0) * t), ty = Math.floor((z / this.K + this.my0) * t);
+    this.wallStamp = (this.wallStamp + 1) | 0;
+    for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
+      const c = this.chunks.get(key(MAX_Z, tx + i, ty + j));
+      if (!c || c.state !== 'ready' || !c.walls) continue;
+      const W = c.walls, G = W.G, cs = c.S / G, ox = c.box.x0, oz = c.box.z0;
+      const cl = (v) => Math.min(G - 1, Math.max(0, Math.floor(v / cs)));
+      const i0 = cl(x - r - ox), i1 = cl(x + r - ox), j0 = cl(z - r - oz), j1 = cl(z + r - oz);
+      for (let cj = j0; cj <= j1; cj++) for (let ci = i0; ci <= i1; ci++) {
+        for (const k of W.cells[cj * G + ci]) {
+          if (W.stamp[k] === this.wallStamp) continue;
+          W.stamp[k] = this.wallStamp;
+          const a = W.seg, o = k * 6;
+          const x0 = a[o] + ox, z0 = a[o + 1] + oz, x1 = a[o + 2] + ox, z1 = a[o + 3] + oz;
+          if (Math.max(x0, x1) < x - r || Math.min(x0, x1) > x + r || Math.max(z0, z1) < z - r || Math.min(z0, z1) > z + r) continue;
+          out[n++] = x0; out[n++] = z0; out[n++] = x1; out[n++] = z1; out[n++] = a[o + 4]; out[n++] = a[o + 5];
+        }
+      }
+    }
+    return n / 6;
+  }
+
+  /**
+   * Ponto de rua (sobre o asfalto) mais perto de (x,z), procurando nos blocos z16 prontos em volta.
+   * Devolve {x, z, dir} (dir = rumo da rua em graus, sentido da câmera) ou null.
+   */
+  nearestStreet(x, z) {
+    if (this.K == null) return null;
+    const t = 2 ** MAX_Z, tx = Math.floor((x / this.K + this.mx0) * t), ty = Math.floor((z / this.K + this.my0) * t);
+    let best = null, bd = Infinity;
+    for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
+      const c = this.chunks.get(key(MAX_Z, tx + i, ty + j));
+      if (!c || c.state !== 'ready' || !c.streets) continue;
+      const a = c.streets, ox = c.box.x0, oz = c.box.z0;
+      for (let o = 0; o < a.length; o += 5) {
+        const x0 = a[o] + ox, z0 = a[o + 1] + oz, ex = a[o + 2] - a[o], ez = a[o + 3] - a[o + 1];
+        const l2 = ex * ex + ez * ez;
+        if (l2 < 1e-6) continue;
+        const u = Math.max(0, Math.min(1, ((x - x0) * ex + (z - z0) * ez) / l2));
+        const cx = x0 + ex * u, cz = z0 + ez * u, d = Math.hypot(x - cx, z - cz);
+        if (d >= bd) continue;
+        // fica dentro do asfalto, do lado mais perto do ponto pedido
+        const k = d > 1e-3 ? Math.min(d, a[o + 4] * 0.7) / d : 0;
+        bd = d;
+        best = { x: cx + (x - cx) * k, z: cz + (z - cz) * k, dir: (Math.atan2(ex, -ez) * 180) / Math.PI };
+      }
+    }
+    return best;
+  }
+
+  /** Objetos atingíveis por raio (chão e prédios dos blocos visíveis). */
+  pickables() {
+    const out = [];
+    for (const c of this.visible) { if (c.ground) out.push(c.ground); if (c.bld) out.push(c.bld); }
+    return out;
+  }
+}
+
+// grade 16×16 sobre o bloco com os segmentos de parede (os que saem do bloco caem nas células da borda)
+function wallGrid(seg, S) {
+  const G = 16, cs = S / G, cells = Array.from({ length: G * G }, () => []);
+  const cl = (v) => Math.min(G - 1, Math.max(0, Math.floor(v / cs)));
+  const n = seg.length / 6;
+  for (let k = 0; k < n; k++) {
+    const o = k * 6;
+    const i0 = cl(Math.min(seg[o], seg[o + 2])), i1 = cl(Math.max(seg[o], seg[o + 2]));
+    const j0 = cl(Math.min(seg[o + 1], seg[o + 3])), j1 = cl(Math.max(seg[o + 1], seg[o + 3]));
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) cells[j * G + i].push(k);
+  }
+  return { G, cells, seg, stamp: new Int32Array(n) };
+}
+
+// disco escuro suave: o chão é multiplicado pela cor (branco nas bordas = não muda nada)
+function makeContactMaterial() {
+  const cv = document.createElement('canvas'); cv.width = cv.height = 64;
+  const x = cv.getContext('2d'), gr = x.createRadialGradient(32, 32, 0, 32, 32, 32);
+  gr.addColorStop(0, 'rgb(120,120,120)'); gr.addColorStop(0.25, 'rgb(150,150,150)'); gr.addColorStop(0.7, 'rgb(225,225,225)'); gr.addColorStop(1, 'rgb(255,255,255)');
+  x.fillStyle = gr; x.fillRect(0, 0, 64, 64);
+  const tex = new THREE.CanvasTexture(cv); tex.colorSpace = THREE.SRGBColorSpace;
+  return new THREE.MeshBasicMaterial({
+    map: tex, transparent: true, premultipliedAlpha: true, blending: THREE.MultiplyBlending,
+    depthWrite: false, fog: false, toneMapped: false, polygonOffset: true, polygonOffsetFactor: -3, polygonOffsetUnits: -3,
+  });
+}
+
+// árvore low-poly: tronco de 5 lados + copa icosaedro (faces chapadas), cores no vértice
+function makeTreeGeometry() {
+  const trunk = new THREE.CylinderGeometry(0.22, 0.32, 2.6, 5, 1).toNonIndexed();
+  trunk.translate(0, 1.3, 0);
+  const crown = new THREE.IcosahedronGeometry(2.4, 0);
+  crown.scale(1, 1.2, 1);
+  crown.translate(0, 4.6, 0);
+  const parts = [[trunk, [0.32, 0.22, 0.14]], [crown, [0.2, 0.36, 0.13]]];
+  let total = 0;
+  for (const [g] of parts) total += g.attributes.position.count;
+  const pos = new Float32Array(total * 3), nrm = new Float32Array(total * 3), col = new Float32Array(total * 3);
+  let o = 0;
+  for (const [g, c] of parts) {
+    g.computeVertexNormals();
+    pos.set(g.attributes.position.array, o * 3);
+    nrm.set(g.attributes.normal.array, o * 3);
+    for (let i = 0; i < g.attributes.position.count; i++) col.set(c, (o + i) * 3);
+    o += g.attributes.position.count;
+  }
+  const geo = new THREE.BufferGeometry();
+  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geo.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
+  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  return geo;
+}

@@ -1,0 +1,9 @@
+{
+  "name": "mapsgame",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Simulador de voo arcade em primeira pessoa sobre mapas 3D do OpenStreetMap",
+  "scripts": {
+    "start": "node server.js"
+  }
+}
