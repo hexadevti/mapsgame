@@ -241,6 +241,33 @@ async function buildChunk({ z, x, y, S, opts }) {
     const t = toChunk(ly.extent);
     return ly.features.map((ft) => ({ type: ft.type, props: ft.props, geom: ft.geom.map((r) => r.map(t)) }));
   };
+  // ---- ruas realistas (camada): perfil por tile vetorial. Vem antes de tudo que mede o chão: a via larga
+  // terraplena o relevo (plataforma plana; o relevo oscilando embaixo dela é erro do relevo)
+  let model = null;
+  if (opts?.realRoads && lod.roads === 'mesh' && layers.transportation) {
+    const ext = layers.transportation.extent, mRaw = (S * f) / ext;
+    const getTiles = () => {
+      const n = 2 ** mz, jobs = [];
+      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+        const ty = py + dy;
+        if (ty < 0 || ty >= n) continue;
+        jobs.push((dx || dy ? mvt(mz, (((px + dx) % n) + n) % n, ty).catch(() => ({})) : Promise.resolve(layers)).then((l) => ({ dx, dy, layers: l })));
+      }
+      return Promise.all(jobs);
+    };
+    model = await roadModel(`${mz}/${px}/${py}/${Math.round(mRaw * 1e4)}`, getTiles, mRaw, async () => {
+      const dz = Math.min(mz, DEM_MAX), s = (2 ** dz * 256) / 2 ** mz, B = 1.1;
+      const sample = await demSampler(dz, (px - B) * s - 0.5, (py - B) * s - 0.5, (px + 1 + B) * s - 0.5, (py + 1 + B) * s - 0.5);
+      return (u, v) => sample((px + u / ext) * s - 0.5, (py + v / ext) * s - 0.5);
+    });
+    if (model.grade) {
+      // folga de 1,5 célula: todo vértice de célula tocada pela pista fica na cota da plataforma
+      const W = N + 1, pad = d * 1.5;
+      for (let j = 0; j <= N; j++) for (let i = 0; i <= N; i++) {
+        H[j * W + i] = model.grade((i / N + ox) / f * ext, (j / N + oy) / f * ext, H[j * W + i], pad);
+      }
+    }
+  }
   // relevo antes do leito dos rios: as vias medem o rebaixamento real (e não confundem morro/vale com leito)
   let gh0 = gh;
   if (opts?.riverBeds) { gh0 = ghOf(H.slice()); carveRivers(H, N, E, m, feats); }
@@ -261,22 +288,7 @@ async function buildChunk({ z, x, y, S, opts }) {
 
   // ---- ruas realistas (camada): perfil por tile vetorial + malhas deste bloco
   let real = null, rmReal = null, smReal = null;
-  if (opts?.realRoads && lod.roads === 'mesh' && layers.transportation) {
-    const ext = layers.transportation.extent, mRaw = (S * f) / ext;
-    const getTiles = () => {
-      const n = 2 ** mz, jobs = [];
-      for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
-        const ty = py + dy;
-        if (ty < 0 || ty >= n) continue;
-        jobs.push((dx || dy ? mvt(mz, (((px + dx) % n) + n) % n, ty).catch(() => ({})) : Promise.resolve(layers)).then((l) => ({ dx, dy, layers: l })));
-      }
-      return Promise.all(jobs);
-    };
-    const model = await roadModel(`${mz}/${px}/${py}/${Math.round(mRaw * 1e4)}`, getTiles, mRaw, async () => {
-      const dz = Math.min(mz, DEM_MAX), s = (2 ** dz * 256) / 2 ** mz, B = 1.1;
-      const sample = await demSampler(dz, (px - B) * s - 0.5, (py - B) * s - 0.5, (px + 1 + B) * s - 0.5, (py + 1 + B) * s - 0.5);
-      return (u, v) => sample((px + u / ext) * s - 0.5, (py + v / ext) * s - 0.5);
-    });
+  if (model) {
     rmReal = new Mesh(true); smReal = new Mesh(true);
     real = buildRoads(model, { toChunk, E, m, gh, gh0, gn, L }, rmReal, smReal);
   }
