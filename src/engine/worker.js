@@ -11,9 +11,11 @@
 //   13/12: só relevo + chão pintado (uso do solo, água, vias principais, quadras)
 
 import earcut from 'https://unpkg.com/earcut@3.0.1/src/earcut.js';
-import { decodeTile, clipLine, polygons } from '../scene/tiles.js';
-import { groundTile } from '../ground.js';
+import { decodeTile, clipLine, polygons } from './tiles.js';
+import { groundTile } from './ground.js';
 import { roadModel, buildRoads } from './roads.js';
+import { estimateHeights } from './heights.js';
+import { overtureBuildings } from './overture.js';
 
 const TILEJSON = 'https://tiles.openfreemap.org/planet';
 const MVT_MAX = 14;
@@ -89,6 +91,16 @@ function mvt(z, x, y) {
   mvtCache.set(key, p);
   while (mvtCache.size > 24) mvtCache.delete(mvtCache.keys().next().value);
   return p;
+}
+
+// altura estimada dos prédios sem dado (camada "Altura estimada"): uma vez por tile vetorial, igual em todos
+// os blocos e níveis de detalhe que usam o tile
+const estCache = new WeakMap();
+function estFor(layer, m, seed) {
+  if (!layer) return null;
+  let e = estCache.get(layer);
+  if (e === undefined) { e = estimateHeights(layer, m, seed); estCache.set(layer, e); }
+  return e;
 }
 
 // relevo: amostra bilinear em pixels globais do zoom dz (centros de pixel em i + 0,5)
@@ -206,7 +218,10 @@ async function buildChunk({ z, x, y, S, opts }) {
   const N = lod.N, d = S / N;
   const mz = Math.min(z, MVT_MAX), f = 2 ** (z - mz);
   const px = x >> (z - mz), py = y >> (z - mz);
-  const [H, layers] = await Promise.all([heightGrid(z, x, y, N), mvt(mz, px, py).catch(() => ({}))]);
+  // camada "Prédios Overture": troca só a camada de prédios; se o Overture falhar, ficam os do tile
+  const ovP = opts?.overture && lod.bld ? overtureBuildings(mz, px, py).catch(() => null) : null;
+  const [H, base, ov] = await Promise.all([heightGrid(z, x, y, N), mvt(mz, px, py).catch(() => ({})), ovP]);
+  const layers = ov ? { ...base, building: ov } : base;
   const E = 4096;
   // unidades do tile vetorial -> unidades do bloco [0, E]
   const ox = (x - px * f), oy = (y - py * f);
@@ -379,12 +394,18 @@ async function buildChunk({ z, x, y, S, opts }) {
   // ---- prédios
   const blds = [];
   if (lod.bld) {
-    for (const ft of bldF) {
+    const est = opts?.estHeights ? estFor(layers.building, (S * f) / (layers.building?.extent || E), px * 31 + py) : null;
+    for (let fi = 0; fi < bldF.length; fi++) {
+      const ft = bldF[fi];
       if (ft.type !== 3 || ft.props.hide_3d) continue;
-      const h = Number(ft.props.render_height) || 0, mh = Number(ft.props.render_min_height) || 0;
-      if (h <= mh) continue;
-      if (lod.bld === 'tall' && h < 18) continue;
-      for (const poly of polygons(ft.geom)) {
+      const h0 = Number(ft.props.render_height) || 0, mh = Number(ft.props.render_min_height) || 0;
+      if (h0 <= mh) continue;
+      const eh = est?.[fi]; // só nas feições sem dado de altura; mesma ordem de polígonos (a conversão não inverte anéis)
+      if (!eh && lod.bld === 'tall' && h0 < 18) continue;
+      const polys = polygons(ft.geom);
+      for (let pi = 0; pi < polys.length; pi++) {
+        const poly = polys[pi], h = eh?.[pi] || h0;
+        if (lod.bld === 'tall' && h < 18) continue;
         const o = poly.outer;
         let cx = 0, cy = 0;
         for (let i = 1; i < o.length; i++) { cx += o[i][0]; cy += o[i][1]; }
@@ -444,9 +465,6 @@ async function buildChunk({ z, x, y, S, opts }) {
       g.i.push(a, base + e, b, b, base + e, base + e2);
     }
     result.ground = g.out(transfer);
-    let lo = Infinity, hi = -Infinity;
-    for (let k = 0; k < H.length; k++) { if (H[k] < lo) lo = H[k]; if (H[k] > hi) hi = H[k]; }
-    result.minH = lo; result.maxH = hi;
   }
 
   // ---- ruas em 3D (asfalto, pontes, faixas)

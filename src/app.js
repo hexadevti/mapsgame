@@ -1,7 +1,6 @@
-// MapsGame — motor novo.
+// MapsGame.
 // O MapLibre serve só para escolher o lugar (mapa 2D). A cena 3D é three.js puro, com canvas e câmera
 // próprios, montada em blocos por workers (ver engine/world.js e engine/worker.js).
-// O motor antigo continua acessível com ?engine=old.
 
 import * as THREE from 'three';
 import { CITIES } from './cities.js';
@@ -11,6 +10,7 @@ import { atmo, makeSkyMaterial, skyLayer, fogLayer, cloudShadowLayer } from './l
 import { toneLayer, vignetteLayer, flareLayer, motionLayer } from './layers/camera-fx.js';
 import { LayerManager } from './layers/manager.js';
 import { roadsLayer, riverBedLayer } from './layers/roads.js';
+import { heightsLayer, overtureLayer } from './layers/buildings.js';
 
 const $ = (id) => document.getElementById(id);
 const DEG = Math.PI / 180;
@@ -19,14 +19,8 @@ const EYE = 1.7;
 const MAX_ALT = 6000;
 const CAM_MIN_PITCH = -89, CAM_MAX_PITCH = 35;
 const HORIZON = new THREE.Color('#dde7ef');
-const ZENITH = new THREE.Color('#7aa6d6');
 
-// interface que só faz sentido no motor antigo
-$('style-toggle').classList.add('hidden');
-for (const id of ['goto-pos', 'new-point']) $(id).remove();
 // 📍 Coordenadas: copia um link que reabre exatamente esta vista (origem do cenário + posição/direção da câmera)
-$('copy-pos').textContent = '📍 Coordenadas';
-$('copy-pos').title = 'Copia um link que reabre esta mesma vista (posição, altura e direção da câmera)';
 $('copy-pos').addEventListener('click', async (e) => {
   const btn = e.currentTarget; btn.blur();
   if (!sceneLL) return;
@@ -41,9 +35,7 @@ $('copy-pos').addEventListener('click', async (e) => {
   btn.textContent = ok ? '✅ Link copiado' : '📍 Coordenadas';
   setTimeout(() => { btn.textContent = '📍 Coordenadas'; }, 1800);
 });
-const walkBtn = document.createElement('button');
-walkBtn.id = 'walk-btn'; walkBtn.type = 'button';
-$('menu-btn').before(walkBtn);
+const walkBtn = $('walk-btn');
 const HINT_FLY = '<kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> mover · <kbd>E</kbd> sobe · <kbd>Q</kbd> desce · <kbd>Shift</kbd> devagar · Botão direito: girar · Botão do meio: arrastar · Roda: zoom · <kbd>P</kbd> pedestre';
 const HINT_WALK = '<kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> andar · <kbd>Espaço</kbd> pula · <kbd>Shift</kbd> corre · Botão direito: girar câmera · Roda: aproximar (até 1ª pessoa) · <kbd>P</kbd> voar';
 
@@ -238,7 +230,7 @@ canvas.addEventListener('wheel', (e) => {
   let hit;
   if (lastWheel && now - lastWheel.t < 80 && Math.hypot(e.clientX - lastWheel.x, e.clientY - lastWheel.y) < 4) hit = lastWheel.hit;
   else { hit = pickAt(e.clientX, e.clientY); lastWheel = { t: now, x: e.clientX, y: e.clientY, hit }; }
-  const dir = hit ? setRay(e.clientX, e.clientY) : setRay(e.clientX, e.clientY);
+  const dir = setRay(e.clientX, e.clientY);
   const dist = hit ? hit.p.distanceTo(cam.pos) : Math.max(50, camHeight() * 3);
   let move = dist * (1 - Math.exp(delta * 0.0015));
   const pending = camZoom.dot(dir);
@@ -328,7 +320,6 @@ function setCamMode(m) {
   walkBtn.textContent = m === 'walk' ? '🕊️ Voar (P)' : '🚶 Andar (P)';
   $('viewer-hint').innerHTML = m === 'walk' ? HINT_WALK : HINT_FLY;
 }
-walkBtn.textContent = '🚶 Andar (P)';
 $('viewer-hint').innerHTML = HINT_FLY;
 window.addEventListener('keydown', (e) => {
   if (e.code !== 'KeyP' || state !== 'exploring' || e.target instanceof HTMLInputElement || e.ctrlKey || e.metaKey || e.altKey) return;
@@ -404,14 +395,12 @@ const layersPanel = $('layers-panel');
 const layers = new LayerManager({
   THREE, scene, renderer, camera, world, walker, sky, sun, hemi, ped, keys, cam, sunDir: SUN_DIR,
   mode: () => camMode, active: () => state === 'exploring',
-}, layersPanel).add(roadsLayer, riverBedLayer, skyLayer, fogLayer, cloudShadowLayer, toneLayer, vignetteLayer, flareLayer, motionLayer);
+}, layersPanel).add(roadsLayer, riverBedLayer, heightsLayer, overtureLayer, skyLayer, fogLayer, cloudShadowLayer, toneLayer, vignetteLayer, flareLayer, motionLayer);
 const toggleLayers = () => layersPanel.classList.toggle('hidden');
 $('layers-btn').addEventListener('click', (e) => { e.currentTarget.blur(); toggleLayers(); });
 window.addEventListener('keydown', (e) => {
   if (e.code === 'KeyL' && state === 'exploring' && !(e.target instanceof HTMLInputElement) && !e.ctrlKey && !e.metaKey && !e.altKey) toggleLayers();
 });
-$('layers-btn').textContent = '🗂️ Camadas (L)';
-$('layers-btn').title = 'Liga e desliga as melhorias visuais';
 
 // ---------------------------------------------------------------- laço
 const stats = new URLSearchParams(location.search).has('stats') ? document.body.appendChild(Object.assign(document.createElement('div'), { id: 'stats3d' })) : null;
@@ -533,7 +522,6 @@ map.getCanvas().addEventListener('pointerup', (e) => {
   openScene({ lng: ll.lng, lat: ll.lat });
 });
 
-
 // ---------------------------------------------------------------- interface
 function showMenu() {
   $('menu').classList.remove('hidden');
@@ -549,7 +537,6 @@ function showMessage(title, text) {
 function showProgress(title, text) {
   showMessage(title, text);
   $('progress').classList.remove('hidden');
-  $('progress-list').innerHTML = '';
   setProgress(0);
 }
 function setProgress(fr) {

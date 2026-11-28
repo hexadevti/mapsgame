@@ -5,10 +5,9 @@
 // isso é fatal (a rua sobe e desce cada quarteirão). Aqui aplicamos uma
 // "abertura morfológica" (mínimo e depois máximo numa janela de ~100 m), que
 // remove saliências mais estreitas que a janela e preserva rampas e encostas,
-// seguida de um leve desfoque. O MapLibre recebe esses tiles pelo protocolo
-// `ground://` e o modo carro amostra exatamente os mesmos dados.
+// seguida de um leve desfoque.
 
-export const TERRARIUM_URL = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
+const TERRARIUM_URL = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
 const SIZE = 256;
 const PAD = 16;                 // pixels emprestados dos tiles vizinhos
 const OPEN_WIDTH_M = 100;       // largura da janela da abertura
@@ -118,26 +117,4 @@ export function groundTile(z, x, y) {
     smooth.set(key, buildSmooth(z, x, y).catch((e) => { smooth.delete(key); throw e; }));
   }
   return smooth.get(key);
-}
-
-async function encodePng(heights) {
-  const img = new ImageData(SIZE, SIZE);
-  const d = img.data;
-  for (let i = 0; i < heights.length; i++) {
-    const v = Math.max(0, Math.min(65535.99, heights[i] + 32768));
-    const r = Math.floor(v / 256), g = Math.floor(v - r * 256), bl = Math.floor((v - Math.floor(v)) * 256);
-    d[i * 4] = r; d[i * 4 + 1] = g; d[i * 4 + 2] = bl; d[i * 4 + 3] = 255;
-  }
-  const c = new OffscreenCanvas(SIZE, SIZE);
-  c.getContext('2d').putImageData(img, 0, 0);
-  return (await c.convertToBlob({ type: 'image/png' })).arrayBuffer();
-}
-
-/** Registra o protocolo `ground://z/x/y` no MapLibre. */
-export function registerGroundProtocol(maplibregl) {
-  maplibregl.addProtocol('ground', async (params) => {
-    const m = /ground:\/\/(\d+)\/(-?\d+)\/(-?\d+)/.exec(params.url);
-    const [z, x, y] = [+m[1], +m[2], +m[3]];
-    return { data: await encodePng(await groundTile(z, x, y)) };
-  });
 }

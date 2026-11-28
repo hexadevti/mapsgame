@@ -13,8 +13,6 @@ const TYPES = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.svg': 'image/svg+xml',
-  '.glb': 'model/gltf-binary',
-  '.gltf': 'model/gltf+json',
 };
 
 http.createServer((req, res) => {

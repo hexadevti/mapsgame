@@ -17,8 +17,6 @@ const key = (z, x, y) => `${z}/${x}/${y}`;
 
 export class World {
   constructor(scene, renderer) {
-    this.scene = scene;
-    this.renderer = renderer;
     this.root = new THREE.Group();
     scene.add(this.root);
     this.chunks = new Map();     // key -> chunk
@@ -48,7 +46,7 @@ export class World {
     this.matBld.shadowSide = THREE.BackSide;
     // pontes, pilares, muros e emboques (camada "Ruas realistas"): projetam sombra
     this.matStruct = new THREE.MeshLambertMaterial({ vertexColors: true });
-    this.opts = { realRoads: false, riverBeds: false };
+    this.opts = { realRoads: false, riverBeds: false, estHeights: false, overture: false };
     this.matTree = new THREE.MeshLambertMaterial({ vertexColors: true });
     this.matTree.shadowSide = THREE.BackSide;
     this.treeGeo = makeTreeGeometry();
@@ -61,7 +59,7 @@ export class World {
   setOption(k, v) {
     if (this.opts[k] === v) return;
     this.opts = { ...this.opts, [k]: v };
-    for (const c of this.chunks.values()) if (k === 'riverBeds' || c.z === MAX_Z) c.stale = true; // leito dos rios muda o relevo de todos os níveis
+    for (const c of this.chunks.values()) if (k === 'riverBeds' || k === 'estHeights' || k === 'overture' || c.z === MAX_Z) c.stale = true; // leito dos rios muda o relevo, e a altura estimada os prédios, de todos os níveis
   }
 
   // ------------------------------------------------------------ projeção
@@ -72,10 +70,6 @@ export class World {
     this.mx0 = (lng + 180) / 360;
     this.my0 = (1 - Math.log(Math.tan(lat * DEG) + 1 / Math.cos(lat * DEG)) / Math.PI) / 2;
     this.K = C * Math.cos(lat * DEG); // metros por unidade de Mercator na latitude da origem
-  }
-  toLocal(lng, lat) {
-    const mx = (lng + 180) / 360, my = (1 - Math.log(Math.tan(lat * DEG) + 1 / Math.cos(lat * DEG)) / Math.PI) / 2;
-    return { x: (mx - this.mx0) * this.K, z: (my - this.my0) * this.K };
   }
   toLngLat(x, z) {
     const mx = x / this.K + this.mx0, my = z / this.K + this.my0;
@@ -241,7 +235,7 @@ export class World {
     ground.receiveShadow = true;
     ground.userData.ground = true;
     g.add(ground);
-    c.N = msg.N; c.S = msg.S; c.heights = msg.ground.pos; c.minH = msg.minH; c.maxH = msg.maxH;
+    c.N = msg.N; c.S = msg.S; c.heights = msg.ground.pos;
     c.ground = ground;
     if (msg.roads) {
       const r = new THREE.Mesh(geo(msg.roads), this.matRoad);

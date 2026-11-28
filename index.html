@@ -18,45 +18,22 @@
 
   <!-- Barra do visualizador -->
   <div id="viewer-ui" class="hidden">
-    <div id="viewer-hint">
-      Esquerdo: mover · Direito: girar/inclinar · Meio: orbitar · Roda: zoom · <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd>/setas voar · <kbd>E</kbd>/<kbd>Q</kbd> sobe/desce · <kbd>Shift</kbd> rápido
-    </div>
+    <div id="viewer-hint"></div>
     <span id="place-name"></span>
-    <button id="style-toggle" type="button" title="Alterna entre o visual realista e o estilizado">📷 Realista (T)</button>
-    <button id="layers-btn" type="button" title="Escolhe o que aparece: cenário 3D, foto de satélite, mapa, relevo…">🗂️ Camadas (L)</button>
-    <button id="copy-pos" type="button" title="Copia a latitude e a longitude do ponto no centro da tela">📋 Copiar lat, lng</button>
-    <button id="goto-pos" type="button" title="Abre o cenário numa latitude e longitude">🧭 Ir para lat, lng</button>
-    <button id="new-point" type="button">📍 Outro ponto</button>
+    <button id="layers-btn" type="button" title="Liga e desliga as melhorias visuais">🗂️ Camadas (L)</button>
+    <button id="copy-pos" type="button" title="Copia um link que reabre esta mesma vista (posição, altura e direção da câmera)">📍 Coordenadas</button>
+    <button id="walk-btn" type="button">🚶 Andar (P)</button>
     <button id="menu-btn" type="button">☰ Menu</button>
   </div>
-  <!-- Painel de camadas -->
-  <div id="layers-panel" class="hidden">
-    <div class="lp-head"><strong>🗂️ Camadas</strong><button id="layers-close" type="button" title="Fechar (L)">✕</button></div>
-    <div class="lp-group">Cenário 3D (montado)</div>
-    <label><input type="checkbox" data-layer="scene" /> Cenário 3D</label>
-    <div class="lp-sub">
-      <label><input type="checkbox" data-layer="scene-ground" /> Chão: ruas, calçadas, água, placas</label>
-      <label><input type="checkbox" data-layer="scene-buildings" /> Prédios</label>
-      <label><input type="checkbox" data-layer="scene-green" /> Árvores e gramados</label>
-      <label><input type="checkbox" data-layer="scene-props" /> Mobiliário: postes, carros, bancos</label>
-    </div>
-    <div class="lp-group">Dados de origem</div>
-    <label><input type="checkbox" data-layer="satellite" /> Foto de satélite <small>(Esri)</small></label>
-    <div class="lp-sub"><label class="lp-range">Opacidade <input type="range" min="0.1" max="1" step="0.05" data-layer="satOpacity" /></label></div>
-    <label><input type="checkbox" data-layer="map" /> Mapa <small>(OpenStreetMap: ruas, quadras, uso do solo)</small></label>
-    <label><input type="checkbox" data-layer="labels" /> Rótulos <small>(nomes de lugares)</small></label>
-    <label><input type="checkbox" data-layer="hillshade" /> Relevo sombreado <small>(AWS Terrain)</small></label>
-    <label><input type="checkbox" data-layer="mapBuildings" /> Prédios 3D do mapa <small>(OpenFreeMap)</small></label>
-    <label><input type="checkbox" data-layer="far" /> Versão simplificada de longe</label>
-    <p class="lp-note">Dentro da área montada o chão 3D cobre a foto e o mapa: desligue <em>Chão</em> (ou o cenário inteiro) para vê-los por baixo. Sem os nossos prédios, aparecem os do mapa.</p>
-  </div>
-  <div id="loading-more" class="hidden"><span id="loading-more-text">Montando a vizinhança…</span><div class="mini-track"><div id="loading-more-bar"></div></div></div>
+  <!-- Painel de camadas (preenchido por src/layers/manager.js) -->
+  <div id="layers-panel" class="hidden"></div>
+  <div id="loading-more" class="hidden"><span id="loading-more-text"></span></div>
 
   <!-- Menu -->
   <div id="menu" class="overlay">
     <div class="panel">
       <h1>🏙️ MapsGame</h1>
-      <p class="sub">Escolha uma cidade, clique num ponto e explore o cenário 3D montado com dados do OpenStreetMap e foto de satélite.</p>
+      <p class="sub">Escolha uma cidade, clique num ponto e explore o cenário 3D montado com dados do OpenStreetMap.</p>
       <form id="search-form">
         <input id="search-input" type="text" placeholder="Buscar qualquer cidade ou lugar..." autocomplete="off" />
         <button type="submit">Buscar</button>
@@ -66,16 +43,20 @@
       <details class="help">
         <summary>Controles</summary>
         <table>
-          <tr><td colspan="2"><strong>Mouse</strong></td></tr>
-          <tr><td>Botão esquerdo + arrastar</td><td>Mover (pan)</td></tr>
+          <tr><td colspan="2"><strong>Voando</strong></td></tr>
           <tr><td>Botão direito + arrastar</td><td>Girar e inclinar a câmera</td></tr>
-          <tr><td>Botão do meio + arrastar</td><td>Orbitar em volta do ponto</td></tr>
+          <tr><td>Botão do meio + arrastar</td><td>Arrastar o cenário</td></tr>
           <tr><td>Roda do mouse</td><td>Zoom em direção ao cursor</td></tr>
-          <tr><td colspan="2"><strong>Teclado</strong></td></tr>
-          <tr><td><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> / setas</td><td>Voar</td></tr>
+          <tr><td><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> / setas</td><td>Mover</td></tr>
           <tr><td><kbd>E</kbd> / <kbd>Q</kbd></td><td>Subir / descer</td></tr>
-          <tr><td><kbd>Shift</kbd></td><td>Mais rápido</td></tr>
-          <tr><td><kbd>T</kbd></td><td>Estilo realista / brinquedo</td></tr>
+          <tr><td><kbd>Shift</kbd></td><td>Mais devagar</td></tr>
+          <tr><td colspan="2"><strong>A pé</strong></td></tr>
+          <tr><td><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> / setas</td><td>Andar</td></tr>
+          <tr><td><kbd>Espaço</kbd> / <kbd>Shift</kbd></td><td>Pular / correr</td></tr>
+          <tr><td>Roda do mouse</td><td>Aproximar a câmera (até 1ª pessoa)</td></tr>
+          <tr><td colspan="2"><strong>Geral</strong></td></tr>
+          <tr><td><kbd>P</kbd></td><td>Alternar voar / andar</td></tr>
+          <tr><td><kbd>L</kbd></td><td>Camadas de melhoria</td></tr>
           <tr><td><kbd>Esc</kbd></td><td>Menu</td></tr>
         </table>
       </details>
@@ -90,7 +71,6 @@
       <div id="progress" class="hidden">
         <div class="track"><div id="progress-bar"></div></div>
         <div id="progress-pct">0%</div>
-        <ul id="progress-list"></ul>
       </div>
     </div>
   </div>
@@ -102,6 +82,6 @@
       "three/addons/": "https://unpkg.com/three@0.187.0/examples/jsm/"
     } }
   </script>
-  <script type="module" src="src/boot.js"></script>
+  <script type="module" src="src/app.js"></script>
 </body>
 </html>

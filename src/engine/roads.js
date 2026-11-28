@@ -15,7 +15,17 @@
 //  - cruzamento em nível: a pista do braço acaba na borda da via cruzada (+ raio de esquina); retenção só
 //    no braço de classe menor.
 //  - túnel: só vias de verdade (não serviço/trilha) com 30 m ou mais; o resto continua de fora, como antes.
-//  - a trincheira do túnel abre um furo no chão (alfa da textura) que as paredes de contenção fecham.
+//    Perfil calculado no grafo dos túneis (pedaços emendados = um túnel só), com quatro regras:
+//     T1. continuidade: na boca o túnel tem exatamente a cota final da via de acesso. A via nem sempre consegue
+//         descer tudo (cruzamento em nível perto, rampa da classe): o túnel parte de onde ela chegou.
+//     T2. greide: reta entre as bocas; só desce mais onde a cobertura exige, e nunca acima do limite de rampa
+//         da classe. Não acompanha as ondulações do morro.
+//     T3. cobertura: o teto (5,6 m de gabarito) fica 1,9 m abaixo do chão e 1 m abaixo do piso de toda via que
+//         cruza por cima. Exceção: o corte de emboque, os primeiros 30 m a partir de cada boca.
+//     T4. boca: a via de acesso desce em trincheira só o que o terreno não sobe no corte de emboque. Chão plano
+//         (passagem subterrânea): desce a profundidade inteira. Encosta de morro: entra no nível do chão.
+//    Desenho: caixa fechada só onde há terra sobre o teto; o resto é trincheira a céu aberto (furo no chão +
+//    muros de contenção), com parede de emboque onde a caixa começa. Túnel nunca aparece acima da terra.
 
 const DENS = 8;          // m entre pontos ao longo das vias
 // limite rígido de declividade: em trecho apertado a rampa pode chegar a GLIM x a rampa de projeto da classe
@@ -38,7 +48,7 @@ function section(key, p) {
 const DECK_T = 1.1;      // espessura da laje
 const PAR_H = 0.95, PAR_W = 0.3; // guarda-corpo
 const EDGE = 0.15;        // m para fora da borda: onde se decide se ali é borda da plataforma
-const TUN_D = 7.5;       // profundidade do greide dentro do túnel
+const TUN_D = 7.5;       // profundidade do greide dentro do túnel: gabarito + 1,9 m de cobertura
 const TUN_CL = 5.6;      // altura do teto do túnel
 const PIER_STEP = 30;
 
@@ -530,16 +540,150 @@ function buildModel(tiles, G, mRaw) {
     }
   }
 
-  // ---- túneis: greide abaixo da corda entre os emboques (como antes)
-  for (const t of tunnels) {
-    t.pts = densify(t.raw, mRaw);
-    const P = t.pts, n = P.length, L = P[n - 1][3];
-    for (const q of P) q[4] = G(q[0], q[1]);
-    const G0 = P[0][4], G1 = P[n - 1][4];
-    for (const q of P) q[2] = Math.min(G0 + (G1 - G0) * (q[3] / L) - TUN_D, q[4] - TUN_D) - q[4];
-    const open = (q) => { const id = nid.get(ck(q)); return id !== undefined && adj[id].length > 0; };
-    t.open0 = open(t.raw[0]); t.open1 = open(t.raw[t.raw.length - 1]);
+  // ---- túneis, 1ª parte (regras T1–T4 do cabeçalho): grafo dos túneis e teto de cota de cada ponto
+  // Nó = ponto do eixo (a cada DENS m); vértices iguais de túneis diferentes são o mesmo nó, então o túnel
+  // partido em vários pedaços (ou em vários tiles) tem um perfil só. Boca = nó que também é de via de superfície.
+  const TN = { g: [], adj: [], open: [], fam: [], key: [], zc: null };
+  // menor cota vence e sobe pela rampa de cada trecho (x mul): o perfil mais alto que respeita todos os tetos
+  const tunRelax = (z, seeds, mul) => {
+    const heap = [];
+    for (const i of seeds) heapPush(heap, -z[i], i);
+    while (heap.length) {
+      const [v, i] = heapPop(heap);
+      if (-v > z[i] + 1e-9) continue;
+      const a = TN.adj[i];
+      for (let k = 0; k < a.length; k += 3) {
+        const nz = z[i] + a[k + 2] * mul * a[k + 1];
+        if (nz < z[a[k]] - 1e-9) { z[a[k]] = nz; heapPush(heap, -nz, a[k]); }
+      }
+    }
+  };
+  {
+    const tk = new Map(), LC = 30; // LC = comprimento do corte de emboque
+    const node = (q, fam) => {
+      const k = q[5] ? ck(q) : null;
+      let i = k === null ? undefined : tk.get(k);
+      if (i === undefined) {
+        i = TN.g.length; if (k !== null) tk.set(k, i);
+        const id = k === null ? undefined : nid.get(k);
+        TN.g.push(G(q[0], q[1])); TN.adj.push([]); TN.fam.push(fam); TN.key.push(k);
+        TN.open.push(id !== undefined && adj[id].length > 0 ? id : -1);
+      }
+      return i;
+    };
+    for (const t of tunnels) {
+      const P = t.pts = densify(t.raw, mRaw);
+      t.tn = P.map((q) => node(q, t.fam));
+      for (let k = 0; k < P.length; k++) {
+        P[k][4] = TN.g[t.tn[k]];
+        if (!k) continue;
+        const a = t.tn[k - 1], b = t.tn[k], len = P[k][3] - P[k - 1][3];
+        TN.adj[a].push(b, len, t.g); TN.adj[b].push(a, len, t.g);
+      }
+      t.open0 = TN.open[t.tn[0]] >= 0; t.open1 = TN.open[t.tn[P.length - 1]] >= 0;
+    }
+    const n = TN.g.length, c = new Float64Array(n).fill(Infinity), cut = new Uint8Array(n);
+    // T4: profundidade da boca = o que o terreno NÃO sobe nos primeiros LC metros (chão plano: tudo; encosta: nada)
+    for (let p = 0; p < n; p++) {
+      if (TN.open[p] < 0) continue;
+      let rise = 0;
+      const dist = new Map([[p, 0]]), st = [p];
+      while (st.length) {
+        const i = st.pop(), d = dist.get(i), a = TN.adj[i];
+        cut[i] = 1; rise = Math.max(rise, TN.g[i] - TN.g[p]);
+        for (let k = 0; k < a.length; k += 3) {
+          const nd = d + a[k + 1];
+          if (nd <= LC && nd < (dist.get(a[k]) ?? Infinity)) { dist.set(a[k], nd); st.push(a[k]); }
+        }
+      }
+      c[p] = TN.g[p] - Math.max(0, TUN_D - rise);
+    }
+    // T3: fora do corte de emboque, cobertura inteira; dentro dele o piso só não pode ficar acima do chão
+    for (let i = 0; i < n; i++) if (TN.open[i] < 0) c[i] = cut[i] ? TN.g[i] : TN.g[i] - TUN_D;
+    tunRelax(c, c.keys(), 1);
+    TN.zc = c;
+    for (const t of tunnels) for (let k = 0; k < t.pts.length; k++) t.pts[k][2] = c[t.tn[k]] - t.pts[k][4]; // provisório: o definitivo sai em tunnelFinal
   }
+  // ---- túneis, 2ª parte: perfil definitivo, depois que as vias de superfície têm a cota final
+  const tunnelFinal = () => {
+    const n = TN.g.length;
+    if (!n) return;
+    const zc = TN.zc, zA = new Float64Array(n).fill(NaN), byKey = new Map();
+    for (let i = 0; i < n; i++) if (TN.open[i] >= 0) byKey.set(TN.key[i], i);
+    const SG = 32 / mRaw, sg = new Map(), segs = [];
+    for (const t of tunnels) for (let k = 1; k < t.pts.length; k++) {
+      const a = t.pts[k - 1], b = t.pts[k], id = segs.length; segs.push(t, k);
+      for (let x = Math.floor(Math.min(a[0], b[0]) / SG); x <= Math.floor(Math.max(a[0], b[0]) / SG); x++)
+        for (let y = Math.floor(Math.min(a[1], b[1]) / SG); y <= Math.floor(Math.max(a[1], b[1]) / SG); y++) {
+          const cc = x * 16411 + y; let l = sg.get(cc); if (!l) sg.set(cc, (l = [])); l.push(id);
+        }
+    }
+    // relevo do ponto: as vias que o modelo entrega (out) já o têm em q[4]; as de fora da área, não
+    const inOut = new Set(out), low = [];
+    let hasG = false;
+    const za = (q) => (hasG || q[4] ? q[4] : G(q[0], q[1])) + q[2];
+    for (const ln of lines) {
+      if (ln.kind === 'tunnel' || !ln.pts || ln.pts.length < 2) continue;
+      const P = ln.pts, m = P.length;
+      hasG = inOut.has(ln);
+      for (let k = 0; k < m; k++) {
+        const q = P[k];
+        // T1: cota da via de acesso na boca
+        if (q[5] || k === 0 || k === m - 1) { const i = byKey.get(ck(q)); if (i !== undefined && !(zA[i] >= za(q))) zA[i] = za(q); }
+        if (!k || ln.kind) continue;
+        // T3: o teto fica 1 m abaixo do piso de toda via de chão que cruza por cima (inclusive via em trincheira)
+        const c = P[k - 1];
+        for (let x = Math.floor(Math.min(c[0], q[0]) / SG); x <= Math.floor(Math.max(c[0], q[0]) / SG); x++)
+          for (let y = Math.floor(Math.min(c[1], q[1]) / SG); y <= Math.floor(Math.max(c[1], q[1]) / SG); y++) {
+            const l = sg.get(x * 16411 + y);
+            if (!l) continue;
+            for (const id of l) {
+              const t = segs[id], kt = segs[id + 1], a = t.pts[kt - 1], b = t.pts[kt];
+              const rx = b[0] - a[0], ry = b[1] - a[1], sx = q[0] - c[0], sy = q[1] - c[1], den = rx * sy - ry * sx;
+              if (Math.abs(den) < 1e-9) continue;
+              const u = ((c[0] - a[0]) * sy - (c[1] - a[1]) * sx) / den, v = ((c[0] - a[0]) * ry - (c[1] - a[1]) * rx) / den;
+              if (u < 0 || u > 1 || v < 0 || v > 1) continue;
+              const na = t.tn[kt - 1], nb = t.tn[kt], len = b[3] - a[3];
+              if ((TN.open[na] >= 0 && u * len < 3) || (TN.open[nb] >= 0 && (1 - u) * len < 3)) continue; // é a própria via de acesso, na boca
+              const lim = za(c) + (za(q) - za(c)) * v - TUN_CL - 1;
+              for (const i of [na, nb]) if (lim < zc[i] - 1e-6) { zc[i] = lim; low.push(i); }
+            }
+          }
+      }
+    }
+    tunRelax(zc, low, 1);
+    for (let i = 0; i < n; i++) if (TN.open[i] >= 0 && !(zA[i] === zA[i])) zA[i] = zc[i]; // boca sem via neste modelo
+    // T2: corda reta entre as duas bocas mais próximas (mesma construção da corda das pontes)
+    const t1 = new Int32Array(n).fill(-1), t2 = new Int32Array(n).fill(-1), d1 = new Float64Array(n), d2 = new Float64Array(n), heap = [];
+    for (let i = 0; i < n; i++) if (TN.open[i] >= 0) heapPush(heap, 0, i, i);
+    while (heap.length) {
+      const [v, id, t] = heapPop(heap);
+      if (t1[id] === t || t2[id] >= 0) continue;
+      if (t1[id] < 0) { t1[id] = t; d1[id] = -v; } else { t2[id] = t; d2[id] = -v; }
+      if (t !== id && TN.open[id] >= 0) continue;
+      const a = TN.adj[id];
+      for (let k = 0; k < a.length; k += 3) { const nb = a[k]; if (t2[nb] < 0 && t1[nb] !== t) heapPush(heap, v - a[k + 1], nb, t); }
+    }
+    // piso: a partir de cada boca o túnel não desce mais depressa que o limite da classe (T1 vence a cobertura)
+    const F = new Float64Array(n).fill(-Infinity);
+    for (let i = 0; i < n; i++) if (TN.open[i] >= 0) { F[i] = zA[i]; heapPush(heap, zA[i], i); }
+    while (heap.length) {
+      const [v, i] = heapPop(heap);
+      if (v < F[i] - 1e-9) continue;
+      const a = TN.adj[i];
+      for (let k = 0; k < a.length; k += 3) {
+        const nv = F[i] - a[k + 2] * GLIM * a[k + 1];
+        if (nv > F[a[k]] + 1e-9) { F[a[k]] = nv; heapPush(heap, nv, a[k]); }
+      }
+    }
+    const z = new Float64Array(n);
+    for (let i = 0; i < n; i++) {
+      const H = TN.open[i] >= 0 ? zA[i] : t1[i] < 0 ? Infinity : t2[i] >= 0 ? (zA[t1[i]] * d2[i] + zA[t2[i]] * d1[i]) / (d1[i] + d2[i] || 1) : zA[t1[i]];
+      z[i] = Math.max(Math.min(H, zc[i]), F[i]);
+    }
+    tunRelax(z, z.keys(), GLIM); // nenhum trecho acima do limite de rampa (as bocas não mexem: o piso F já garante)
+    for (const t of tunnels) for (let k = 0; k < t.pts.length; k++) t.pts[k][2] = z[t.tn[k]] - t.pts[k][4];
+  };
 
   // ---- 4) propagação das cotas exigidas pelo grafo (maior valor vence; cai a rampa de cada via por metro)
   const up = new Float64Array(N), down = new Float64Array(N); // 64 bits: o heap compara com o valor guardado
@@ -684,15 +828,13 @@ function buildModel(tiles, G, mRaw) {
     }
   }
   for (const { fam, heap, relax } of FAM) {
-    // trincheira de acesso aos túneis
-    for (const t of tunnels) {
-      if (t.fam !== fam) continue;
-      for (const q of t.pts) {
-        if (!q[5]) continue;
-        const id = nid.get(ck(q)), v = VT(-q[2]);
-        if (id === undefined || v <= down[id]) continue;
-        down[id] = v; downH[id] = -q[2]; heapPush(heap, v, id);
-      }
+    // trincheira de acesso aos túneis: a via desce até a cota da boca (T4)
+    for (let i = 0; i < TN.g.length; i++) {
+      const id = TN.open[i];
+      if (id < 0 || TN.fam[i] !== fam) continue;
+      const dep = TN.g[i] - TN.zc[i], v = VT(dep);
+      if (dep <= 0 || v <= down[id]) continue;
+      down[id] = v; downH[id] = dep; heapPush(heap, v, id);
     }
     relax(down, downH);
   }
@@ -865,39 +1007,6 @@ function buildModel(tiles, G, mRaw) {
     for (let i = 0; i < nVar; i++) if (D[i]) { Dlo[i] = (Dlo[i] ?? 0) - D[i]; Dhi[i] = (Dhi[i] ?? Infinity) - D[i]; }
   };
   vcurve();
-  // ---- 5b) túnel passa por baixo de TUDO que cruza: sob uma via rebaixada (trincheira) o teto fica 1 m abaixo
-  // do piso dela; o túnel mergulha ali em rampa suave (a profundidade fixa servia só sob vias no chão)
-  {
-    const low = [];
-    for (const ln of lines) {
-      if (ln.kind || !ln.pts) continue;
-      const P = ln.pts;
-      for (let k = 1; k < P.length; k++) if (P[k - 1][2] < -1 || P[k][2] < -1) low.push(P[k - 1], P[k]);
-    }
-    if (low.length) for (const t of tunnels) {
-      const P = t.pts;
-      for (let pass = 0; pass < 3; pass++) {
-        let worst = 0, ws = 0;
-        for (let k = 1; k < P.length; k++) {
-          const a = P[k - 1], b = P[k];
-          for (let i = 0; i < low.length; i += 2) {
-            const c = low[i], d = low[i + 1];
-            const rx = b[0] - a[0], ry = b[1] - a[1], sx = d[0] - c[0], sy = d[1] - c[1], den = rx * sy - ry * sx;
-            if (Math.abs(den) < 1e-9) continue;
-            const u = ((c[0] - a[0]) * sy - (c[1] - a[1]) * sx) / den, v = ((c[0] - a[0]) * ry - (c[1] - a[1]) * rx) / den;
-            if (u < 0 || u > 1 || v < 0 || v > 1) continue;
-            const sc = a[3] + (b[3] - a[3]) * u;
-            if (sc < 3 || sc > P[P.length - 1][3] - 3) continue; // emboque: ali a trincheira é a continuação do próprio túnel
-            const dz = a[2] + (b[2] - a[2]) * u - (c[2] + (d[2] - c[2]) * v - TUN_CL - 1);
-            if (dz > worst) { worst = dz; ws = a[3] + (b[3] - a[3]) * u; }
-          }
-        }
-        if (worst < 0.05) break;
-        const run = Math.max(40, 1.5 * worst / (t.g || 0.05));
-        for (const q of P) { const w = 1 - Math.abs(q[3] - ws) / run; if (w > 0) q[2] -= worst * smooth(Math.min(1, w * 1.5)); }
-      }
-    }
-  }
   // ---- 6) seção cabe na faixa disponível: via em aterro (com muro) ao lado de outra via sem ligação entre as
   // duas não pode invadir a pista vizinha. O dado não traz largura: as duas seções encolhem até caberem lado a
   // lado (acostamento primeiro, depois uma faixa).
@@ -1229,11 +1338,11 @@ function buildModel(tiles, G, mRaw) {
       for (const a of at.values()) {
         if (a.length < 4) continue;
         let hi = -Infinity, lo = Infinity;
-        for (let i = 0; i < a.length; i += 2) { const z = a[i].pts[a[i + 1]][2]; hi = Math.max(hi, z); lo = Math.min(lo, z); }
+        for (let i = 0; i < a.length; i += 2) { if (a[i].kind === 'tunnel') continue; const z = a[i].pts[a[i + 1]][2]; hi = Math.max(hi, z); lo = Math.min(lo, z); } // o túnel não entra: ele parte da cota da via (T1)
         if (hi - lo < 0.05) continue;
         const q = a[0].pts[a[1]];
         if (pass === 0) breaks.push({ t: 'degrau no nó', x: q[0], y: q[1], d: hi - lo, z: hi });
-        for (let i = 0; i < a.length; i += 2) { const dz = hi - a[i].pts[a[i + 1]][2]; if (dz > 1e-3) shift(a[i], a[i + 1], dz); }
+        for (let i = 0; i < a.length; i += 2) { if (a[i].kind === 'tunnel') continue; const dz = hi - a[i].pts[a[i + 1]][2]; if (dz > 1e-3) shift(a[i], a[i + 1], dz); }
         ch = true;
       }
       // C4: declividade dentro do limite da classe: o ponto baixo sobe. No chão vale o greide (altura sobre o
@@ -1252,6 +1361,7 @@ function buildModel(tiles, G, mRaw) {
       }
       if (!ch) break;
     }
+    tunnelFinal(); // as vias de superfície estão na cota final: o túnel sai delas
     // C3: salto dentro da via (só registra: não há correção segura sem saber a causa)
     for (const ln of all) {
       const P = ln.pts;
@@ -1427,17 +1537,6 @@ function clipBox(r, x0, y0, x1, y1) {
   }
   return out.filter((c) => c.length > 1 && (c.length > 2 || inside(c[0]) || inside(c[1])));
 }
-function pointAt(r, t) {
-  let L = 0;
-  for (let k = 1; k < r.length; k++) L += Math.hypot(r[k][0] - r[k - 1][0], r[k][1] - r[k - 1][1]);
-  let want = L * t;
-  for (let k = 1; k < r.length; k++) {
-    const l = Math.hypot(r[k][0] - r[k - 1][0], r[k][1] - r[k - 1][1]);
-    if (want <= l && l > 0) return [r[k - 1][0] + (r[k][0] - r[k - 1][0]) * want / l, r[k - 1][1] + (r[k][1] - r[k - 1][1]) * want / l];
-    want -= l;
-  }
-  return r[r.length - 1];
-}
 function segCross(ax, ay, bx, by, cx, cy, dx, dy) {
   const d1 = (dx - cx) * (ay - cy) - (dy - cy) * (ax - cx), d2 = (dx - cx) * (by - cy) - (dy - cy) * (bx - cx);
   const d3 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax), d4 = (bx - ax) * (dy - ay) - (by - ay) * (dx - ax);
@@ -1577,11 +1676,11 @@ export function buildRoads(model, env, rm, sm) {
         // (reto entre os pontos, sem as ondulações da malha, e igual dos dois lados de cada emenda)
         // a regra é a MESMA para toda via (ponte ou não): só depende do ponto. Assim as duas pistas de uma emenda
         // calculam a mesma cota mesmo quando o relevo da malha difere do relevo do modelo (senão abre degrau)
-        const wA = ln.kind === 'tunnel' ? 1 : smooth((Math.abs(LF[k]) - 0.3) / 1.2);
+        const wA = smooth((Math.abs(LF[k]) - 0.3) / 1.2);
         // leito do rio rebaixado (relevo da malha bem abaixo do original): a via não afunda junto, fica no nível original
         // (rebaixamento medido no próprio ponto: relevo original - relevo da malha; a reta entre vértices distantes
         // ficaria acima do chão em vales e transformaria a rua em falso viaduto)
-        const cut = ln.kind === 'tunnel' ? 0 : gh0(X[k], Z[k]) - GR[k], base = GR[k] + smooth((cut - 0.5) / 1.0) * cut;
+        const cut = gh0(X[k], Z[k]) - GR[k], base = GR[k] + smooth((cut - 0.5) / 1.0) * cut;
         HS[k] = base + yOff + LF[k] + wA * (GG[k] - base);
         if (ln.flat) HS[k] = Math.max(GR[k], GG[k] + LF[k]) + yOff; // nas margens encosta na rua; no vão segue reto
         if (cut > 0.5) LF[k] = HS[k] - yOff - GR[k]; // altura real sobre o chão (estruturas, pintura, pedestre)
@@ -1740,14 +1839,25 @@ export function buildRoads(model, env, rm, sm) {
         }
       }
 
+      // túnel: caixa fechada (paredes + teto) só onde há terra sobre o teto, no eixo e nas duas bordas; onde não
+      // há, o trecho é trincheira a céu aberto (muros de contenção e furo no chão), nunca caixa saindo da terra.
+      // A terra é a maior entre a malha e o relevo original: sob um rio rebaixado o túnel continua fechado.
+      let CL = null;
+      if (tunnel) {
+        const o = half + 0.2, top = (x, z) => Math.max(gh(x, z), gh0(x, z));
+        const CV = new Uint8Array(n);
+        for (let k = 0; k < n; k++) CV[k] = Math.min(top(X[k], Z[k]), top(ex(k, o), ez(k, o)), top(ex(k, -o), ez(k, -o))) >= HS[k] + TUN_CL + 0.3 ? 1 : 0;
+        CL = new Uint8Array(n - 1);
+        for (let k = 0; k < n - 1; k++) CL[k] = CV[k] & CV[k + 1];
+      }
       // estruturas por trecho
       for (let k = 0; k < n - 1; k++) {
         const k1 = k + 1, hi = Math.max(LF[k], LF[k1]), lo = Math.min(LF[k], LF[k1]);
-        if (tunnel) {
+        if (tunnel && CL[k]) {
           const o = half + 0.2;
           for (const sg of [1, -1]) quad(rm, P3(k, sg * o, HS[k] - 0.2), P3(k1, sg * o, HS[k1] - 0.2), P3(k1, sg * o, HS[k1] + TUN_CL), P3(k, sg * o, HS[k] + TUN_CL), side(k, -sg), cTunW);
           quad(rm, P3(k, o, HS[k] + TUN_CL), P3(k1, o, HS[k1] + TUN_CL), P3(k1, -o, HS[k1] + TUN_CL), P3(k, -o, HS[k] + TUN_CL), [0, -1, 0], cTunC);
-        } else if (bridge || hi > 0.2) {
+        } else if (bridge || (!tunnel && hi > 0.2)) {
           // BORDA DA PLATAFORMA (regra única de mureta e parede): pistas no mesmo nível formam uma plataforma só.
           // Cada ponto da borda olha logo para fora (EDGE m): se cai em outra pista no mesmo nível, não é borda
           // (nada a desenhar); se cai em pista pouco mais baixa, é degrau (face sem guarda-corpo); senão é borda
@@ -1852,11 +1962,14 @@ export function buildRoads(model, env, rm, sm) {
           }
         }
       }
-      // emboque: parede de cabeça sobre a boca do túnel, nas pontas que dão para fora
+      // emboque: parede de cabeça sobre a boca do túnel. A boca é onde a caixa fechada começa: na ponta que dá
+      // para a via de acesso e em toda passagem de trincheira aberta para trecho coberto (kk = vizinho coberto)
       if (tunnel) {
-        for (const [k, real, open, dir] of [[0, piece.start, ln.open0, -1], [n - 1, piece.end, ln.open1, 1]]) {
-          if (!real || !open) continue;
-          const kk = dir < 0 ? 1 : n - 2;
+        const heads = [];
+        if (piece.start && ln.open0 && CL[0]) heads.push([0, 1]);
+        if (piece.end && ln.open1 && CL[n - 2]) heads.push([n - 1, n - 2]);
+        for (let k = 1; k < n - 1; k++) if (CL[k - 1] !== CL[k]) heads.push([k, CL[k] ? k + 1 : k - 1]);
+        for (const [k, kk] of heads) {
           let tx = (X[k] - X[kk]), tz = (Z[k] - Z[kk]); const tl = Math.hypot(tx, tz) || 1; tx /= tl; tz /= tl; // para fora
           const o = half + 0.6, nx = -tz, nz = tx, bot = HS[k] + TUN_CL - 0.3;
           const gl = gh(X[k] + nx * o, Z[k] + nz * o), gr = gh(X[k] - nx * o, Z[k] - nz * o);
@@ -1875,10 +1988,11 @@ export function buildRoads(model, env, rm, sm) {
       }
 
       // furo no chão (trincheira), calçada pintada e eixos para o pedestre: só onde a via está no nível do chão
-      if (!tunnel && !bridge) {
+      if (!bridge) {
         let run = null;
         for (let k = 0; k < n; k++) {
-          if (LF[k] < -0.25) { (run ??= []).push([X[k] / m, Z[k] / m]); } else if (run) { holes.push({ pts: run, hw: (half + 0.15) / m }); run = null; }
+          // túnel: só o trecho a céu aberto fura o chão (o ponto coberto que fecha o trecho entra, para o furo chegar à boca)
+          if (LF[k] < -0.25 && (!tunnel || (k > 0 && !CL[k - 1]) || (k < n - 1 && !CL[k]))) { (run ??= []).push([X[k] / m, Z[k] / m]); } else if (run) { holes.push({ pts: run, hw: (half + 0.15) / m }); run = null; }
         }
         if (run) holes.push({ pts: run, hw: (half + 0.15) / m });
       }
