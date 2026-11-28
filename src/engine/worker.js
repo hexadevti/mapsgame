@@ -12,14 +12,14 @@
 
 import earcut from 'https://unpkg.com/earcut@3.0.1/src/earcut.js';
 import { decodeTile, clipLine, polygons } from './tiles.js';
-import { groundTile } from './ground.js';
+import { DEM_MAX, demSampler, heightGrid, groundSampler } from './terrain.js';
+import { Mesh, occupancy } from './mesh.js';
 import { roadModel, buildRoads } from './roads.js';
 import { estimateHeights } from './heights.js';
 import { overtureBuildings } from './overture.js';
 
 const TILEJSON = 'https://tiles.openfreemap.org/planet';
 const MVT_MAX = 14;
-const DEM_MAX = 14;
 const LAYERS = new Set(['transportation', 'building', 'water', 'waterway', 'landcover', 'landuse', 'park']);
 
 const LOD = {
@@ -103,43 +103,6 @@ function estFor(layer, m, seed) {
   return e;
 }
 
-// relevo: amostra bilinear em pixels globais do zoom dz (centros de pixel em i + 0,5)
-async function demSampler(dz, gx0, gy0, gx1, gy1) {
-  const n = 2 ** dz, tiles = new Map();
-  const ty0 = Math.max(0, Math.floor(gy0) >> 8), ty1 = Math.min(n - 1, (Math.floor(gy1) + 1) >> 8);
-  const tx0 = Math.floor(gx0) >> 8, tx1 = (Math.floor(gx1) + 1) >> 8;
-  const jobs = [];
-  for (let ty = ty0; ty <= ty1; ty++) {
-    for (let tx = tx0; tx <= tx1; tx++) {
-      const wx = ((tx % n) + n) % n;
-      jobs.push(groundTile(dz, wx, ty).catch(() => null).then((t) => tiles.set(`${tx}/${ty}`, t)));
-    }
-  }
-  await Promise.all(jobs);
-  const maxG = n * 256 - 1;
-  const px = (gx, gy) => {
-    gy = gy < 0 ? 0 : gy > maxG ? maxG : gy;
-    const t = tiles.get(`${gx >> 8}/${gy >> 8}`);
-    return t ? t[(gy & 255) * 256 + (gx & 255)] : 0;
-  };
-  return (gx, gy) => {
-    const ix = Math.floor(gx), iy = Math.floor(gy), fx = gx - ix, fy = gy - iy;
-    const h = px(ix, iy) * (1 - fx) * (1 - fy) + px(ix + 1, iy) * fx * (1 - fy) + px(ix, iy + 1) * (1 - fx) * fy + px(ix + 1, iy + 1) * fx * fy;
-    return h > 0 ? h : 0; // mar: o Terrarium traz o fundo do oceano
-  };
-}
-
-async function heightGrid(z, x, y, N) {
-  const dz = Math.min(z, DEM_MAX);
-  const s = (2 ** dz * 256) / 2 ** z; // pixels do relevo por unidade de tile
-  const sample = await demSampler(dz, x * s - 0.5, y * s - 0.5, (x + 1) * s - 0.5, (y + 1) * s - 0.5);
-  const H = new Float32Array((N + 1) * (N + 1));
-  for (let j = 0; j <= N; j++) {
-    for (let i = 0; i <= N; i++) H[j * (N + 1) + i] = sample((x + i / N) * s - 0.5, (y + j / N) * s - 0.5);
-  }
-  return H;
-}
-
 // leito dos rios (camada "Leito dos rios"): o relevo afunda sob a água, com margem em rampa de ~1 célula.
 // A máscara é desenhada numa grade alinhada ao mundo (pixel = 1/4 de célula), então blocos vizinhos calculam
 // o mesmo valor nos vértices da emenda. Mar fica como está.
@@ -185,33 +148,6 @@ function carveRivers(H, N, E, m, feats) {
 }
 
 // ---------------------------------------------------------------- malhas
-class Mesh {
-  constructor(withColor = true, withUv = false) { this.p = []; this.n = []; this.c = withColor ? [] : null; this.uv = withUv ? [] : null; this.i = []; }
-  v(x, y, z, nx, ny, nz, col) {
-    this.p.push(x, y, z); this.n.push(nx, ny, nz);
-    if (this.c) this.c.push(col[0], col[1], col[2]);
-    return this.p.length / 3 - 1;
-  }
-  // triângulo com a frente para o lado de (nx, ny, nz)
-  tri(a, b, c, nx, ny, nz) {
-    const p = this.p;
-    const ax = p[a * 3], ay = p[a * 3 + 1], az = p[a * 3 + 2];
-    const ux = p[b * 3] - ax, uy = p[b * 3 + 1] - ay, uz = p[b * 3 + 2] - az;
-    const vx = p[c * 3] - ax, vy = p[c * 3 + 1] - ay, vz = p[c * 3 + 2] - az;
-    const cx = uy * vz - uz * vy, cy = uz * vx - ux * vz, cz = ux * vy - uy * vx;
-    if (cx * nx + cy * ny + cz * nz >= 0) this.i.push(a, b, c); else this.i.push(a, c, b);
-  }
-  get empty() { return this.i.length === 0; }
-  out(transfer) {
-    if (this.empty) return null;
-    const o = { pos: new Float32Array(this.p), nrm: new Float32Array(this.n), idx: new Uint32Array(this.i) };
-    if (this.c) o.col = new Float32Array(this.c);
-    if (this.uv) o.uv = new Float32Array(this.uv);
-    for (const k of Object.keys(o)) transfer.push(o[k].buffer);
-    return o;
-  }
-}
-
 // ---------------------------------------------------------------- montagem de um bloco
 async function buildChunk({ z, x, y, S, opts }) {
   const lod = LOD[Math.min(16, Math.max(12, z))];
@@ -229,15 +165,7 @@ async function buildChunk({ z, x, y, S, opts }) {
   const m = S / E; // metros por unidade do bloco
 
   // altura no chão (mesma triangulação da malha do chão), u/v em metros do bloco
-  const ghOf = (H) => (xm, zm) => {
-    let u = xm / d, v = zm / d;
-    u = u < 0 ? 0 : u > N ? N : u; v = v < 0 ? 0 : v > N ? N : v;
-    let i = Math.floor(u), j = Math.floor(v);
-    if (i >= N) i = N - 1; if (j >= N) j = N - 1;
-    const fx = u - i, fy = v - j, W = N + 1;
-    const h00 = H[j * W + i], h10 = H[j * W + i + 1], h01 = H[(j + 1) * W + i], h11 = H[(j + 1) * W + i + 1];
-    return fx + fy <= 1 ? h00 + fx * (h10 - h00) + fy * (h01 - h00) : h11 + (1 - fx) * (h01 - h11) + (1 - fy) * (h10 - h11);
-  };
+  const ghOf = (H) => groundSampler(H, N, d);
   const gh = ghOf(H);
   const gn = (xm, zm) => {
     const e = d * 0.5;
@@ -305,7 +233,18 @@ async function buildChunk({ z, x, y, S, opts }) {
   let real = null, rmReal = null, smReal = null;
   if (model) {
     rmReal = new Mesh(true); smReal = new Mesh(true);
-    real = buildRoads(model, { toChunk, E, m, gh, gh0, gn, L }, rmReal, smReal);
+    // área ocupada (prédio ou água): ali o aterro não cabe e a via elevada fica com muro de arrimo
+    const occT = occupancy([...bldF, ...feats('water')], E / 8);
+    real = buildRoads(model, { toChunk, E, m, gh, gh0, gn, L, occ: (xm, zm) => occT(xm / m, zm / m) }, rmReal, smReal);
+    // F1 (validação de fluxo): estrutura dentro do gabarito de uma pista é erro de projeto; avisa onde
+    if (real.blocks.length) {
+      console.warn(`[ruas] fluxo: ${real.blocks.length} bloqueio(s) no bloco ${z}/${x}/${y}`);
+      const nm = (ln) => `${ln.key}${ln.kind ? '/' + ln.kind : ''}#${ln.seq}`;
+      for (const b of real.blocks) {
+        const my = (y + b.z / S) / 2 ** z, lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * my))) * 180 / Math.PI, lng = (x + b.x / S) / 2 ** z * 360 - 180;
+        console.warn(`  ${b.t}: ${lat.toFixed(6)},${lng.toFixed(6)} (entra ${b.d.toFixed(1)} m, ${b.h.toFixed(1)} m de altura; de ${nm(b.a)} em ${nm(b.b)})`);
+      }
+    }
   }
 
   // ---- textura do chão
@@ -471,7 +410,6 @@ async function buildChunk({ z, x, y, S, opts }) {
   if (lod.roads === 'mesh') {
     const rm = rmReal ?? new Mesh(true);
     const MARK = L('#f2efe6');
-    const streets = []; // eixos onde o pedestre pode aparecer: x0,z0,x1,z1,meia-largura
     // áreas vetoriais (bordas nítidas de perto): cada triângulo é recortado pelos triângulos da grade do chão,
     // então cada pedaço fica exatamente no plano do relevo. A textura continua com a versão pintada por baixo.
     const drape = (geom, yOff, hex) => {
@@ -519,8 +457,7 @@ async function buildChunk({ z, x, y, S, opts }) {
     for (const ft of feats('landuse')) if (ft.type === 3 && (ft.props.class === 'pitch' || ft.props.class === 'playground' || ft.props.class === 'track')) drape(ft.geom, 0.035, COL.pitch);
     for (const ft of feats('water')) if (ft.type === 3 && ft.props.brunnel !== 'tunnel') drape(ft.geom, 0.045, COL.water);
     const onEdge = (q) => q[0] <= 0.01 || q[1] <= 0.01 || q[0] >= E - 0.01 || q[1] >= E - 0.01;
-    if (real) for (const v of real.streets) streets.push(v);
-    else for (const r of sorted) {
+    if (!real) for (const r of sorted) {
       const col = L(r.st.col), yOff = 0.22 + r.st.rank * 0.035, half = r.w / 2;
       const bridge = r.p.brunnel === 'bridge';
       const marks = r.st.rank >= 2 && r.st.rank <= 5 && !r.p.ramp && r.p.oneway !== 1 && r.p.oneway !== -1 && r.w >= 7;
@@ -540,7 +477,6 @@ async function buildChunk({ z, x, y, S, opts }) {
           }
           if (P.length < 2) continue;
           const n = P.length;
-          if (!r.p.brunnel && r.w < 10.5) for (let k = 0; k < n - 1; k++) streets.push(P[k][0], P[k][1], P[k + 1][0], P[k + 1][1], half);
           let hs;
           if (bridge) {
             // ponta cortada na borda do bloco cai no leito: usa a altura da outra cabeceira
@@ -612,7 +548,6 @@ async function buildChunk({ z, x, y, S, opts }) {
     }
     result.roads = rm.out(transfer);
     if (smReal) result.struct = smReal.out(transfer);
-    if (streets.length) { result.streets = new Float32Array(streets); transfer.push(result.streets.buffer); }
   } else if (flatBridges) {
     // pontes dos blocos distantes: faixa reta entre as cabeceiras (por cima do leito rebaixado)
     const bm = new Mesh(true), major = lod.roads === 'major';
@@ -646,7 +581,6 @@ async function buildChunk({ z, x, y, S, opts }) {
   if (blds.length) {
     const bm = new Mesh(true);
     const full = lod.bld === 'full';
-    const walls = full ? (real ? real.walls.slice() : []) : null; // segmentos de parede para colisão do pedestre: x0,z0,x1,z1,base,topo
     for (const b of blds) {
       const rings = [b.poly.outer, ...b.poly.holes].map((r) => r.map((q) => [q[0] * m, q[1] * m]));
       const outer = rings[0];
@@ -674,7 +608,6 @@ async function buildChunk({ z, x, y, S, opts }) {
           const [x0, z0] = r[k], [x1, z1] = r[k + 1];
           const len = Math.hypot(x1 - x0, z1 - z0);
           if (len < 0.05) continue;
-          if (walls) walls.push(x0, z0, x1, z1, base, top);
           const nx = (z1 - z0) / len, nz = -(x1 - x0) / len; // para fora (lado direito no sentido do anel)
           const quad = (ya, yb2, ca, cb) => {
             const i0 = bm.v(x0, ya, z0, nx, 0, nz, ca);
@@ -702,10 +635,8 @@ async function buildChunk({ z, x, y, S, opts }) {
       }
     }
     result.bld = bm.out(transfer);
-    if (walls?.length) { result.walls = new Float32Array(walls); transfer.push(result.walls.buffer); }
   }
 
-  if (!blds.length && real?.walls.length) { result.walls = new Float32Array(real.walls); transfer.push(result.walls.buffer); }
 
   // ---- árvores (parques e matas), longe de ruas, prédios e água
   if (lod.trees) {

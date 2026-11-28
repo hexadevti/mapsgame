@@ -18,11 +18,10 @@
 
   <!-- Barra do visualizador -->
   <div id="viewer-ui" class="hidden">
-    <div id="viewer-hint"></div>
+    <div id="viewer-hint"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> mover · <kbd>E</kbd> sobe · <kbd>Q</kbd> desce · <kbd>Shift</kbd> devagar · Botão direito: girar · Botão do meio: arrastar · Roda: zoom</div>
     <span id="place-name"></span>
     <button id="layers-btn" type="button" title="Liga e desliga as melhorias visuais">🗂️ Camadas (L)</button>
     <button id="copy-pos" type="button" title="Copia um link que reabre esta mesma vista (posição, altura e direção da câmera)">📍 Coordenadas</button>
-    <button id="walk-btn" type="button">🚶 Andar (P)</button>
     <button id="menu-btn" type="button">☰ Menu</button>
   </div>
   <!-- Painel de camadas (preenchido por src/layers/manager.js) -->
@@ -50,12 +49,7 @@
           <tr><td><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> / setas</td><td>Mover</td></tr>
           <tr><td><kbd>E</kbd> / <kbd>Q</kbd></td><td>Subir / descer</td></tr>
           <tr><td><kbd>Shift</kbd></td><td>Mais devagar</td></tr>
-          <tr><td colspan="2"><strong>A pé</strong></td></tr>
-          <tr><td><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> / setas</td><td>Andar</td></tr>
-          <tr><td><kbd>Espaço</kbd> / <kbd>Shift</kbd></td><td>Pular / correr</td></tr>
-          <tr><td>Roda do mouse</td><td>Aproximar a câmera (até 1ª pessoa)</td></tr>
           <tr><td colspan="2"><strong>Geral</strong></td></tr>
-          <tr><td><kbd>P</kbd></td><td>Alternar voar / andar</td></tr>
           <tr><td><kbd>L</kbd></td><td>Camadas de melhoria</td></tr>
           <tr><td><kbd>Esc</kbd></td><td>Menu</td></tr>
         </table>

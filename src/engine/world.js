@@ -26,7 +26,6 @@ export class World {
     this.pending = new Map();    // id -> { resolve, reject } (consultas de altura)
     this.generation = 0;
     this.stats = { requested: 0, built: 0, failed: 0 };
-    this.wallStamp = 0;
     this.changed = false;        // conjunto visível mudou (para refazer sombra)
 
     const n = Math.max(2, Math.min(4, (navigator.hardwareConcurrency || 4) - 2));
@@ -213,7 +212,7 @@ export class World {
     const g = c.group;
     if (g.children.length) { // bloco refeito: troca as malhas antigas
       for (const o of [...g.children]) { this.disposeObj(o); g.remove(o); }
-      c.bld = c.ground = c.walls = c.streets = null;
+      c.bld = c.ground = null;
     }
     const geo = (o) => {
       const bg = new THREE.BufferGeometry();
@@ -254,8 +253,6 @@ export class World {
       g.add(b);
       c.bld = b;
     }
-    if (msg.walls) c.walls = wallGrid(msg.walls, msg.S);
-    if (msg.streets) c.streets = msg.streets;
     if (msg.trees) {
       const t = msg.trees, n = t.length / 5;
       const im = new THREE.InstancedMesh(this.treeGeo, this.matTree, n);
@@ -341,84 +338,12 @@ export class World {
     return null;
   }
 
-  /**
-   * Paredes (coordenadas do mundo) perto de (x,z), dos blocos z16 prontos em volta.
-   * Devolve quantos segmentos foram escritos em this.wallBuf: [x0,z0,x1,z1,base,topo] por segmento.
-   */
-  wallsNear(x, z, r) {
-    const out = this.wallBuf ??= [];
-    let n = 0;
-    if (this.K == null) return 0;
-    const t = 2 ** MAX_Z, tx = Math.floor((x / this.K + this.mx0) * t), ty = Math.floor((z / this.K + this.my0) * t);
-    this.wallStamp = (this.wallStamp + 1) | 0;
-    for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
-      const c = this.chunks.get(key(MAX_Z, tx + i, ty + j));
-      if (!c || c.state !== 'ready' || !c.walls) continue;
-      const W = c.walls, G = W.G, cs = c.S / G, ox = c.box.x0, oz = c.box.z0;
-      const cl = (v) => Math.min(G - 1, Math.max(0, Math.floor(v / cs)));
-      const i0 = cl(x - r - ox), i1 = cl(x + r - ox), j0 = cl(z - r - oz), j1 = cl(z + r - oz);
-      for (let cj = j0; cj <= j1; cj++) for (let ci = i0; ci <= i1; ci++) {
-        for (const k of W.cells[cj * G + ci]) {
-          if (W.stamp[k] === this.wallStamp) continue;
-          W.stamp[k] = this.wallStamp;
-          const a = W.seg, o = k * 6;
-          const x0 = a[o] + ox, z0 = a[o + 1] + oz, x1 = a[o + 2] + ox, z1 = a[o + 3] + oz;
-          if (Math.max(x0, x1) < x - r || Math.min(x0, x1) > x + r || Math.max(z0, z1) < z - r || Math.min(z0, z1) > z + r) continue;
-          out[n++] = x0; out[n++] = z0; out[n++] = x1; out[n++] = z1; out[n++] = a[o + 4]; out[n++] = a[o + 5];
-        }
-      }
-    }
-    return n / 6;
-  }
-
-  /**
-   * Ponto de rua (sobre o asfalto) mais perto de (x,z), procurando nos blocos z16 prontos em volta.
-   * Devolve {x, z, dir} (dir = rumo da rua em graus, sentido da câmera) ou null.
-   */
-  nearestStreet(x, z) {
-    if (this.K == null) return null;
-    const t = 2 ** MAX_Z, tx = Math.floor((x / this.K + this.mx0) * t), ty = Math.floor((z / this.K + this.my0) * t);
-    let best = null, bd = Infinity;
-    for (let j = -1; j <= 1; j++) for (let i = -1; i <= 1; i++) {
-      const c = this.chunks.get(key(MAX_Z, tx + i, ty + j));
-      if (!c || c.state !== 'ready' || !c.streets) continue;
-      const a = c.streets, ox = c.box.x0, oz = c.box.z0;
-      for (let o = 0; o < a.length; o += 5) {
-        const x0 = a[o] + ox, z0 = a[o + 1] + oz, ex = a[o + 2] - a[o], ez = a[o + 3] - a[o + 1];
-        const l2 = ex * ex + ez * ez;
-        if (l2 < 1e-6) continue;
-        const u = Math.max(0, Math.min(1, ((x - x0) * ex + (z - z0) * ez) / l2));
-        const cx = x0 + ex * u, cz = z0 + ez * u, d = Math.hypot(x - cx, z - cz);
-        if (d >= bd) continue;
-        // fica dentro do asfalto, do lado mais perto do ponto pedido
-        const k = d > 1e-3 ? Math.min(d, a[o + 4] * 0.7) / d : 0;
-        bd = d;
-        best = { x: cx + (x - cx) * k, z: cz + (z - cz) * k, dir: (Math.atan2(ex, -ez) * 180) / Math.PI };
-      }
-    }
-    return best;
-  }
-
   /** Objetos atingíveis por raio (chão e prédios dos blocos visíveis). */
   pickables() {
     const out = [];
     for (const c of this.visible) { if (c.ground) out.push(c.ground); if (c.bld) out.push(c.bld); }
     return out;
   }
-}
-
-// grade 16×16 sobre o bloco com os segmentos de parede (os que saem do bloco caem nas células da borda)
-function wallGrid(seg, S) {
-  const G = 16, cs = S / G, cells = Array.from({ length: G * G }, () => []);
-  const cl = (v) => Math.min(G - 1, Math.max(0, Math.floor(v / cs)));
-  const n = seg.length / 6;
-  for (let k = 0; k < n; k++) {
-    const o = k * 6;
-    const i0 = cl(Math.min(seg[o], seg[o + 2])), i1 = cl(Math.max(seg[o], seg[o + 2]));
-    const j0 = cl(Math.min(seg[o + 1], seg[o + 3])), j1 = cl(Math.max(seg[o + 1], seg[o + 3]));
-    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) cells[j * G + i].push(k);
-  }
-  return { G, cells, seg, stamp: new Int32Array(n) };
 }
 
 // disco escuro suave: o chão é multiplicado pela cor (branco nas bordas = não muda nada)

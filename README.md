@@ -1,7 +1,7 @@
 # MapsGame 🏙️
 
 Cidades 3D em low-poly montadas a partir do OpenStreetMap, direto no navegador. Escolha uma cidade,
-clique num ponto do mapa e explore o cenário voando ou a pé.
+clique num ponto do mapa e explore o cenário voando.
 
 ## Rodar
 
@@ -17,12 +17,10 @@ Não precisa de `npm install` nem de chave de API.
 1. Escolha uma cidade (ou busque qualquer lugar).
 2. No mapa visto de cima, **clique num ponto**: o cenário é montado em volta dele, em blocos, e continua
    carregando conforme a câmera anda.
-3. Explore:
-   - **Voando** (como no Roblox Studio): botão **direito** gira a câmera, botão do **meio** arrasta o
+3. Explore (controles como os do Roblox Studio):
+   - **Câmera**: botão **direito** gira a câmera, botão do **meio** arrasta o
      cenário, a **roda** dá zoom em direção ao cursor; **WASD**/setas movem, **E/Q** sobe/desce,
      **Shift** anda devagar.
-   - **A pé** (tecla **P** ou o botão 🚶): **WASD** anda, **Espaço** pula, **Shift** corre; a roda aproxima a
-     câmera até a primeira pessoa.
    - **🗂️ Camadas** (tecla **L**) liga e desliga cada melhoria visual; a escolha fica salva no navegador.
    - **📍 Coordenadas** copia um link que reabre exatamente a mesma vista.
    - **Esc** abre o menu.
@@ -45,13 +43,13 @@ A última vista fica salva no navegador: recarregar a página volta para o mesmo
   - **Leito dos rios**: o relevo afunda sob rios, canais e lagos;
   - **Altura estimada**: prédios sem altura no mapa ganham a altura dos vizinhos parecidos;
   - **Prédios Overture**: prédios do Overture Maps no lugar dos do OpenStreetMap;
-  - céu, neblina, sombra de nuvens, tone mapping, vinheta, reflexo do sol e movimento de câmera.
+  - céu, neblina, sombra de nuvens, tone mapping, vinheta e reflexo do sol.
 
 ## Estrutura
 
 | Arquivo | Função |
 |---|---|
-| `src/app.js` | Mapa de escolha do ponto, cena, câmera (voar e andar), menu, laço de desenho |
+| `src/app.js` | Mapa de escolha do ponto, cena, câmera, menu, laço de desenho |
 | `src/cities.js` | Cidades pré-definidas |
 | `src/engine/world.js` | Quadtree de blocos: pede aos workers, cria as malhas, descarta o que ficou longe |
 | `src/engine/worker.js` | Monta um bloco: chão pintado, relevo, ruas simples, prédios, árvores |
@@ -61,10 +59,35 @@ A última vista fica salva no navegador: recarregar a página volta para o mesmo
 | `src/engine/pmtiles.js` | Leitor de arquivos PMTiles (usado pelo Overture) |
 | `src/engine/tiles.js` | Leitor de tiles vetoriais (MVT) e geometria básica |
 | `src/engine/ground.js` | Relevo Terrarium suavizado (remove os "morrinhos" de prédios e árvores) |
-| `src/engine/walker.js` | Pedestre: movimento, pulo e colisão com paredes |
+| `src/engine/terrain.js` | Amostragem do relevo e altura na malha do chão (worker e validador) |
+| `src/engine/mesh.js` | Malha em arrays e teste de área ocupada (worker e validador) |
 | `src/layers/manager.js` | Gerenciador e painel das camadas de melhoria |
 | `src/layers/*.js` | As camadas: ruas, prédios, atmosfera, efeitos de câmera |
-| `tools/roblox/` | Ferramenta separada: exporta uma área do OpenStreetMap para o Roblox Studio |
+| `tools/validate/` | Validação automática de tráfego nos cruzamentos em desnível (ver abaixo) |
+
+## Validação de tráfego
+
+`npm run validate` roda o motor das ruas no Node, sobre tiles reais, e simula um carro percorrendo toda via.
+
+```
+npm run validate                                  # São Paulo, raio de 5 km
+npm run validate -- --city "Rio de Janeiro" --radius 3
+npm run validate -- --center -23.517,-46.666 --radius 2
+npm run validate -- --spot -23.5869,-46.6927      # só o tile z14 desse ponto (pode repetir)
+npm run validate -- --offline                     # só o que já está no cache
+```
+
+1. **Levantamento**: todo ponto onde duas vias (ou via e trilho) se cruzam em níveis diferentes; os pontos
+   a até 120 m um do outro formam um local, classificado por nº de cruzamentos, níveis e alças.
+2. **Simulação**: o carro anda a cada 0,5 m sobre a malha final (a mesma do jogo), no eixo e nas bordas das
+   faixas, e registra: pavimento interrompido, degraus (na via, nos nós e nas divisas de tiles), barreiras
+   dentro do gabarito (muro, mureta, pilar, laje, outra pista), pista enterrada no relevo, rampa acima do
+   limite, quebras de greide (lombada, vala, viaduto em tenda), ondulação, afunilamento, mão única sem
+   saída e via que termina no ar — além do que o próprio motor já avisa.
+
+As regras e os limites estão no cabeçalho de `tools/validate/validate.mjs`. O relatório sai em
+`tools/validate/out/<cidade>.md` (com link para abrir cada ponto no jogo) e `.json`; os tiles baixados ficam
+em `.cache/validate`. A camada "Leito dos rios" fica desligada na validação (depende do canvas do navegador).
 
 ## Tecnologias
 
@@ -77,6 +100,5 @@ A última vista fica salva no navegador: recarregar a página volta para o mesmo
 
 ## Limitações conhecidas
 
-- O pedestre ainda não anda sobre os tabuleiros de pontes e viadutos.
 - A câmera livre não colide com os prédios.
 - Alturas de viadutos e túneis são estimadas (o OSM traz só `bridge`/`tunnel`/`layer`, não a cota).

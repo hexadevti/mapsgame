@@ -14,6 +14,12 @@
 //  - a cota exigida desce pelo grafo com a rampa máxima da classe (GRADE) e concordância vertical em S.
 //  - cruzamento em nível: a pista do braço acaba na borda da via cruzada (+ raio de esquina); retenção só
 //    no braço de classe menor.
+//  - aterro: via elevada que não é ponte (rampa de acesso de viaduto, alça) se apoia em ATERRO sempre que há
+//    espaço, como na obra real (terra é mais barata que estrutura): talude de 1 na vertical para 1,5 na
+//    horizontal, gramado, da borda da pista até o chão. Cada lado decide sozinho: se a faixa do talude cai em
+//    prédio, água, outra via ou trilho, ou o aterro passaria de 10 m de altura, aquele lado ganha muro de
+//    arrimo. Onde talude e muro se encontram, um muro de ala fecha a ponta do aterro. Aterro com mais de
+//    ~3 m de altura ganha defensa metálica na borda (no muro continua o guarda-corpo de concreto).
 //  - túnel: só vias de verdade (não serviço/trilha) com 30 m ou mais; o resto continua de fora, como antes.
 //    Perfil calculado no grafo dos túneis (pedaços emendados = um túnel só), com quatro regras:
 //     T1. continuidade: na boca o túnel tem exatamente a cota final da via de acesso. A via nem sempre consegue
@@ -22,6 +28,9 @@
 //         da classe. Não acompanha as ondulações do morro.
 //     T3. cobertura: o teto (5,6 m de gabarito) fica 1,9 m abaixo do chão e 1 m abaixo do piso de toda via que
 //         cruza por cima. Exceção: o corte de emboque, os primeiros 30 m a partir de cada boca.
+//     T5. só o trecho exclusivo do túnel desce: o primeiro entroncamento a partir da boca fica no chão (a pista
+//         que se junta ali é a lateral de superfície). Trecho curto: a boca fica rasa e o túnel termina de descer
+//         por dentro.
 //     T4. boca: a via de acesso desce em trincheira só o que o terreno não sobe no corte de emboque. Chão plano
 //         (passagem subterrânea): desce a profundidade inteira. Encosta de morro: entra no nível do chão.
 //    Desenho: caixa fechada só onde há terra sobre o teto; o resto é trincheira a céu aberto (furo no chão +
@@ -45,12 +54,19 @@ function section(key, p) {
   if (p.ramp) { lanes = ow ? 1 : 2; w = ow ? (st.rank >= 5 ? 6.5 : 5) : 7.5; } // alça: uma faixa larga + acostamentos
   return { lanes, w, lw: Math.min(3.6, (w - (st.rank >= 5 ? 1.8 : 0.6)) / lanes) };
 }
+// asfalto é um material só: toda pista de rua tem a MESMA cor (tom por via ou por classe virava mancha onde as
+// pistas se sobrepõem: emendas, alças, cruzamentos). Só muda o que é outro material (terra, calçadão, trilho).
+const ASPHALT = '#8f9297';
+const paveCol = (ln) => (ln.st.rail || ln.key === 'track' || ln.key === 'pedestrian' ? ln.st.col : ASPHALT);
 const DECK_T = 1.1;      // espessura da laje
 const PAR_H = 0.95, PAR_W = 0.3; // guarda-corpo
 const EDGE = 0.15;        // m para fora da borda: onde se decide se ali é borda da plataforma
 const TUN_D = 7.5;       // profundidade do greide dentro do túnel: gabarito + 1,9 m de cobertura
 const TUN_CL = 5.6;      // altura do teto do túnel
 const PIER_STEP = 30;
+const FILL_SLOPE = 1.5;   // talude do aterro: metros na horizontal por metro de altura
+const FILL_MAX = 10;      // m: acima disso o aterro pediria banquetas; fica o muro
+const RAIL_H = 0.75;      // defensa metálica
 
 export const STYLE = {
   motorway: { w: 11, rank: 6, col: '#6c6d70' },
@@ -68,7 +84,7 @@ export const STYLE = {
 const TUNNEL_OK = new Set(['motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'minor', 'busway', 'rail']);
 const C = {
   white: '#eeebe2', yellow: '#e2b93b', steel: '#55524e',
-  concrete: '#bdb9b0', concreteDark: '#8f8c86', pier: '#aaa69e', retain: '#b3aea4',
+  concrete: '#bdb9b0', concreteDark: '#8f8c86', pier: '#aaa69e', retain: '#b3aea4', fill: '#a9c48c',
   tunRoad: '#3d3f42', tunWall: '#3b3c3e', tunCeil: '#2c2d2f', portal: '#a29e96',
 };
 
@@ -139,11 +155,9 @@ function buildModel(tiles, G, mRaw) {
           let L = 0;
           for (let k = 1; k < r.length; k++) L += Math.hypot(r[k][0] - r[k - 1][0], r[k][1] - r[k - 1][1]) * mRaw;
           if (L < 0.5) continue;
-          // tom estável: depende da posição, não da ordem (igual nos modelos dos tiles vizinhos)
-          const h = Math.sin(Math.round(r[0][0] + r[r.length - 1][0]) * 12.9898 + Math.round(r[0][1] + r[r.length - 1][1]) * 78.233) * 43758.5453;
           lines.push({
             key, st, p, raw: r, L, kind: bridge ? 'bridge' : tunHere ? 'tunnel' : null, fam: st.rail ? 1 : 0,
-            layer: Number(p.layer) || 0, w: sec.w, lanes: sec.lanes, lw: sec.lw, tone: 0.93 + 0.12 * ((h % 1 + 1) % 1), seq: seq++, org: [ox, oy],
+            layer: Number(p.layer) || 0, w: sec.w, lanes: sec.lanes, lw: sec.lw, seq: seq++, org: [ox, oy],
           });
         }
       }
@@ -485,7 +499,7 @@ function buildModel(tiles, G, mRaw) {
     if (id === undefined) { id = adj.length; if (q.x) q.id = id; else nid.set(k, id); adj.push([]); px.push(q[0]); py.push(q[1]); brN.push(0); grN.push(0); brDeg.push(0); }
     return id;
   };
-  const aArms = [], aKeys = [];
+  const aArms = [], aKeys = [], jArms = [];
   const deg = new Map(); // grau por coordenada (todas as vias): cruzamentos
   const bump = (q) => { if (!q.x) deg.set(ck(q), (deg.get(ck(q)) || 0) + 1); };
   for (const ln of lines) {
@@ -502,6 +516,8 @@ function buildModel(tiles, G, mRaw) {
       aArms[id] = (aArms[id] || 0) + (k > 0) + (k < r.length - 1);
       (aKeys[id] || (aKeys[id] = new Set())).add(ln.key);
     }
+    // braços de qualquer via de rua (alça inclusive): entroncamento na descida de uma boca de túnel (T5)
+    if (!br && ln.st.rank >= 1) for (let k = 0; k < r.length; k++) if (!r[k].x) jArms[ln.ids[k]] = (jArms[ln.ids[k]] || 0) + (k > 0) + (k < r.length - 1);
     for (let k = 1; k < r.length; k++) {
       const a = ln.ids[k - 1], b = ln.ids[k], len = Math.hypot(r[k][0] - r[k - 1][0], r[k][1] - r[k - 1][1]) * mRaw;
       adj[a].push(b, len, ln.fam, ln.g, br); adj[b].push(a, len, ln.fam, ln.g, br);
@@ -696,6 +712,23 @@ function buildModel(tiles, G, mRaw) {
   {
     const heap = [];
     for (let i = 0; i < N; i++) if (!brN[i] && aArms[i] >= 3 && (aKeys[i].size >= 2 || aArms[i] >= 4)) { cap[i] = 0; heapPush(heap, 0, i); }
+    // T5: o primeiro entroncamento a partir de uma boca de túnel é âncora, mesmo o de vias da mesma classe ou
+    // de alça. A pista que se junta ali é a lateral de superfície: quem desce é só o trecho exclusivo do túnel
+    // (sem isso a lateral afundava junto e as duas trincheiras se atravessavam).
+    for (let t = 0; t < TN.g.length; t++) {
+      const id0 = TN.open[t];
+      if (id0 < 0 || TN.fam[t] !== 0) continue;
+      const dist = new Map([[id0, 0]]), st = [id0];
+      while (st.length) {
+        const i = st.pop(), d = dist.get(i);
+        if (!brN[i] && jArms[i] >= 3) { if (cap[i] > 0) { cap[i] = 0; heapPush(heap, 0, i); } continue; }
+        const a = adj[i];
+        for (let k = 0; k < a.length; k += 5) {
+          const nd = d + a[k + 1];
+          if (a[k + 2] === 0 && nd <= 160 && nd < (dist.get(a[k]) ?? Infinity)) { dist.set(a[k], nd); st.push(a[k]); }
+        }
+      }
+    }
     while (heap.length) {
       const [v, id] = heapPop(heap);
       if (-v > cap[id] || cap[id] > 14) continue;
@@ -1419,7 +1452,14 @@ function buildModel(tiles, G, mRaw) {
       const q = P[k];
       if (!q[5] || (deg.get(ck(q)) || 0) < 3 || Math.abs(q[2]) > 0.3) continue;
       let j = jn.get(ck(q)); if (!j) jn.set(ck(q), j = { q: [q[0], q[1]], arms: [] });
-      for (const o of [P[k - 1], P[k + 1]]) if (o) j.arms.push({ d: [o[0] - q[0], o[1] - q[1]], w: ln.w * (q[6] || 1), rank: ln.st.rank, col: ln.st.col, tone: ln.tone });
+      // braço: direção pela corda de ~8 m (o vértice seguinte pode estar a 1 m e apontar torto) e L = quanto de
+      // via existe para aquele lado (limita o raio do canto pelo comprimento real, não pelo trecho do desenho)
+      for (const dir of [-1, 1]) {
+        if (!P[k + dir]) continue;
+        let e = k + dir;
+        while (P[e + dir] && Math.abs(P[e][3] - q[3]) < 8) e += dir;
+        j.arms.push({ d: [P[e][0] - q[0], P[e][1] - q[1]], L: Math.abs(P[dir < 0 ? 0 : P.length - 1][3] - q[3]), w: ln.w * (q[6] || 1), rank: ln.st.rank, col: paveCol(ln) });
+      }
     }
   }
   const junctions = [...jn.values()].filter((j) => j.arms.length >= 3);
@@ -1610,7 +1650,7 @@ function markings(ln) {
   // (2 m pintado / 4 m vão) e 1:3 em via expressa (4 / 12).
   const r = st.rank, p = ln.p, lanes = ln.lanes || 1, lw = ln.lw || ln.w;
   const oneway = p.oneway === 1 || p.oneway === -1, dash = r >= 5 ? [4, 16] : [2, 6];
-  if (r >= 3 || (p.ramp && r >= 2)) for (const sg of [1, -1]) out.push({ off: sg * (half - 0.3), wd: 0.13, col: C.white, dash: null, dy: 0.035 });
+  if (r >= 3 || (p.ramp && r >= 2)) for (const sg of [1, -1]) out.push({ off: sg * (half - 0.3), wd: 0.13, col: C.white, dash: null, dy: 0.035, edge: sg });
   if (oneway) {
     if (r >= 2) for (let i = 1; i < lanes; i++) out.push({ off: (i - lanes / 2) * lw, wd: 0.12, col: C.white, dash, dy: 0.035 });
   } else if (lanes >= 4 || r >= 4) {
@@ -1627,20 +1667,24 @@ function markings(ln) {
 /**
  * Monta as vias deste bloco. env: { toChunk, E, m, gh, gh0 (relevo antes do leito dos rios), gn, L (cor linear) }.
  * rm = malha das superfícies (recebe sombra), sm = estruturas (projetam sombra).
- * Devolve { streets, walls, holes, paint } (holes/paint em unidades do bloco, para a textura do chão).
+ * Devolve { holes, paint, blocks } (holes/paint em unidades do bloco, para a textura do chão).
  */
 export function buildRoads(model, env, rm, sm) {
   const { E, m, gh, gn, L } = env, gh0 = env.gh0 || gh, toChunk = env.toChunk(model.ext);
-  const streets = [], walls = [], holes = [], paint = [];
+  const occ = env.occ || (() => false); // (x, z) em metros do bloco cai em prédio ou água
+  const holes = [], paint = [];
   const col = (h, k = 1) => { const c = L(h); return k === 1 ? c : [c[0] * k, c[1] * k, c[2] * k]; };
   const UP = [0, 1, 0];
   // quadrilátero a,b,c,d ([x,y,z]) com a frente para n
+  const faces = []; let fTag = null, fLn = null; // faces verticais das estruturas, para a validação de fluxo (F1)
   const quad = (M, a, b, c, d, n, cl) => {
+    if (fTag && n[1] === 0) faces.push({ x0: a[0], z0: a[2], x1: b[0], z1: b[2], lo: Math.min(a[1], b[1], c[1], d[1]), hi: Math.max(a[1], b[1], c[1], d[1]), t: fTag, ln: fLn });
     const i = M.v(a[0], a[1], a[2], n[0], n[1], n[2], cl);
     M.v(b[0], b[1], b[2], n[0], n[1], n[2], cl); M.v(c[0], c[1], c[2], n[0], n[1], n[2], cl); M.v(d[0], d[1], d[2], n[0], n[1], n[2], cl);
     M.tri(i, i + 1, i + 2, n[0], n[1], n[2]); M.tri(i, i + 2, i + 3, n[0], n[1], n[2]);
   };
   const cConc = col(C.concrete), cConcD = col(C.concreteDark), cPier = col(C.pier), cRet = col(C.retain);
+  const cFill = col(C.fill), cSteel = col(C.steel);
   const cTunR = col(C.tunRoad), cTunW = col(C.tunWall), cTunC = col(C.tunCeil), cPortal = col(C.portal);
 
   // 1ª passada: eixo de cada pedaço em metros do bloco, com a altura final da pista
@@ -1683,7 +1727,7 @@ export function buildRoads(model, env, rm, sm) {
         const cut = gh0(X[k], Z[k]) - GR[k], base = GR[k] + smooth((cut - 0.5) / 1.0) * cut;
         HS[k] = base + yOff + LF[k] + wA * (GG[k] - base);
         if (ln.flat) HS[k] = Math.max(GR[k], GG[k] + LF[k]) + yOff; // nas margens encosta na rua; no vão segue reto
-        if (cut > 0.5) LF[k] = HS[k] - yOff - GR[k]; // altura real sobre o chão (estruturas, pintura, pedestre)
+        if (cut > 0.5) LF[k] = HS[k] - yOff - GR[k]; // altura real sobre o chão (estruturas, pintura)
       }
       preps.push({ ln, piece, X, Z, LF, SS, SC, GR, HS, n, id: preps.length, jA: piece.start ? ln.jt0 : null, jB: piece.end ? ln.jt1 : null });
     }
@@ -1696,7 +1740,6 @@ export function buildRoads(model, env, rm, sm) {
   // índice dos eixos (para abrir o guarda-corpo onde outra pista no mesmo nível encosta: alças, emendas)
   const CELL = 24, grid = new Map(), segs = [];
   for (const pr of near) {
-    if (pr.ln.kind === 'tunnel') continue;
     const h = pr.ln.w / 2;
     for (let k = 0; k < pr.n - 1; k++) {
       const s = segs.length;
@@ -1706,26 +1749,13 @@ export function buildRoads(model, env, rm, sm) {
       for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) { const c = i * 8191 + j; let l = grid.get(c); if (!l) grid.set(c, l = []); l.push(s); }
     }
   }
-  // ponto de pintura que cai dentro de outra pista no mesmo nível, mais perto do eixo dela que do próprio:
-  // pertence à outra (nas junções em Y as faixas de um ramo não atravessam o outro)
-  const foreign = (self, x, z, y, dSelf) => {
-    for (const s of grid.get(Math.floor(x / CELL) * 8191 + Math.floor(z / CELL)) || []) {
-      const pr = segs[s], k = segs[s + 1];
-      if (pr.ln === self.ln) continue;
-      const ax = pr.X[k], az = pr.Z[k], bx = pr.X[k + 1], bz = pr.Z[k + 1], dx = bx - ax, dz = bz - az;
-      const t = Math.min(1, Math.max(0, ((x - ax) * dx + (z - az) * dz) / (dx * dx + dz * dz || 1)));
-      const d = Math.hypot(x - ax - dx * t, z - az - dz * t);
-      if (d < pr.ln.w / 2 * pr.SC[k] - 0.1 && d < dSelf - 0.05 && Math.abs(pr.HS[k] + (pr.HS[k + 1] - pr.HS[k]) * t - y) < 1) return true;
-    }
-    return false;
-  };
-
   // diferença de altura (outra - y) da pista vizinha que cobre (x,z) mais próxima em altura; null se nenhuma
-  const nearDy = (self, x, z, y, pad) => {
+  // all: conta também túneis e trilhos (bordas enterradas: muro de trincheira, parede de túnel, emboque)
+  const nearDy = (self, x, z, y, pad, all) => {
     let best = null;
     for (const s of grid.get(Math.floor(x / CELL) * 8191 + Math.floor(z / CELL)) || []) {
       const pr = segs[s], k = segs[s + 1];
-      if (pr.ln === self.ln || pr.ln.kind === 'tunnel' || pr.ln.st.rail) continue;
+      if (pr.ln === self.ln || (!all && (pr.ln.kind === 'tunnel' || pr.ln.st.rail))) continue;
       const ax = pr.X[k], az = pr.Z[k], bx = pr.X[k + 1], bz = pr.Z[k + 1], dx = bx - ax, dz = bz - az;
       const t = Math.min(1, Math.max(0, ((x - ax) * dx + (z - az) * dz) / (dx * dx + dz * dz || 1)));
       if (Math.hypot(x - ax - dx * t, z - az - dz * t) >= pr.ln.w / 2 * pr.SC[k] + pad) continue;
@@ -1733,6 +1763,18 @@ export function buildRoads(model, env, rm, sm) {
       if (best === null || Math.abs(dy) < Math.abs(best)) best = dy;
     }
     return best;
+  };
+
+  // (x,z) cai sobre outra pista ou trilho cuja superfície ficaria enterrada por um talude na cota y
+  const buried = (self, x, z, y) => {
+    for (const s of grid.get(Math.floor(x / CELL) * 8191 + Math.floor(z / CELL)) || []) {
+      const pr = segs[s], k = segs[s + 1];
+      if (pr.ln === self.ln || pr.ln.kind === 'tunnel') continue;
+      const ax = pr.X[k], az = pr.Z[k], bx = pr.X[k + 1], bz = pr.Z[k + 1], dx = bx - ax, dz = bz - az;
+      const t = Math.min(1, Math.max(0, ((x - ax) * dx + (z - az) * dz) / (dx * dx + dz * dz || 1)));
+      if (Math.hypot(x - ax - dx * t, z - az - dz * t) < pr.ln.w / 2 * pr.SC[k] + 0.5 && pr.HS[k] + (pr.HS[k + 1] - pr.HS[k]) * t < y - 0.3) return true;
+    }
+    return false;
   };
 
   // (x,z) cai sobre outra pista bem mais baixa que y (pista de baixo de um viaduto: lugar ruim para pilar)
@@ -1751,8 +1793,8 @@ export function buildRoads(model, env, rm, sm) {
   for (const pr of preps) {
     const { ln, piece, X, Z, LF, SS, SC, GR, HS, n } = pr;
     const st = ln.st, half = ln.w / 2, tunnel = ln.kind === 'tunnel', bridge = ln.kind === 'bridge';
-    const surf = tunnel ? cTunR : col(st.col, ln.tone);
-    const marks = markings(ln).map((k) => ({ ...k, c: col(k.col) }));
+    const surf = tunnel ? cTunR : col(paveCol(ln));
+    fLn = ln; fTag = null;
     {
       // referencial: normal no plano e fator de esquadro (miter) por ponto
       const NX = new Float32Array(n), NZ = new Float32Array(n), MK = new Float32Array(n);
@@ -1801,43 +1843,7 @@ export function buildRoads(model, env, rm, sm) {
           }
         }
       }
-      // sinalização (para antes dos cruzamentos)
-      for (const mk of marks) {
-        const gap = mk.all ? null : ln.jS;
-        for (let k = 0; k < n - 1; k++) {
-          const s0 = SS[k], s1 = SS[k + 1];
-          if (s1 - s0 < 1e-3) continue;
-          const at = (t, o) => [ex(k, o) + (ex(k + 1, o) - ex(k, o)) * t, HS[k] + (HS[k + 1] - HS[k]) * t + mk.dy, ez(k, o) + (ez(k + 1, o) - ez(k, o)) * t];
-          for (const [a, b] of intervals(s0, s1, mk.dash, gap)) {
-            const ns = Math.max(1, Math.ceil((b - a) / 2));
-            for (let i = 0; i < ns; i++) {
-              const ta = (a + ((b - a) * i) / ns - s0) / (s1 - s0), tb = (a + ((b - a) * (i + 1)) / ns - s0) / (s1 - s0);
-              const c = at((ta + tb) / 2, mk.off);
-              if (foreign(pr, c[0], c[2], c[1] - mk.dy, Math.abs(mk.off))) continue;
-              quad(rm, at(ta, mk.off + mk.wd / 2), at(tb, mk.off + mk.wd / 2), at(tb, mk.off - mk.wd / 2), at(ta, mk.off - mk.wd / 2), UP, mk.c);
-            }
-          }
-        }
-      }
-
-      // linha de retenção: atravessa só as faixas de quem CHEGA ao cruzamento (mão direita), no fim do braço
-      if (!st.rail && !tunnel) {
-        const ow = ln.p.oneway === 1 || ln.p.oneway === -1 ? ln.p.oneway : 0, cW = col(C.white);
-        for (const J of ln.jS) {
-          if (!J[2]) continue;
-          for (const dir of [1, -1]) { // 1: braço antes do nó (chega andando em +s); -1: braço depois (chega em -s)
-            if (ow === -dir) continue; // mão única que sai do cruzamento
-            const s = J[0] - dir * J[1];
-            if (s < SS[0] + 0.6 || s > SS[n - 1] - 0.6 || ln.jS.some((o) => o !== J && Math.abs(o[0] - s) < o[1])) continue;
-            let k = 0;
-            while (k < n - 2 && SS[k + 1] < s) k++;
-            const sl = Math.max(1e-3, SS[k + 1] - SS[k]), ta = Math.min(1, Math.max(0, (s - 0.2 - SS[k]) / sl)), tb = Math.min(1, Math.max(0, (s + 0.2 - SS[k]) / sl));
-            const hi = ow ? half - 0.3 : dir > 0 ? half - 0.3 : -0.3, lo = ow ? -half + 0.3 : dir > 0 ? 0.3 : -half + 0.3;
-            const at = (t, o) => [ex(k, o) + (ex(k + 1, o) - ex(k, o)) * t, HS[k] + (HS[k + 1] - HS[k]) * t + 0.036, ez(k, o) + (ez(k + 1, o) - ez(k, o)) * t];
-            quad(rm, at(ta, hi), at(tb, hi), at(tb, lo), at(ta, lo), UP, cW);
-          }
-        }
-      }
+      pr.ex = ex; pr.ez = ez; // a sinalização é a 3ª passada, sobre o pavimento pronto
 
       // túnel: caixa fechada (paredes + teto) só onde há terra sobre o teto, no eixo e nas duas bordas; onde não
       // há, o trecho é trincheira a céu aberto (muros de contenção e furo no chão), nunca caixa saindo da terra.
@@ -1850,12 +1856,40 @@ export function buildRoads(model, env, rm, sm) {
         CL = new Uint8Array(n - 1);
         for (let k = 0; k < n - 1; k++) CL[k] = CV[k] & CV[k + 1];
       }
+      // BORDA ENTERRADA: a regra da borda da plataforma vale também para o muro da trincheira e a parede do
+      // túnel. Cada ponto da borda olha logo para fora: outra pista (túnel inclusive) no mesmo nível ou mais
+      // baixa (até o gabarito dela) = não é borda, a parede ficaria no meio da pista vizinha; pista mais alta =
+      // a parede sobe só até o piso dela (degrau); senão é borda livre, parede inteira. Troca por bisseção.
+      // emit(ta, tb, limA, limB): lim = cota máxima do topo em cada ponta (Infinity = livre).
+      const sunk = (k, sg, o, emit) => {
+        const k1 = k + 1, oe = sg * (o + EDGE), nsub = Math.max(1, Math.min(24, Math.ceil(Math.hypot(X[k1] - X[k], Z[k1] - Z[k]))));
+        const dy = (t) => nearDy(pr, ex(k, oe) + (ex(k1, oe) - ex(k, oe)) * t, ez(k, oe) + (ez(k1, oe) - ez(k, oe)) * t, HS[k] + (HS[k1] - HS[k]) * t, 0, true);
+        const cls = (t) => { const v = dy(t); return v === null || v <= -(4.6) ? 2 : v > 0.3 ? 1 : 0; };
+        const lim = (t, c) => c === 1 ? HS[k] + (HS[k1] - HS[k]) * t + (dy(t) ?? Infinity) - 0.02 : Infinity;
+        const run = (ta, tb, c) => { if (c && tb - ta > 1e-5) emit(ta, tb, lim(ta + 1e-4, c), lim(tb - 1e-4, c)); };
+        let ca = cls(0);
+        for (let u = 0; u < nsub; u++) {
+          const ta = u / nsub, tb = (u + 1) / nsub, cb = cls(tb);
+          if (ca === cb) run(ta, tb, ca);
+          else {
+            let lo = ta, up = tb;
+            for (let i = 0; i < 7; i++) { const md = (lo + up) / 2; if (cls(md) === ca) lo = md; else up = md; }
+            run(ta, lo, ca); run(up, tb, cb);
+          }
+          ca = cb;
+        }
+      };
+      const S3k = (k, t, o, y) => [ex(k, o) + (ex(k + 1, o) - ex(k, o)) * t, y, ez(k, o) + (ez(k + 1, o) - ez(k, o)) * t];
       // estruturas por trecho
       for (let k = 0; k < n - 1; k++) {
         const k1 = k + 1, hi = Math.max(LF[k], LF[k1]), lo = Math.min(LF[k], LF[k1]);
+        fTag = tunnel && CL[k] ? 'parede do túnel' : bridge || (!tunnel && hi > 0.2) ? 'muro/mureta' : 'muro da trincheira';
         if (tunnel && CL[k]) {
           const o = half + 0.2;
-          for (const sg of [1, -1]) quad(rm, P3(k, sg * o, HS[k] - 0.2), P3(k1, sg * o, HS[k1] - 0.2), P3(k1, sg * o, HS[k1] + TUN_CL), P3(k, sg * o, HS[k] + TUN_CL), side(k, -sg), cTunW);
+          for (const sg of [1, -1]) sunk(k, sg, o, (ta, tb, la, lb) => {
+            const ha = HS[k] + (HS[k1] - HS[k]) * ta, hb = HS[k] + (HS[k1] - HS[k]) * tb;
+            quad(rm, S3k(k, ta, sg * o, ha - 0.2), S3k(k, tb, sg * o, hb - 0.2), S3k(k, tb, sg * o, Math.min(hb + TUN_CL, lb)), S3k(k, ta, sg * o, Math.min(ha + TUN_CL, la)), side(k, -sg), cTunW);
+          });
           quad(rm, P3(k, o, HS[k] + TUN_CL), P3(k1, o, HS[k1] + TUN_CL), P3(k1, -o, HS[k1] + TUN_CL), P3(k, -o, HS[k] + TUN_CL), [0, -1, 0], cTunC);
         } else if (bridge || (!tunnel && hi > 0.2)) {
           // BORDA DA PLATAFORMA (regra única de mureta e parede): pistas no mesmo nível formam uma plataforma só.
@@ -1877,9 +1911,47 @@ export function buildRoads(model, env, rm, sm) {
           };
           for (const sg of [1, -1]) {
             const o = sg * half, oi = sg * (half - PAR_W), oe = sg * (half + EDGE);
-            const cls = (t) => { const v = nearDy(pr, sx(t, oe), sz(t, oe), sh(t), 0); return v === null || v > 1.5 || v <= -1.5 ? 2 : v >= -0.3 ? 0 : 1; };
+            // ATERRO: largura do talude até o chão (o chão pode subir ou cair para fora: ponto fixo em 3 voltas)
+            const toeW = (t) => {
+              const h = sh(t); let w = 0;
+              for (let i = 0; i < 3; i++) w = Math.max(0, FILL_SLOPE * (h - gh(sx(t, sg * (half + w)), sz(t, sg * (half + w)))));
+              return w;
+            };
+            // a faixa do talude (+1,5 m de folga no pé) está livre? Amostra a cada <= 3 m
+            const canFill = (t) => {
+              const h = sh(t), w = toeW(t);
+              if (w > FILL_SLOPE * FILL_MAX) return false;
+              const ns = Math.max(1, Math.ceil(w / 3));
+              for (let i = 0; i <= ns + 1; i++) {
+                const d = i <= ns ? w * i / ns : w + 1.5, x = sx(t, sg * (half + d)), z = sz(t, sg * (half + d));
+                if ((i > 0 && occ(x, z)) || buried(pr, x, z, h - Math.min(d, w) / FILL_SLOPE)) return false;
+              }
+              return true;
+            };
+            const toe = (t, w) => { const x = sx(t, sg * (half + w)), z = sz(t, sg * (half + w)); return [x, gh(x, z) - 0.3, z]; };
+            // muro de ala: triângulo vertical que fecha a ponta do aterro (onde ele encontra muro, ponte ou o fim da via)
+            const cap = (t) => {
+              const w = toeW(t);
+              if (w < 0.3) return;
+              const e = S3(t, o, sh(t) - 0.02), b = S3(t, o, gh(sx(t, o), sz(t, o)) - 0.3), p = toe(t, w);
+              let tx = X[k1] - X[k], tz = Z[k1] - Z[k]; const tl = Math.hypot(tx, tz) || 1; tx /= tl; tz /= tl;
+              for (const s2 of [1, -1]) {
+                const i = sm.v(e[0], e[1], e[2], tx * s2, 0, tz * s2, cRet);
+                sm.v(b[0], b[1], b[2], tx * s2, 0, tz * s2, cRet); sm.v(p[0], p[1], p[2], tx * s2, 0, tz * s2, cRet);
+                sm.tri(i, i + 1, i + 2, tx * s2, 0, tz * s2);
+              }
+            };
+            // 0 = outra pista no mesmo nível, 1 = degrau, 2 = borda livre com muro, 3 = borda livre com aterro
+            const cls = (t) => { const v = nearDy(pr, sx(t, oe), sz(t, oe), sh(t), 0); const c = v === null || v > 1.5 || v <= -1.5 ? 2 : v >= -0.3 ? 0 : 1; return c === 2 && !bridge && canFill(t) ? 3 : c; };
             const emit = (ta, tb, c) => {
               if (!c || tb - ta < 1e-5) return;
+              if (c === 3) {
+                const wa = toeW(ta), wb = toeW(tb), A = toe(ta, wa), B = toe(tb, wb), sd = side(k, sg);
+                quad(sm, S3(ta, o, sh(ta) - 0.02), S3(tb, o, sh(tb) - 0.02), B, A, [sd[0] * 0.55, 0.83, sd[2] * 0.55], cFill);
+                const ra = RAIL_H * smooth(wa / FILL_SLOPE - 2.5), rb = RAIL_H * smooth(wb / FILL_SLOPE - 2.5);
+                if (ra > 0.05 || rb > 0.05) for (const s2 of [1, -1]) quad(sm, S3(ta, oi, sh(ta)), S3(tb, oi, sh(tb)), S3(tb, oi, sh(tb) + rb), S3(ta, oi, sh(ta) + ra), side(k, sg * s2), cSteel);
+                return;
+              }
               const ha = sh(ta), hb = sh(tb), pa = c === 2 ? PAR_H * park(ta) : 0, pb = c === 2 ? PAR_H * park(tb) : 0;
               const ba = bridge ? ha - DECK_T : gh(sx(ta, o), sz(ta, o)) - 0.3, bb = bridge ? hb - DECK_T : gh(sx(tb, o), sz(tb, o)) - 0.3;
               const topa = pa > 0.02 ? ha + pa : ha - 0.02, topb = pb > 0.02 ? hb + pb : hb - 0.02;
@@ -1888,10 +1960,10 @@ export function buildRoads(model, env, rm, sm) {
                 quad(sm, S3(ta, o, topa), S3(tb, o, topb), S3(tb, oi, topb), S3(ta, oi, topa), UP, cConc);
                 quad(sm, S3(ta, oi, ha - 0.05), S3(tb, oi, hb - 0.05), S3(tb, oi, topb), S3(ta, oi, topa), side(k, -sg), cConc);
               }
-              if (!bridge) walls.push(sx(ta, o), sz(ta, o), sx(tb, o), sz(tb, o), Math.min(ba, bb), Math.max(topa, topb));
               if (env.probe) env.probe(sx(ta, o), sz(ta, o), sx(tb, o), sz(tb, o), ba, bb, topa, topb, ln);
             };
             let ca = cls(0);
+            if (ca === 3 && k === 0 && piece.start) cap(0);
             for (let u = 0; u < nsub; u++) {
               const ta = u / nsub, tb = (u + 1) / nsub, cb = cls(tb);
               if (ca === cb) emit(ta, tb, ca);
@@ -1899,25 +1971,33 @@ export function buildRoads(model, env, rm, sm) {
                 let lo = ta, up = tb;
                 for (let i = 0; i < 7; i++) { const md = (lo + up) / 2; if (cls(md) === ca) lo = md; else up = md; }
                 emit(ta, up, ca); emit(up, tb, cb);
+                if (ca === 3 || cb === 3) cap(up);
               }
               ca = cb;
             }
+            if (ca === 3 && k === n - 2 && piece.end) cap(1);
           }
           if (bridge) quad(sm, P3(k, half, HS[k] - DECK_T), P3(k1, half, HS[k1] - DECK_T), P3(k1, -half, HS[k1] - DECK_T), P3(k, -half, HS[k] - DECK_T), [0, -1, 0], cConcD);
         } else if (lo < -0.4) {
           // trincheira: muro de contenção dos dois lados, topo um pouco acima do chão
           for (const sg of [1, -1]) {
             const oi = sg * half, oo = sg * (half + 0.3);
-            const t0 = Math.max(gh(ex(k, oi), ez(k, oi)), gh(ex(k, oo), ez(k, oo))) + 0.45, t1 = Math.max(gh(ex(k1, oi), ez(k1, oi)), gh(ex(k1, oo), ez(k1, oo))) + 0.45;
-            quad(sm, P3(k, oi, HS[k] - 0.2), P3(k1, oi, HS[k1] - 0.2), P3(k1, oi, t1), P3(k, oi, t0), side(k, -sg), cRet);
-            quad(sm, P3(k, oi, t0), P3(k1, oi, t1), P3(k1, oo, t1), P3(k, oo, t0), UP, cConc);
-            quad(sm, P3(k, oo, t0 - 1), P3(k1, oo, t1 - 1), P3(k1, oo, t1), P3(k, oo, t0), side(k, sg), cRet);
-            walls.push(ex(k, oo), ez(k, oo), ex(k1, oo), ez(k1, oo), Math.min(HS[k], HS[k1]) - 0.2, Math.max(t0, t1));
+            sunk(k, sg, half, (ta, tb, la, lb) => {
+              const A = S3k(k, ta, oi, 0), B = S3k(k, tb, oi, 0), Ao = S3k(k, ta, oo, 0), Bo = S3k(k, tb, oo, 0);
+              const ha = HS[k] + (HS[k1] - HS[k]) * ta, hb = HS[k] + (HS[k1] - HS[k]) * tb, step = la < Infinity || lb < Infinity;
+              const t0 = Math.min(Math.max(gh(A[0], A[2]), gh(Ao[0], Ao[2])) + 0.45, la), t1 = Math.min(Math.max(gh(B[0], B[2]), gh(Bo[0], Bo[2])) + 0.45, lb);
+              if (t0 <= ha - 0.2 && t1 <= hb - 0.2) return;
+              quad(sm, [A[0], ha - 0.2, A[2]], [B[0], hb - 0.2, B[2]], [B[0], t1, B[2]], [A[0], t0, A[2]], side(k, -sg), cRet);
+              if (step) return; // degrau: só a face, sem coroamento (em cima passa a pista vizinha)
+              quad(sm, [A[0], t0, A[2]], [B[0], t1, B[2]], [Bo[0], t1, Bo[2]], [Ao[0], t0, Ao[2]], UP, cConc);
+              quad(sm, [Ao[0], t0 - 1, Ao[2]], [Bo[0], t1 - 1, Bo[2]], [Bo[0], t1, Bo[2]], [Ao[0], t0, Ao[2]], side(k, sg), cRet);
+            });
           }
         }
       }
       // encontro: na ponta da ponte que apoia em aterro, parede de cabeça fechando o vão sob a laje (sem isso o
       // aterro, que só tem os muros laterais, fica oco visto de baixo do viaduto)
+      fTag = 'encontro da ponte';
       if (bridge) {
         for (const [k, real, cont, kk] of [[0, piece.start, ln.brA, 1], [n - 1, piece.end, ln.brB, n - 2]]) {
           if (!real || cont || LF[k] < 0.4) continue;
@@ -1926,10 +2006,10 @@ export function buildRoads(model, env, rm, sm) {
           let tx = X[kk] - X[k], tz = Z[kk] - Z[k]; const tl = Math.hypot(tx, tz) || 1; tx /= tl; tz /= tl; // para dentro do vão
           quad(sm, [a[0], ya, a[2]], [b[0], yb, b[2]], [b[0], top, b[2]], [a[0], top, a[2]], [tx, 0, tz], cRet);
           quad(sm, [b[0], yb, b[2]], [a[0], ya, a[2]], [a[0], top, a[2]], [b[0], top, b[2]], [-tx, 0, -tz], cRet);
-          walls.push(a[0], a[2], b[0], b[2], Math.min(ya, yb), top);
         }
       }
       // pilares da ponte (posições fixas no comprimento da via: iguais em todos os blocos)
+      fTag = 'pilar';
       if (bridge) {
         const sA = SS[0], sB = SS[n - 1], Lt = ln.pts[ln.pts.length - 1][3];
         const at = (s) => {
@@ -1958,12 +2038,12 @@ export function buildRoads(model, env, rm, sm) {
           for (let i = 0; i < 4; i++) {
             const p = c4[i], q = c4[(i + 1) % 4], mx = (p[0] + q[0]) / 2 - cx, mz = (p[1] + q[1]) / 2 - cz, ml = Math.hypot(mx, mz);
             quad(sm, [p[0], bot, p[1]], [q[0], bot, q[1]], [q[0], top, q[1]], [p[0], top, p[1]], [mx / ml, 0, mz / ml], cPier);
-            walls.push(p[0], p[1], q[0], q[1], bot, top);
           }
         }
       }
       // emboque: parede de cabeça sobre a boca do túnel. A boca é onde a caixa fechada começa: na ponta que dá
       // para a via de acesso e em toda passagem de trincheira aberta para trecho coberto (kk = vizinho coberto)
+      fTag = 'emboque';
       if (tunnel) {
         const heads = [];
         if (piece.start && ln.open0 && CL[0]) heads.push([0, 1]);
@@ -1976,18 +2056,28 @@ export function buildRoads(model, env, rm, sm) {
           const top = Math.max(gl, gr, GR[k]) + 0.6;
           if (top <= bot) continue;
           const A = (u, back) => [X[k] + nx * u - tx * back, 0, Z[k] + nz * u - tz * back];
-          const face = (back, nrm) => {
-            const a = A(o, back), b = A(-o, back);
-            quad(sm, [a[0], bot, a[2]], [b[0], bot, b[2]], [b[0], top, b[2]], [a[0], top, a[2]], nrm, cPortal);
-          };
-          face(0, [tx, 0, tz]); face(0.7, [-tx, 0, -tz]);
-          const a0 = A(o, 0), b0 = A(-o, 0), a1 = A(o, 0.7), b1 = A(-o, 0.7);
-          quad(sm, [a0[0], top, a0[2]], [b0[0], top, b0[2]], [b1[0], top, b1[2]], [a1[0], top, a1[2]], UP, cConc);
-          quad(sm, [a0[0], bot, a0[2]], [b0[0], bot, b0[2]], [b1[0], bot, b1[2]], [a1[0], bot, a1[2]], [0, -1, 0], cConcD);
+          // mesma regra de borda, ao longo da testa: onde passa outra pista (a lateral de superfície por cima,
+          // um tubo vizinho ao lado) a testa para no piso dela; se não sobra altura, não há testa ali
+          const NP = Math.max(2, Math.ceil(2 * o / 0.75)), tops = [];
+          for (let i = 0; i <= NP; i++) {
+            const u = o - (2 * o * i) / NP; let tp = top;
+            for (const back of [0, 0.7]) { const a = A(u, back), v = nearDy(pr, a[0], a[2], HS[k], 0.3, true); if (v !== null && v > -(4.6)) tp = Math.min(tp, v > 0.3 ? HS[k] + v - 0.02 : -Infinity); }
+            tops.push(tp);
+          }
+          for (let i = 0; i < NP; i++) {
+            const ua = o - (2 * o * i) / NP, ub = o - (2 * o * (i + 1)) / NP, ta = tops[i], tb = tops[i + 1];
+            if (ta <= bot || tb <= bot) continue;
+            const a0 = A(ua, 0), b0 = A(ub, 0), a1 = A(ua, 0.7), b1 = A(ub, 0.7);
+            quad(sm, [a0[0], bot, a0[2]], [b0[0], bot, b0[2]], [b0[0], tb, b0[2]], [a0[0], ta, a0[2]], [tx, 0, tz], cPortal);
+            quad(sm, [a1[0], bot, a1[2]], [b1[0], bot, b1[2]], [b1[0], tb, b1[2]], [a1[0], ta, a1[2]], [-tx, 0, -tz], cPortal);
+            quad(sm, [a0[0], ta, a0[2]], [b0[0], tb, b0[2]], [b1[0], tb, b1[2]], [a1[0], ta, a1[2]], UP, cConc);
+            quad(sm, [a0[0], bot, a0[2]], [b0[0], bot, b0[2]], [b1[0], bot, b1[2]], [a1[0], bot, a1[2]], [0, -1, 0], cConcD);
+          }
         }
       }
 
-      // furo no chão (trincheira), calçada pintada e eixos para o pedestre: só onde a via está no nível do chão
+      fTag = null;
+      // furo no chão (trincheira), e calçada pintada: só onde a via está no nível do chão
       if (!bridge) {
         let run = null;
         for (let k = 0; k < n; k++) {
@@ -2002,9 +2092,6 @@ export function buildRoads(model, env, rm, sm) {
           if (Math.abs(LF[k]) < 0.5) (run ??= []).push([X[k] / m, Z[k] / m]); else if (run) { if (run.length > 1) paint.push({ pts: run, w: ln.w }); run = null; }
         }
         if (run && run.length > 1) paint.push({ pts: run, w: ln.w });
-      }
-      if (!st.rail && !ln.kind && ln.w < 10.5) {
-        for (let k = 0; k < n - 1; k++) if (Math.abs(LF[k]) < 0.3 && Math.abs(LF[k + 1]) < 0.3) streets.push(X[k], Z[k], X[k + 1], Z[k + 1], half * SC[k]);
       }
     }
   }
@@ -2032,6 +2119,7 @@ export function buildRoads(model, env, rm, sm) {
         pk = Math.max(pk, smooth((pr.LF[k] - 0.2) / 0.8)); if (pr.ln.kind !== 'bridge') allBr = false;
       }
       const ln0 = arms[0].pr.ln, NS = 24, TAU = Math.PI * 2;
+      fTag = 'fecho do nó'; fLn = ln0;
       const cls = (a) => { const v = nearDy(none, cx + Math.cos(a) * (R + EDGE), cz + Math.sin(a) * (R + EDGE), y, 0); return v === null || v > 1.5 || v <= -1.5 ? 2 : v >= -0.3 ? 0 : 1; };
       const emit = (a0, a1, c) => {
         if (!c || a1 - a0 < 1e-4) return;
@@ -2044,7 +2132,6 @@ export function buildRoads(model, env, rm, sm) {
           quad(sm, [A[0], top, A[1]], [B[0], top, B[1]], [Bi[0], top, Bi[1]], [Ai[0], top, Ai[1]], UP, cConc);
           quad(sm, [Ai[0], y - 0.05, Ai[1]], [Bi[0], y - 0.05, Bi[1]], [Bi[0], top, Bi[1]], [Ai[0], top, Ai[1]], [-nx, 0, -nz], cConc);
         }
-        if (!allBr) walls.push(A[0], A[1], B[0], B[1], Math.min(ba, bb), top);
         if (env.probe) env.probe(A[0], A[1], B[0], B[1], ba, bb, top, top, ln0);
       };
       let ca = cls(0);
@@ -2060,14 +2147,61 @@ export function buildRoads(model, env, rm, sm) {
       }
     }
   }
-  // cantos arredondados nos cruzamentos do nível do chão: preenche entre a borda de um braço e a do vizinho
+  fTag = null;
+  // F1: VALIDAÇÃO DE FLUXO. O gabarito de toda pista (largura das faixas x 4,3 m de altura) tem de estar livre de
+  //     ponta a ponta: nenhuma face de estrutura (muro, mureta, parede, pilar, emboque) pode cair dentro dele.
+  //     Só registra: quem corrige é a regra que desenhou a face (borda da plataforma), na origem.
+  const blocks = [];
+  {
+    const FC = 24, fg = new Map(), fs = [];
+    for (const pr of near) for (let k = 0; k < pr.n - 1; k++) {
+      const h = pr.ln.w / 2, s = fs.length; fs.push(pr, k);
+      for (let j = Math.floor((Math.min(pr.Z[k], pr.Z[k + 1]) - h) / FC); j <= Math.floor((Math.max(pr.Z[k], pr.Z[k + 1]) + h) / FC); j++)
+        for (let i = Math.floor((Math.min(pr.X[k], pr.X[k + 1]) - h) / FC); i <= Math.floor((Math.max(pr.X[k], pr.X[k + 1]) + h) / FC); i++) { const c = i * 8191 + j; let l = fg.get(c); if (!l) fg.set(c, l = []); l.push(s); }
+    }
+    const pd = (px, pz, ax, az, bx, bz) => { const dx = bx - ax, dz = bz - az, t = Math.min(1, Math.max(0, ((px - ax) * dx + (pz - az) * dz) / (dx * dx + dz * dz || 1))); return [Math.hypot(px - ax - dx * t, pz - az - dz * t), t]; };
+    const worst = new Map();
+    for (const f of faces) {
+      const mx = (f.x0 + f.x1) / 2, mz = (f.z0 + f.z1) / 2;
+      if (mx < 0 || mx >= E * m || mz < 0 || mz >= E * m) continue;
+      const seen = new Set();
+      for (let j = Math.floor(Math.min(f.z0, f.z1) / FC); j <= Math.floor(Math.max(f.z0, f.z1) / FC); j++) for (let i = Math.floor(Math.min(f.x0, f.x1) / FC); i <= Math.floor(Math.max(f.x0, f.x1) / FC); i++) {
+        for (const s of fg.get(i * 8191 + j) || []) {
+          if (seen.has(s)) continue; seen.add(s);
+          const pr = fs[s], k = fs[s + 1], ax = pr.X[k], az = pr.Z[k], bx = pr.X[k + 1], bz = pr.Z[k + 1];
+          // distância entre a face e o eixo do trecho (0 se cruzam) e a posição no eixo
+          let d, t;
+          if (segCross(f.x0, f.z0, f.x1, f.z1, ax, az, bx, bz)) { d = 0; t = pd(mx, mz, ax, az, bx, bz)[1]; }
+          else {
+            const c0 = pd(f.x0, f.z0, ax, az, bx, bz), c1 = pd(f.x1, f.z1, ax, az, bx, bz), c2 = pd(ax, az, f.x0, f.z0, f.x1, f.z1), c3 = pd(bx, bz, f.x0, f.z0, f.x1, f.z1);
+            d = Math.min(c0[0], c1[0], c2[0], c3[0]); t = d === c0[0] ? c0[1] : d === c1[0] ? c1[1] : d === c2[0] ? 0 : 1;
+          }
+          const free = pr.ln.w / 2 * pr.SC[k] - 0.5;
+          if (d >= free) continue;
+          const y = pr.HS[k] + (pr.HS[k + 1] - pr.HS[k]) * t;
+          if (f.hi < y + 0.4 || f.lo > y + 4.3) continue;
+          const key = f.t + '|' + (f.ln?.seq ?? -1) + '|' + pr.ln.seq, w = worst.get(key), pen = free - d;
+          if (!w || pen > w.d) worst.set(key, { t: `${f.t} no meio da pista`, x: mx, z: mz, d: pen, h: Math.min(f.hi, y + 4.3) - Math.max(f.lo, y), own: f.ln === pr.ln, a: f.ln, b: pr.ln });
+        }
+      }
+    }
+    for (const w of worst.values()) blocks.push(w);
+  }
+  // CANTOS DOS CRUZAMENTOS (nível do chão): entre a borda de um braço e a do vizinho o meio-fio faz um arco
+  // tangente às duas. O canto é pavimento do cruzamento, não um remendo: o leque nasce no CENTRO do nó e vai
+  // até o arco, por baixo das pistas (mesma cor), então não sobra fresta entre o canto e as bordas reais das
+  // pistas, mesmo quando elas curvam. O raio cabe no comprimento real dos braços (até metade de cada um).
+  // Os cantos entram na pintura (P3): ao lado de um canto a borda da pista não é borda, a linha de bordo para
+  // no ponto de tangência. Calculados também para os nós dos blocos vizinhos; desenhados só os deste bloco.
+  const fillets = [];
   for (const j of model.junctions || []) {
-    const c = toChunk(j.q);
-    if (c[0] < 0 || c[0] >= E || c[1] < 0 || c[1] >= E) continue; // cada cruzamento é feito por um bloco só
+    const c = toChunk(j.q), PADJ = 40 / m;
+    if (c[0] < -PADJ || c[0] >= E + PADJ || c[1] < -PADJ || c[1] >= E + PADJ) continue;
+    const draw = c[0] >= 0 && c[0] < E && c[1] >= 0 && c[1] < E; // cada cruzamento é feito por um bloco só
     const cx = c[0] * m, cz = c[1] * m;
     const arms = j.arms.map((A) => {
       const e = toChunk([j.q[0] + A.d[0], j.q[1] + A.d[1]]), dx = e[0] - c[0], dz = e[1] - c[1], l = Math.hypot(dx, dz) || 1;
-      return { ...A, x: dx / l, z: dz / l, a: Math.atan2(dz, dx), len: l * m };
+      return { ...A, x: dx / l, z: dz / l, a: Math.atan2(dz, dx), len: A.L ?? l * m };
     }).sort((p, q) => p.a - q.a);
     for (let i = 0; i < arms.length; i++) {
       const A = arms[i], B = arms[(i + 1) % arms.length];
@@ -2079,17 +2213,22 @@ export function buildRoads(model, env, rm, sm) {
       const ax = cx + nAx * hA, az = cz + nAz * hA, bx = cx + nBx * hB, bz = cz + nBz * hB;
       const den = A.x * B.z - A.z * B.x;
       if (Math.abs(den) < 1e-4) continue;
-      const tA = ((bx - ax) * B.z - (bz - az) * B.x) / den, Px = ax + A.x * tA, Pz = az + A.z * tA;
+      const tA = ((bx - ax) * B.z - (bz - az) * B.x) / den, tB = (ax + A.x * tA - bx) * B.x + (az + A.z * tA - bz) * B.z;
+      const Px = ax + A.x * tA, Pz = az + A.z * tA;
       const minor = Math.min(A.rank, B.rank), r = minor >= 3 ? 9 : minor >= 1 ? 6 : 4;
-      const tn = Math.tan(th / 2), tl = Math.min(r / tn, A.len * 0.8, B.len * 0.8, 30), rr = tl * tn;
+      // tangentes dentro dos braços: no máximo até a metade de cada um (a outra metade é do nó seguinte)
+      const tn = Math.tan(th / 2), tl = Math.min(r / tn, A.len * 0.5 - tA, B.len * 0.5 - tB, 30), rr = tl * tn;
+      if (!(tl > 0.4)) continue;
       const TAx = Px + A.x * tl, TAz = Pz + A.z * tl, TBx = Px + B.x * tl, TBz = Pz + B.z * tl;
+      fillets.push([Px, Pz, TAx, TAz, TBx, TBz]);
+      if (!draw) continue;
       const bl = Math.hypot(A.x + B.x, A.z + B.z) || 1, dO = rr / Math.sin(th / 2);
       const Ox = Px + ((A.x + B.x) / bl) * dO, Oz = Pz + ((A.z + B.z) / bl) * dO;
       const a0 = Math.atan2(TAz - Oz, TAx - Ox); let a1 = Math.atan2(TBz - Oz, TBx - Ox), da = a1 - a0;
       if (da > Math.PI) da -= Math.PI * 2; if (da < -Math.PI) da += Math.PI * 2;
-      const lo = A.rank <= B.rank ? A : B, cl = col(lo.col, lo.tone), steps = Math.max(2, Math.ceil(Math.abs(da) / 0.2));
-      const yv = (x, z) => gh(x, z) + 0.2;
-      const nr = gn(Px, Pz), i0 = rm.v(Px, yv(Px, Pz), Pz, nr[0], nr[1], nr[2], cl);
+      const lo = A.rank <= B.rank ? A : B, cl = col(lo.col), steps = Math.max(3, Math.ceil(Math.abs(da) / 0.12));
+      const yv = (x, z) => gh(x, z) + 0.2; // logo abaixo de toda pista (0,22 + classe): a pista cobre a sobreposição
+      const nr = gn(cx, cz), i0 = rm.v(cx, yv(cx, cz), cz, nr[0], nr[1], nr[2], cl);
       for (let k = 0; k <= steps; k++) {
         const t = a0 + (da * k) / steps, x = Ox + Math.cos(t) * rr, z = Oz + Math.sin(t) * rr, n2 = gn(x, z);
         rm.v(x, yv(x, z), z, n2[0], n2[1], n2[2], cl);
@@ -2097,32 +2236,120 @@ export function buildRoads(model, env, rm, sm) {
       }
     }
   }
-  return { streets, walls, holes, paint };
-}
-
-// trechos pintados de [s0,s1]: tracejado por comprimento global e cortado perto dos cruzamentos
-function intervals(s0, s1, dash, jS) {
-  let out = [];
-  if (!dash) out.push([s0, s1]);
-  else {
-    const [on, per] = dash;
-    let t = s0;
-    while (t < s1) {
-      const ph = ((t % per) + per) % per;
-      if (ph < on) { const b = Math.min(s1, t + (on - ph)); if (b - t > 0.05) out.push([t, b]); t = b + 1e-6; } else t += per - ph;
+  // (x,z) cai num canto de cruzamento (triângulo vértice-tangente-tangente, com 0,3 m de folga)
+  const inFillet = (x, z) => {
+    for (const f of fillets) {
+      const d1 = (f[2] - f[0]) * (z - f[1]) - (f[3] - f[1]) * (x - f[0]), d2 = (f[4] - f[2]) * (z - f[3]) - (f[5] - f[3]) * (x - f[2]), d3 = (f[0] - f[4]) * (z - f[5]) - (f[1] - f[5]) * (x - f[4]);
+      const sg = d1 + d2 + d3 >= 0 ? 1 : -1, tol = 0.3 * Math.hypot(f[4] - f[2], f[5] - f[3]);
+      if (d1 * sg > -tol && d2 * sg > -tol && d3 * sg > -tol) return true;
+    }
+    return false;
+  };
+  // 3ª passada: SINALIZAÇÃO HORIZONTAL, sobre o pavimento pronto (todas as pistas, emendas e nós já montados).
+  // A pintura não sai de cada via sozinha: sai do que o pavimento final é em cada ponto.
+  //  P1. área de conflito: onde outra pista no mesmo nível CRUZA (não é tangente) não há linha longitudinal;
+  //      a linha para 1,2 m antes da borda dela. Vale para o que o ponto pisa, não para um recuo fixo do nó:
+  //      num T a metade de lá da via principal segue pintada, a de cá abre só na boca da transversal.
+  //  P2. pistas TANGENTES sobrepostas (alça que entra/sai, ramos de um Y, pistas gêmeas coladas) são um
+  //      pavimento só: manda a de maior prioridade (via > alça, classe, largura); as linhas dela seguem
+  //      direto e as da outra só começam onde o pavimento passa a ser só dela.
+  //  P3. linha de bordo só existe na borda real do pavimento. Se logo fora dela há outra pista tangente, não é
+  //      borda: vira linha de continuidade (branca 1 x 1 m) no mesmo sentido, amarela contínua em sentido oposto.
+  //      Ao lado de um canto de cruzamento também não é borda: a linha para no ponto de tangência.
+  //  P4. linha de retenção: onde acaba o pavimento exclusivo de quem chega (entrada da área de conflito).
+  {
+    const prio = (ln) => (ln.p.ramp ? 0 : 1000) + ln.st.rank * 10 + Math.min(9, ln.w / 4);
+    const beats = (o, me) => { const a = prio(o), b = prio(me); return a !== b ? a > b : o.seq < me.seq; };
+    const flow = (ln) => (ln.p.oneway === 1 || ln.p.oneway === -1 ? ln.p.oneway : 0);
+    const cW = col(C.white), cY = col(C.yellow);
+    let opp = false;
+    // o que mais há no pavimento em (x,z,y), visto do trecho k0 de self:
+    // 0 = só a própria pista; 1 = pista tangente de menor prioridade (self manda); 2 = conflito ou pista que manda
+    const cover = (self, k0, x, z, y, pad) => {
+      const sdx = self.X[k0 + 1] - self.X[k0], sdz = self.Z[k0 + 1] - self.Z[k0], sl = Math.hypot(sdx, sdz) || 1, me = self.ln, tun = me.kind === 'tunnel';
+      let res = 0; opp = false;
+      for (const s of grid.get(Math.floor(x / CELL) * 8191 + Math.floor(z / CELL)) || []) {
+        const pr = segs[s], k = segs[s + 1], o = pr.ln;
+        if (o === me || o.st.rail || (o.kind === 'tunnel') !== tun || (o.st.rank < 1 && o.st.rank < me.st.rank)) continue;
+        const ax = pr.X[k], az = pr.Z[k], dx = pr.X[k + 1] - ax, dz = pr.Z[k + 1] - az, l2 = dx * dx + dz * dz || 1;
+        const tr = ((x - ax) * dx + (z - az) * dz) / l2;
+        if ((tr < 0 && k === 0) || (tr > 1 && k === pr.n - 2)) continue; // a pista acaba na ponta (sem tampa redonda)
+        const t = tr < 0 ? 0 : tr > 1 ? 1 : tr, d = Math.hypot(x - ax - dx * t, z - az - dz * t), hw = (o.w / 2) * pr.SC[k];
+        if (d >= hw + pad || Math.abs(pr.HS[k] + (pr.HS[k + 1] - pr.HS[k]) * t - y) >= 1) continue;
+        const dot = (sdx * dx + sdz * dz) / (sl * Math.sqrt(l2));
+        if (Math.abs(dot) <= 0.866) return 2;
+        if (d >= hw - 0.1) continue;
+        if (beats(o, me)) return 2;
+        res = 1; if (dot * flow(o) * flow(me) < 0) opp = true;
+      }
+      return res;
+    };
+    for (const pr of preps) {
+      const { ln, X, Z, SS, HS, n, ex, ez } = pr, st = ln.st, half = ln.w / 2;
+      if (!ex) continue;
+      for (const mk of markings(ln)) {
+        const c0 = col(mk.col);
+        for (let k = 0; k < n - 1; k++) {
+          const s0 = SS[k], s1 = SS[k + 1];
+          if (s1 - s0 < 1e-3) continue;
+          const at = (t, o) => [ex(k, o) + (ex(k + 1, o) - ex(k, o)) * t, HS[k] + (HS[k + 1] - HS[k]) * t + mk.dy, ez(k, o) + (ez(k + 1, o) - ez(k, o)) * t];
+          for (const [a, b] of intervals(s0, s1, mk.dash)) {
+            const ns = Math.max(1, Math.ceil((b - a) / (mk.all ? 2 : 1)));
+            for (let i = 0; i < ns; i++) {
+              const ta = (a + ((b - a) * i) / ns - s0) / (s1 - s0), tb = (a + ((b - a) * (i + 1)) / ns - s0) / (s1 - s0), tm = (ta + tb) / 2;
+              let cl = c0;
+              if (!mk.all) {
+                const c = at(tm, mk.off), y = c[1] - mk.dy;
+                if (cover(pr, k, c[0], c[2], y, 1.2) === 2) continue;
+                if (mk.edge) {
+                  const e = at(tm, mk.edge * (half + EDGE)), ro = cover(pr, k, e[0], e[2], y, 0);
+                  if (ro === 2) continue;
+                  const f = at(tm, mk.edge * (half + 0.5)); if (inFillet(f[0], f[2])) continue; // ao lado de um canto não é borda
+                  if (ro === 1) { if (opp) cl = cY; else { const sm2 = s0 + (s1 - s0) * tm; if (((sm2 % 2) + 2) % 2 >= 1) continue; } }
+                }
+              }
+              quad(rm, at(ta, mk.off + mk.wd / 2), at(tb, mk.off + mk.wd / 2), at(tb, mk.off - mk.wd / 2), at(ta, mk.off - mk.wd / 2), UP, cl);
+            }
+          }
+        }
+      }
+      // P4: retenção só no braço de quem chega (mão direita) e que dá a preferência
+      if (st.rail || ln.kind === 'tunnel') continue;
+      const ow = flow(ln);
+      for (const J of ln.jS) {
+        if (!J[2]) continue;
+        for (const dir of [1, -1]) { // 1: braço antes do nó (chega andando em +s); -1: braço depois (chega em -s)
+          if (ow === -dir) continue; // mão única que sai do cruzamento
+          const hi = ow ? half - 0.3 : dir > 0 ? half - 0.3 : -0.3, lo = ow ? -half + 0.3 : dir > 0 ? 0.3 : -half + 0.3;
+          let seen = false, hit = null;
+          for (let d = 0.5; d <= 30 && !hit; d += 0.5) {
+            const s = J[0] - dir * d;
+            if (s < SS[0] + 0.3 || s > SS[n - 1] - 0.3) { if (seen) break; continue; }
+            let k = 0;
+            while (k < n - 2 && SS[k + 1] < s) k++;
+            const t = Math.min(1, Math.max(0, (s - SS[k]) / Math.max(1e-3, SS[k + 1] - SS[k]))), y = HS[k] + (HS[k + 1] - HS[k]) * t;
+            const busy = [hi, (hi + lo) / 2, lo].some((o) => cover(pr, k, ex(k, o) + (ex(k + 1, o) - ex(k, o)) * t, ez(k, o) + (ez(k + 1, o) - ez(k, o)) * t, y, 1.2) === 2);
+            if (busy) seen = true; else if (seen) hit = [k, s]; else break; // sem conflito já junto ao nó: não há o que reter
+          }
+          if (!hit) continue;
+          const [k, s] = hit, sl = Math.max(1e-3, SS[k + 1] - SS[k]), ta = Math.min(1, Math.max(0, (s - 0.2 - SS[k]) / sl)), tb = Math.min(1, Math.max(0, (s + 0.2 - SS[k]) / sl));
+          const at = (t, o) => [ex(k, o) + (ex(k + 1, o) - ex(k, o)) * t, HS[k] + (HS[k + 1] - HS[k]) * t + 0.036, ez(k, o) + (ez(k + 1, o) - ez(k, o)) * t];
+          quad(rm, at(ta, hi), at(tb, hi), at(tb, lo), at(ta, lo), UP, cW);
+        }
+      }
     }
   }
-  if (jS) {
-    for (const [j, gap] of jS) {
-      if (j + gap < s0 || j - gap > s1) continue;
-      const nx = [];
-      for (const [a, b] of out) {
-        if (b <= j - gap || a >= j + gap) { nx.push([a, b]); continue; }
-        if (a < j - gap) nx.push([a, j - gap]);
-        if (b > j + gap) nx.push([j + gap, b]);
-      }
-      out = nx;
-    }
+  return { holes, paint, blocks };
+}
+
+// trechos pintados de [s0,s1]: tracejado por comprimento global (o corte nos cruzamentos vem do pavimento, P1)
+function intervals(s0, s1, dash) {
+  if (!dash) return [[s0, s1]];
+  const out = [], [on, per] = dash;
+  let t = s0;
+  while (t < s1) {
+    const ph = ((t % per) + per) % per;
+    if (ph < on) { const b = Math.min(s1, t + (on - ph)); if (b - t > 0.05) out.push([t, b]); t = b + 1e-6; } else t += per - ph;
   }
   return out;
 }

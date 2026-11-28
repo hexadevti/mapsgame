@@ -5,9 +5,8 @@
 import * as THREE from 'three';
 import { CITIES } from './cities.js';
 import { World } from './engine/world.js';
-import { Walker } from './engine/walker.js';
 import { atmo, makeSkyMaterial, skyLayer, fogLayer, cloudShadowLayer } from './layers/atmosphere.js';
-import { toneLayer, vignetteLayer, flareLayer, motionLayer } from './layers/camera-fx.js';
+import { toneLayer, vignetteLayer, flareLayer } from './layers/camera-fx.js';
 import { LayerManager } from './layers/manager.js';
 import { roadsLayer, riverBedLayer } from './layers/roads.js';
 import { heightsLayer, overtureLayer } from './layers/buildings.js';
@@ -35,9 +34,6 @@ $('copy-pos').addEventListener('click', async (e) => {
   btn.textContent = ok ? '✅ Link copiado' : '📍 Coordenadas';
   setTimeout(() => { btn.textContent = '📍 Coordenadas'; }, 1800);
 });
-const walkBtn = $('walk-btn');
-const HINT_FLY = '<kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> mover · <kbd>E</kbd> sobe · <kbd>Q</kbd> desce · <kbd>Shift</kbd> devagar · Botão direito: girar · Botão do meio: arrastar · Roda: zoom · <kbd>P</kbd> pedestre';
-const HINT_WALK = '<kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> andar · <kbd>Espaço</kbd> pula · <kbd>Shift</kbd> corre · Botão direito: girar câmera · Roda: aproximar (até 1ª pessoa) · <kbd>P</kbd> voar';
 
 // ---------------------------------------------------------------- mapa (só para escolher o ponto)
 const map = new maplibregl.Map({
@@ -115,9 +111,6 @@ setSunFor(-23);
 atmo.uSunDir.value = SUN_DIR;
 
 const world = new World(scene, renderer);
-const walker = new Walker(scene, world);
-let camMode = 'fly';          // fly | walk
-const ped = { dist: 10 };      // distância da câmera ao boneco (< 1 = primeira pessoa)
 
 function resize() {
   renderer.setSize(window.innerWidth, window.innerHeight);
@@ -187,7 +180,7 @@ canvas.addEventListener('mousedown', (e) => { if (e.button === 1) e.preventDefau
 canvas.addEventListener('pointerdown', (e) => {
   if (state !== 'exploring' || camDrag) return;
   document.activeElement?.blur?.();
-  const mode = e.button === 2 ? 'look' : e.button === 1 && camMode === 'fly' ? 'pan' : null; // como no Roblox
+  const mode = e.button === 2 ? 'look' : e.button === 1 ? 'pan' : null; // como no Roblox
   if (!mode) return;
   e.preventDefault();
   let anchor = null;
@@ -224,7 +217,6 @@ canvas.addEventListener('wheel', (e) => {
   if (state !== 'exploring') return;
   e.preventDefault();
   const delta = e.deltaY * (e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1);
-  if (camMode === 'walk') { ped.dist = Math.min(60, Math.max(0.5, ped.dist * Math.exp(delta * 0.0015))); return; }
   // rolagem contínua (touchpad): reaproveita o ponto de mira por um instante
   const now = performance.now();
   let hit;
@@ -240,7 +232,7 @@ canvas.addEventListener('wheel', (e) => {
 }, { passive: false });
 
 const keys = new Set();
-const MOVE_KEYS = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE', 'Space',
+const MOVE_KEYS = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE',
   'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ShiftLeft', 'ShiftRight']);
 window.addEventListener('keydown', (e) => {
   if (e.target instanceof HTMLInputElement || e.ctrlKey || e.metaKey || e.altKey) return;
@@ -255,23 +247,6 @@ function updateCam(dt) {
   const k = (c) => (keys.has(c) ? 1 : 0);
   const fwd = k('KeyW') + k('ArrowUp') - k('KeyS') - k('ArrowDown');
   const side = k('KeyD') + k('ArrowRight') - k('KeyA') - k('ArrowLeft');
-  if (camMode === 'walk') {
-    if (spawn) trySpawnOnStreet();
-    walker.update(dt, { fwd, side, run: keys.has('ShiftLeft') || keys.has('ShiftRight'), jump: keys.has('Space') }, cam.heading);
-    const head = walker.pos.clone(); head.y += 1.55;
-    const first = ped.dist < 1;
-    walker.setVisible(!first);
-    if (first) { cam.pos.copy(head); cam.pos.y += 0.1; return; }
-    // terceira pessoa: atrás do boneco; aproxima se uma parede ficar no caminho
-    const { f } = axes(cam.heading, cam.pitch);
-    const want = head.clone().addScaledVector(f, -ped.dist);
-    const t = walker.segmentBlock(head, want);
-    const d = t < 1 ? Math.max(0.4, ped.dist * t - 0.3) : ped.dist;
-    cam.pos.copy(head).addScaledVector(f, -d);
-    const g = groundAt(cam.pos.x, cam.pos.z);
-    if (cam.pos.y < g + 0.4) cam.pos.y = g + 0.4;
-    return;
-  }
   const up = k('KeyE') - k('KeyQ');
   const speed = Math.max(8, Math.min(400, camHeight() * 0.9)) * (keys.has('ShiftLeft') || keys.has('ShiftRight') ? 0.25 : 1);
   const { f, r } = axes(cam.heading, cam.pitch);
@@ -286,46 +261,6 @@ function updateCam(dt) {
   if (cam.pos.y > g + MAX_ALT) cam.pos.y = g + MAX_ALT;
 }
 
-let spawn = null;
-function trySpawnOnStreet() {
-  const st = world.nearestStreet(spawn.x, spawn.z);
-  if (!st) { if (performance.now() > spawn.until) spawn = null; return; }
-  // olha ao longo da rua, no sentido mais parecido com o da câmera
-  const diff = ((st.dir - cam.heading + 540) % 360) - 180;
-  const facing = Math.abs(diff) <= 90 ? st.dir : st.dir + 180;
-  walker.place(st.x, st.z, facing);
-  cam.heading = ((facing % 360) + 360) % 360;
-  spawn = null;
-}
-function setCamMode(m) {
-  camMode = m;
-  spawn = null;
-  keys.clear(); camVel.set(0, 0, 0); camZoom.set(0, 0, 0);
-  if (m === 'walk') {
-    // desce na rua mais perto do ponto no centro da tela
-    const r = canvas.getBoundingClientRect();
-    const hit = pickAt(r.left + r.width / 2, r.top + r.height / 2);
-    const x = hit ? hit.p.x : cam.pos.x, z = hit ? hit.p.z : cam.pos.z;
-    walker.place(x, z, cam.heading);
-    // se os blocos detalhados dali ainda não chegaram, tenta de novo enquanto carregam
-    spawn = { x, z, until: performance.now() + 8000 };
-    trySpawnOnStreet();
-    walker.setVisible(true);
-    ped.dist = 10;
-    cam.pitch = -15;
-  } else {
-    walker.setVisible(false);
-    cam.pos.y += 15; cam.pitch = Math.min(cam.pitch, -20);
-  }
-  walkBtn.textContent = m === 'walk' ? '🕊️ Voar (P)' : '🚶 Andar (P)';
-  $('viewer-hint').innerHTML = m === 'walk' ? HINT_WALK : HINT_FLY;
-}
-$('viewer-hint').innerHTML = HINT_FLY;
-window.addEventListener('keydown', (e) => {
-  if (e.code !== 'KeyP' || state !== 'exploring' || e.target instanceof HTMLInputElement || e.ctrlKey || e.metaKey || e.altKey) return;
-  setCamMode(camMode === 'walk' ? 'fly' : 'walk');
-});
-walkBtn.addEventListener('click', (e) => { e.currentTarget.blur(); setCamMode(camMode === 'walk' ? 'fly' : 'walk'); });
 
 // ---------------------------------------------------------------- sol, sombra, neblina, planos
 // Sombra em duas cascatas: "sun" cobre a área grande; "sunNear" (sem luz, só sombra) cobre ~40 m em volta
@@ -393,9 +328,9 @@ function adaptResolution(now, rawDt) {
 // ---------------------------------------------------------------- camadas de melhoria
 const layersPanel = $('layers-panel');
 const layers = new LayerManager({
-  THREE, scene, renderer, camera, world, walker, sky, sun, hemi, ped, keys, cam, sunDir: SUN_DIR,
-  mode: () => camMode, active: () => state === 'exploring',
-}, layersPanel).add(roadsLayer, riverBedLayer, heightsLayer, overtureLayer, skyLayer, fogLayer, cloudShadowLayer, toneLayer, vignetteLayer, flareLayer, motionLayer);
+  THREE, scene, renderer, camera, world, sky, sun, hemi, keys, cam, sunDir: SUN_DIR,
+  active: () => state === 'exploring',
+}, layersPanel).add(roadsLayer, riverBedLayer, heightsLayer, overtureLayer, skyLayer, fogLayer, cloudShadowLayer, toneLayer, vignetteLayer, flareLayer);
 const toggleLayers = () => layersPanel.classList.toggle('hidden');
 $('layers-btn').addEventListener('click', (e) => { e.currentTarget.blur(); toggleLayers(); });
 window.addEventListener('keydown', (e) => {
@@ -450,7 +385,6 @@ async function openScene(ll, restore = null) {
   attrib.classList.remove('hidden');
   $('map').style.visibility = 'hidden';
   $('viewer-ui').classList.add('hidden');
-  if (camMode === 'walk') setCamMode('fly');
   world.setOrigin(ll.lng, ll.lat);
   setSunFor(ll.lat);
   shadowAt = null;
@@ -465,7 +399,6 @@ async function openScene(ll, restore = null) {
   cam.heading = heading; cam.pitch = pitch;
   cam.pos.set(-f.x * dist, h0 - f.y * dist, -f.z * dist);
   if (restore) { cam.pos.set(restore.x, restore.y, restore.z); cam.heading = restore.h; cam.pitch = restore.p; }
-  pendingRestore = restore;
   camZoom.set(0, 0, 0); camVel.set(0, 0, 0);
   loadT0 = performance.now();
   last = loadT0;
@@ -477,15 +410,6 @@ async function openScene(ll, restore = null) {
 function finishLoading() {
   hideMessage();
   state = 'exploring';
-  // volta ao modo pedestre onde estava antes de recarregar
-  const r = pendingRestore; pendingRestore = null;
-  if (r?.mode === 'walk') {
-    const h = r.h, p = r.p;
-    setCamMode('walk');
-    spawn = null;
-    walker.place(r.wx, r.wz, r.f);
-    cam.heading = h; cam.pitch = p; ped.dist = r.dist ?? 10;
-  }
   $('place-name').textContent = currentPlace?.name || '';
   $('viewer-ui').classList.remove('hidden');
 }
@@ -602,11 +526,10 @@ $('search-form').addEventListener('submit', async (e) => {
 
 // ---------------------------------------------------------------- posição salva (recarregar não reseta)
 const POSE = 'mapsgame.pose.v1';
-let sceneLL = null, pendingRestore = null;
+let sceneLL = null;
 function savePose() {
   if (state !== 'exploring' || !sceneLL) return;
-  const p = { lat: sceneLL.lat, lng: sceneLL.lng, name: currentPlace?.name || '', x: cam.pos.x, y: cam.pos.y, z: cam.pos.z, h: cam.heading, p: cam.pitch, mode: camMode };
-  if (camMode === 'walk') Object.assign(p, { wx: walker.pos.x, wz: walker.pos.z, f: walker.facing, dist: ped.dist });
+  const p = { lat: sceneLL.lat, lng: sceneLL.lng, name: currentPlace?.name || '', x: cam.pos.x, y: cam.pos.y, z: cam.pos.z, h: cam.heading, p: cam.pitch };
   try { localStorage.setItem(POSE, JSON.stringify(p)); } catch { /* sem armazenamento */ }
 }
 function loadPose(ll) {
@@ -629,7 +552,7 @@ if (params.has('lat') && params.has('lng')) {
   let saved = loadPose(ll);
   // ?cam=x,y,z,rumo,inclinação (do botão 📍 Coordenadas) vale mais que a última vista salva
   const cp = (params.get('cam') || '').split(',').map(Number);
-  if (cp.length === 5 && cp.every(Number.isFinite)) saved = { name: saved?.name || '', x: cp[0], y: cp[1], z: cp[2], h: cp[3], p: cp[4], mode: 'fly' };
+  if (cp.length === 5 && cp.every(Number.isFinite)) saved = { name: saved?.name || '', x: cp[0], y: cp[1], z: cp[2], h: cp[3], p: cp[4] };
   currentPlace = found || { name: saved?.name || '' };
   openScene(ll, saved);
 } else if (found) {
@@ -642,7 +565,7 @@ if (params.has('lat') && params.has('lng')) {
 
 // depuração no console
 window.viewer = { layers, atmo,
-  map, world, renderer, scene, camera, cam, walker, setCamMode, openScene, startPicking, adaptRes,
+  map, world, renderer, scene, camera, cam, openScene, startPicking, adaptRes,
   get state() { return state; },
   get fps() { return fps; },
 };

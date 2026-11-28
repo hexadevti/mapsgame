@@ -2,8 +2,9 @@
   "name": "mapsgame",
   "version": "0.1.0",
   "private": true,
-  "description": "Cidades 3D em low-poly montadas a partir do OpenStreetMap, para explorar voando ou a pé",
+  "description": "Cidades 3D em low-poly montadas a partir do OpenStreetMap, para explorar voando",
   "scripts": {
-    "start": "node server.js"
+    "start": "node server.js",
+    "validate": "node --no-warnings tools/validate/validate.mjs"
   }
 }
