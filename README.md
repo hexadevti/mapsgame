@@ -39,10 +39,18 @@ A última vista fica salva no navegador: recarregar a página volta para o mesmo
   - z15 e z14: ruas pintadas no chão, prédios simples (em z14, só os altos);
   - z13 e z12: relevo e chão pintado.
 - Cada melhoria visual é uma camada que pode ser ligada e desligada na hora:
-  - **Ruas realistas**: asfalto com faixas, pontes e viadutos com laje e pilares, rampas, túneis com trincheira;
+  - **Ruas realistas** (Ruas 2.0, fase 1): pista de largura constante sobre o eixo do OSM, com tangentes e curvas
+    circulares no maior raio em que o eixo de origem continua dentro do pavimento, alisadas para a curvatura não
+    saltar. Plataforma 3D com borda arredondada e remate em meia-lua. Greide, pontes, túneis e sinalização
+    voltam nas próximas fases;
   - **Leito dos rios**: o relevo afunda sob rios, canais e lagos;
-  - **Altura estimada**: prédios sem altura no mapa ganham a altura dos vizinhos parecidos;
-  - **Prédios Overture**: prédios do Overture Maps no lugar dos do OpenStreetMap;
+  - **Dados do OSM**: um interruptor por categoria do tile, em subgrupos (Construções, Transporte, Água,
+    Vegetação e solo), para avaliar o que mostrar; estações e trilhos subterrâneos nunca aparecem
+    (`src/engine/osm.js`);
+  - **Mapa de origem das ruas** (Diagnóstico): os eixos das vias exatamente como vêm do OSM (camada
+    `transportation` do tile z14), por cima do 3D, com cor por nível (chão, ponte, túnel, não desenhada).
+    Clicar numa linha mostra as etiquetas do OSM e a regra que o motor tira de cada uma (`src/layers/source.js`);
+- O painel de camadas é uma árvore: cada grupo recolhe/expande e tem uma caixa que liga/desliga tudo abaixo dele.
   - céu, neblina, sombra de nuvens, tone mapping, vinheta e reflexo do sol.
 
 ## Estrutura
@@ -53,10 +61,7 @@ A última vista fica salva no navegador: recarregar a página volta para o mesmo
 | `src/cities.js` | Cidades pré-definidas |
 | `src/engine/world.js` | Quadtree de blocos: pede aos workers, cria as malhas, descarta o que ficou longe |
 | `src/engine/worker.js` | Monta um bloco: chão pintado, relevo, ruas simples, prédios, árvores |
-| `src/engine/roads.js` | Ruas realistas: perfil das vias, pontes, viadutos, rampas, túneis |
-| `src/engine/heights.js` | Altura estimada dos prédios sem dado |
-| `src/engine/overture.js` | Prédios do Overture Maps |
-| `src/engine/pmtiles.js` | Leitor de arquivos PMTiles (usado pelo Overture) |
+| `src/engine/roads.js` | Ruas 2.0: traçado horizontal (tangentes + curvas, alisado), plataforma 3D de borda lisa |
 | `src/engine/tiles.js` | Leitor de tiles vetoriais (MVT) e geometria básica |
 | `src/engine/ground.js` | Relevo Terrarium suavizado (remove os "morrinhos" de prédios e árvores) |
 | `src/engine/terrain.js` | Amostragem do relevo e altura na malha do chão (worker e validador) |
@@ -95,7 +100,6 @@ em `.cache/validate`. A camada "Leito dos rios" fica desligada na validação (d
 - [MapLibre GL JS](https://maplibre.org/): mapa 2D de escolha do ponto
 - [OpenFreeMap](https://openfreemap.org/): tiles vetoriais do OpenStreetMap
 - AWS Terrain Tiles (Terrarium): relevo
-- [Overture Maps](https://overturemaps.org/): prédios (camada opcional)
 - Nominatim: busca de lugares
 
 ## Limitações conhecidas

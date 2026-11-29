@@ -9,7 +9,9 @@ import { atmo, makeSkyMaterial, skyLayer, fogLayer, cloudShadowLayer } from './l
 import { toneLayer, vignetteLayer, flareLayer } from './layers/camera-fx.js';
 import { LayerManager } from './layers/manager.js';
 import { roadsLayer, riverBedLayer } from './layers/roads.js';
-import { heightsLayer, overtureLayer } from './layers/buildings.js';
+import { osmLayers } from './layers/osm.js';
+import { findingsLayer } from './layers/findings.js';
+import { sourceLayer } from './layers/source.js';
 
 const $ = (id) => document.getElementById(id);
 const DEG = Math.PI / 180;
@@ -330,7 +332,7 @@ const layersPanel = $('layers-panel');
 const layers = new LayerManager({
   THREE, scene, renderer, camera, world, sky, sun, hemi, keys, cam, sunDir: SUN_DIR,
   active: () => state === 'exploring',
-}, layersPanel).add(roadsLayer, riverBedLayer, heightsLayer, overtureLayer, skyLayer, fogLayer, cloudShadowLayer, toneLayer, vignetteLayer, flareLayer);
+}, layersPanel).add(roadsLayer, riverBedLayer, ...osmLayers, skyLayer, fogLayer, cloudShadowLayer, toneLayer, vignetteLayer, flareLayer, sourceLayer, findingsLayer);
 const toggleLayers = () => layersPanel.classList.toggle('hidden');
 $('layers-btn').addEventListener('click', (e) => { e.currentTarget.blur(); toggleLayers(); });
 window.addEventListener('keydown', (e) => {
@@ -355,6 +357,7 @@ renderer.setAnimationLoop(() => {
   updateSunAndView(g);
   atmo.uTime.value += dt; atmo.uFogBase.value = g; atmo.uFogFar.value = scene.fog.far;
   layers.update(dt);
+  if (mark) updateMark(now);
   renderer.render(scene, camera);
 
   frames++;
@@ -373,8 +376,40 @@ renderer.setAnimationLoop(() => {
   }
 });
 
+// ---------------------------------------------------------------- marcador de achado do relatório
+// ?mark=1&mt=<tipo>&mn=<medida>&mc=<classe da via>&mi=<explicação> (links do relatorio.html): o cenário abre de
+// perto, com o ponto do achado (a origem do cenário) marcado por um feixe e um anel vermelhos visíveis através
+// de qualquer obra — o achado pode estar no chão, num viaduto ou num túnel — e uma faixa dizendo o que é.
+let mark = null;
+function showMark(info) {
+  const mat = (o) => new THREE.MeshBasicMaterial({ color: 0xff2a1f, transparent: true, opacity: o, depthTest: false, depthWrite: false, fog: false, side: THREE.DoubleSide });
+  const g = new THREE.Group();
+  const beam = new THREE.Mesh(new THREE.CylinderGeometry(0.25, 0.25, 140, 12, 1, true), mat(0.55));
+  const ring = new THREE.Mesh(new THREE.RingGeometry(5.2, 6, 48), mat(0.9)); ring.rotation.x = -Math.PI / 2;
+  const disc = new THREE.Mesh(new THREE.CircleGeometry(5.2, 48), mat(0.16)); disc.rotation.x = -Math.PI / 2;
+  const arrow = new THREE.Mesh(new THREE.ConeGeometry(1.6, 4, 16), mat(0.95)); arrow.rotation.x = Math.PI;
+  for (const m of [beam, ring, disc, arrow]) { m.renderOrder = 999; m.frustumCulled = false; g.add(m); }
+  scene.add(g);
+  mark = { g, ring, disc, arrow };
+  const el = document.body.appendChild(Object.assign(document.createElement('div'), { id: 'mark-banner' }));
+  const add = (tag, text, cls) => { if (text) el.appendChild(Object.assign(document.createElement(tag), { textContent: text, className: cls || '' })); };
+  add('strong', '🚧 ' + info.t);
+  add('span', [info.c, info.n].filter(Boolean).join(' · '), 'm');
+  add('span', info.i, 'i');
+  add('span', 'O ponto está no centro do anel vermelho (o feixe atravessa todos os níveis).', 'm');
+  const a = el.appendChild(Object.assign(document.createElement('a'), { textContent: '← voltar ao relatório', href: 'relatorio.html' }));
+  a.addEventListener('click', (e) => { if (window.opener && !window.opener.closed) { e.preventDefault(); window.close(); } });
+}
+function updateMark(now) {
+  const y = world.heightAt(0, 0) ?? lastGround, k = 1 + 0.12 * Math.sin(now / 250);
+  mark.g.position.set(0, y, 0);
+  mark.ring.position.y = mark.disc.position.y = 0.6;
+  mark.ring.scale.setScalar(k);
+  mark.arrow.position.y = 14 + Math.sin(now / 250);
+}
+
 // ---------------------------------------------------------------- abrir cenário
-async function openScene(ll, restore = null) {
+async function openScene(ll, restore = null, close = false) {
   ll = { lat: +ll.lat.toFixed(6), lng: +ll.lng.toFixed(6) };
   sceneLL = ll;
   state = 'loading';
@@ -394,7 +429,7 @@ async function openScene(ll, restore = null) {
   lastGround = h0;
   atmo.uCloudY.value = h0 + 1500;
   // chegada: olhando para o ponto, um pouco afastado e de cima
-  const heading = 340, pitch = -35, dist = 420;
+  const heading = 340, pitch = close ? -38 : -35, dist = close ? 55 : 420;
   const { f } = axes(heading, pitch);
   cam.heading = heading; cam.pitch = pitch;
   cam.pos.set(-f.x * dist, h0 - f.y * dist, -f.z * dist);
@@ -549,12 +584,16 @@ const cityParam = params.get('city');
 const found = cityParam && CITIES.find((c) => c.name.toLowerCase() === cityParam.toLowerCase());
 if (params.has('lat') && params.has('lng')) {
   const ll = { lat: +parseFloat(params.get('lat')).toFixed(6), lng: +parseFloat(params.get('lng')).toFixed(6) };
-  let saved = loadPose(ll);
+  const marked = params.has('mark');
+  let saved = marked ? null : loadPose(ll); // achado do relatório: chega sempre de perto, olhando o ponto
   // ?cam=x,y,z,rumo,inclinação (do botão 📍 Coordenadas) vale mais que a última vista salva
   const cp = (params.get('cam') || '').split(',').map(Number);
   if (cp.length === 5 && cp.every(Number.isFinite)) saved = { name: saved?.name || '', x: cp[0], y: cp[1], z: cp[2], h: cp[3], p: cp[4] };
   currentPlace = found || { name: saved?.name || '' };
-  openScene(ll, saved);
+  if (marked) showMark({ t: params.get('mt') || 'Achado da validação', n: params.get('mn'), c: params.get('mc'), i: params.get('mi') });
+  openScene(ll, saved, marked);
+  // achado do relatório: liga a camada de erros (sem gravar a escolha) e já seleciona o achado do link
+  if (marked) { layers.set('findings', true, false); layers.render(); findingsLayer.focus(params.get('mt')); }
 } else if (found) {
   startPicking(found);
 } else {

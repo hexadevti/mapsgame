@@ -57,7 +57,16 @@ kbd { background: #24365e; border-radius: 4px; padding: 1px 6px; font-family: in
 #layers-panel .lp-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
 #layers-panel .lp-head button { padding: 2px 8px; font-size: 13px; background: transparent; color: #9fb3d8; }
 #layers-panel .lp-head button:hover { background: #24365e; color: #e8f0ff; }
-#layers-panel .lp-group { margin: 10px 0 4px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: #8ea6d6; }
+#layers-panel .lp-node { margin: 2px 0; }
+#layers-panel .lp-node > summary { display: flex; align-items: center; gap: 7px; padding: 4px 0; cursor: pointer; list-style: none; user-select: none; }
+#layers-panel .lp-node > summary::-webkit-details-marker { display: none; }
+#layers-panel .lp-node > summary::before { content: '▸'; width: 10px; color: #8ea6d6; transition: transform .12s; }
+#layers-panel .lp-node[open] > summary::before { transform: rotate(90deg); }
+#layers-panel .lp-d0 > summary .lp-name { font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: #8ea6d6; font-weight: 600; }
+#layers-panel .lp-d0 { margin-top: 8px; }
+#layers-panel .lp-d1 > summary .lp-name { color: #c9d8f5; font-weight: 600; }
+#layers-panel .lp-count { margin-left: auto; color: #6f86b3; font-size: 11px; }
+#layers-panel .lp-body { margin-left: 8px; padding-left: 10px; border-left: 1px solid rgba(140, 180, 255, 0.18); }
 #layers-panel label { display: flex; align-items: center; gap: 7px; padding: 3px 0; cursor: pointer; }
 #layers-panel label small { color: #8ea6d6; }
 #layers-panel input[type=checkbox] { accent-color: #4a84ff; margin: 0; }
@@ -70,3 +79,50 @@ body[data-cam="look"] #scene3d { cursor: move; }
 #attrib3d { position: absolute; right: 6px; bottom: 4px; z-index: 5; font: 11px system-ui, sans-serif; color: #333; background: rgba(255,255,255,.7); padding: 2px 6px; border-radius: 4px; }
 #attrib3d a { color: inherit; }
 #stats3d { position: absolute; left: 8px; bottom: 8px; z-index: 7; font: 12px monospace; color: #fff; background: rgba(0,0,0,.55); padding: 4px 8px; border-radius: 4px; pointer-events: none; }
+
+/* ---------- Achado do relatório de validação (?mark) ---------- */
+#mark-banner { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); z-index: 7; width: min(560px, 92vw); background: rgba(40, 12, 14, 0.94); border: 2px solid #ff4a3d; border-radius: 12px; padding: 12px 18px; display: flex; flex-direction: column; gap: 4px; box-shadow: 0 8px 30px rgba(0,0,0,.5); }
+#mark-banner strong { font-size: 17px; color: #ffb3ab; }
+#mark-banner .m { font-size: 13px; color: #e2c4c0; }
+#mark-banner .i { font-size: 14px; }
+#mark-banner a { font-size: 13px; color: #9cc2ff; }
+
+/* ---------- Camada "Mapa de origem das ruas" ---------- */
+#src-hud { position: absolute; left: 14px; bottom: 80px; z-index: 7; width: min(380px, 60vw); background: rgba(10, 20, 36, 0.92); border: 1px solid #2fd3ff; border-radius: 10px; padding: 8px 12px; font-size: 12px; color: #d6e6f5; }
+#src-hud .t { font-weight: 600; font-size: 13px; color: #9fe6ff; margin-bottom: 3px; }
+#src-hud .m { color: #aebfd6; }
+#src-hud .n { margin-top: 4px; color: #8ea6d6; }
+#src-hud .legend, #src-panel .legend { display: flex; flex-wrap: wrap; gap: 3px 12px; margin-top: 6px; }
+#src-hud i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 5px; vertical-align: -2px; }
+#src-hud code, #src-panel code { background: rgba(255,255,255,.08); padding: 0 4px; border-radius: 3px; }
+#src-panel { position: absolute; right: 14px; top: 14px; z-index: 8; width: min(600px, 94vw); max-height: calc(100vh - 120px); overflow: auto; background: rgba(10, 18, 32, 0.96); border: 2px solid #2fd3ff; border-radius: 12px; padding: 10px 14px 12px; color: #e8ecf5; font-size: 12.5px; box-shadow: 0 8px 30px rgba(0,0,0,.5); }
+#src-panel .h { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+#src-panel .h strong { font-size: 15px; }
+#src-panel .h button { background: transparent; color: #9fb3d8; padding: 2px 8px; }
+#src-panel .m { color: #9fb3d8; margin: 2px 0 6px; }
+#src-panel table { border-collapse: collapse; width: 100%; }
+#src-panel th { text-align: left; color: #8ea6d6; font-weight: 600; font-size: 11px; padding: 3px 6px; border-bottom: 1px solid rgba(140,180,255,.25); }
+#src-panel td { vertical-align: top; padding: 4px 6px; border-bottom: 1px solid rgba(140,180,255,.1); }
+#src-panel td:nth-child(2) { white-space: nowrap; color: #ffd27a; }
+#src-panel pre { white-space: pre-wrap; word-break: break-word; user-select: text; background: rgba(0,0,0,.35); border-radius: 8px; padding: 6px 8px; font: 11px/1.4 ui-monospace, Consolas, monospace; margin: 8px 0 0; color: #b8c8e0; }
+
+/* ---------- Camada "Erros da validação" ---------- */
+#fd-hud { position: absolute; left: 14px; top: 14px; z-index: 7; background: rgba(40, 12, 14, 0.9); border: 1px solid #ff4a3d; border-radius: 10px; padding: 6px 12px; font-size: 13px; color: #f3d6d2; display: flex; gap: 10px; align-items: center; }
+#fd-hud .t { font-weight: 600; color: #ffb3ab; }
+#fd-hud label { display: flex; gap: 4px; align-items: center; cursor: pointer; }
+#fd-labels { position: absolute; inset: 0; z-index: 6; pointer-events: none; overflow: hidden; }
+#fd-labels .fd-l { position: absolute; left: 0; top: 0; pointer-events: auto; white-space: nowrap; max-width: 260px; overflow: hidden; text-overflow: ellipsis; font: 12px system-ui, sans-serif; padding: 3px 8px; border-radius: 6px; border: 1px solid rgba(255,255,255,.5); color: #fff; background: rgba(150, 20, 14, 0.88); cursor: pointer; box-shadow: 0 2px 8px rgba(0,0,0,.4); }
+#fd-labels .fd-l.aviso { background: rgba(150, 90, 0, 0.88); }
+#fd-labels .fd-l small { opacity: .8; }
+#fd-labels .fd-l:hover, #fd-labels .fd-l.sel { background: #fff; color: #200; border-color: #ff2a1f; opacity: 1 !important; }
+#fd-panel { position: absolute; right: 14px; top: 14px; z-index: 8; width: min(520px, 94vw); max-height: calc(100vh - 120px); overflow: auto; background: rgba(14, 18, 30, 0.96); border: 2px solid #ff4a3d; border-radius: 12px; padding: 10px 14px 12px; color: #e8ecf5; font-size: 13px; box-shadow: 0 8px 30px rgba(0,0,0,.5); }
+#fd-panel .h { display: flex; justify-content: space-between; align-items: center; gap: 8px; }
+#fd-panel .h strong { font-size: 15px; color: #ffb3ab; }
+#fd-panel .h strong.aviso { color: #ffd27a; }
+#fd-panel .h button { background: transparent; color: #9fb3d8; padding: 2px 8px; }
+#fd-panel .legend { display: flex; flex-wrap: wrap; gap: 4px 12px; margin: 6px 0; font-size: 12px; color: #c4cde0; }
+#fd-panel .legend i { display: inline-block; width: 12px; height: 12px; border-radius: 3px; margin-right: 5px; vertical-align: -2px; }
+#fd-panel pre { white-space: pre-wrap; word-break: break-word; user-select: text; background: rgba(0,0,0,.35); border-radius: 8px; padding: 8px 10px; font: 11.5px/1.45 ui-monospace, Consolas, monospace; margin: 6px 0; max-height: 46vh; overflow: auto; }
+#fd-panel .b { display: flex; gap: 8px; }
+#fd-panel .b button { font-size: 13px; padding: 6px 12px; }
+#fd-panel .b a { align-self: center; color: #9cc2ff; font-size: 13px; margin-left: auto; }

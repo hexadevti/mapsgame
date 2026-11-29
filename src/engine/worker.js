@@ -13,14 +13,14 @@
 import earcut from 'https://unpkg.com/earcut@3.0.1/src/earcut.js';
 import { decodeTile, clipLine, polygons } from './tiles.js';
 import { DEM_MAX, demSampler, heightGrid, groundSampler } from './terrain.js';
-import { Mesh, occupancy } from './mesh.js';
+import { Mesh } from './mesh.js';
 import { roadModel, buildRoads } from './roads.js';
-import { estimateHeights } from './heights.js';
-import { overtureBuildings } from './overture.js';
+import { filterTile, ROAD_CATS } from './osm.js';
 
 const TILEJSON = 'https://tiles.openfreemap.org/planet';
 const MVT_MAX = 14;
-const LAYERS = new Set(['transportation', 'building', 'water', 'waterway', 'landcover', 'landuse', 'park']);
+const LAYERS = new Set(['transportation', 'building', 'water', 'waterway', 'landcover', 'landuse', 'park', 'poi']);
+
 
 const LOD = {
   16: { N: 64, tex: 1024, roads: 'mesh', bld: 'full', trees: true },
@@ -93,16 +93,6 @@ function mvt(z, x, y) {
   return p;
 }
 
-// altura estimada dos prédios sem dado (camada "Altura estimada"): uma vez por tile vetorial, igual em todos
-// os blocos e níveis de detalhe que usam o tile
-const estCache = new WeakMap();
-function estFor(layer, m, seed) {
-  if (!layer) return null;
-  let e = estCache.get(layer);
-  if (e === undefined) { e = estimateHeights(layer, m, seed); estCache.set(layer, e); }
-  return e;
-}
-
 // leito dos rios (camada "Leito dos rios"): o relevo afunda sob a água, com margem em rampa de ~1 célula.
 // A máscara é desenhada numa grade alinhada ao mundo (pixel = 1/4 de célula), então blocos vizinhos calculam
 // o mesmo valor nos vértices da emenda. Mar fica como está.
@@ -154,10 +144,10 @@ async function buildChunk({ z, x, y, S, opts }) {
   const N = lod.N, d = S / N;
   const mz = Math.min(z, MVT_MAX), f = 2 ** (z - mz);
   const px = x >> (z - mz), py = y >> (z - mz);
-  // camada "Prédios Overture": troca só a camada de prédios; se o Overture falhar, ficam os do tile
-  const ovP = opts?.overture && lod.bld ? overtureBuildings(mz, px, py).catch(() => null) : null;
-  const [H, base, ov] = await Promise.all([heightGrid(z, x, y, N), mvt(mz, px, py).catch(() => ({})), ovP]);
-  const layers = ov ? { ...base, building: ov } : base;
+  // categorias do OSM escondidas no painel (e sempre sem estações subterrâneas): engine/osm.js
+  const hide = new Set(opts?.hide ? opts.hide.split(',') : []);
+  const tile = (zz, xx, yy) => mvt(zz, xx, yy).catch(() => ({})).then((l) => filterTile(l, hide));
+  const [H, layers] = await Promise.all([heightGrid(z, x, y, N), tile(mz, px, py)]);
   const E = 4096;
   // unidades do tile vetorial -> unidades do bloco [0, E]
   const ox = (x - px * f), oy = (y - py * f);
@@ -184,8 +174,7 @@ async function buildChunk({ z, x, y, S, opts }) {
     const t = toChunk(ly.extent);
     return ly.features.map((ft) => ({ type: ft.type, props: ft.props, geom: ft.geom.map((r) => r.map(t)) }));
   };
-  // ---- ruas realistas (camada): perfil por tile vetorial. Vem antes de tudo que mede o chão: a via larga
-  // terraplena o relevo (plataforma plana; o relevo oscilando embaixo dela é erro do relevo)
+  // ---- ruas realistas (camada Ruas 2.0): traçado calculado uma vez por tile vetorial z14 (com os 8 vizinhos)
   let model = null;
   if (opts?.realRoads && lod.roads === 'mesh' && layers.transportation) {
     const ext = layers.transportation.extent, mRaw = (S * f) / ext;
@@ -194,26 +183,13 @@ async function buildChunk({ z, x, y, S, opts }) {
       for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
         const ty = py + dy;
         if (ty < 0 || ty >= n) continue;
-        jobs.push((dx || dy ? mvt(mz, (((px + dx) % n) + n) % n, ty).catch(() => ({})) : Promise.resolve(layers)).then((l) => ({ dx, dy, layers: l })));
+        jobs.push((dx || dy ? tile(mz, (((px + dx) % n) + n) % n, ty) : Promise.resolve(layers)).then((l) => ({ dx, dy, layers: l })));
       }
       return Promise.all(jobs);
     };
-    model = await roadModel(`${mz}/${px}/${py}/${Math.round(mRaw * 1e4)}`, getTiles, mRaw, async () => {
-      const dz = Math.min(mz, DEM_MAX), s = (2 ** dz * 256) / 2 ** mz, B = 1.1;
-      const sample = await demSampler(dz, (px - B) * s - 0.5, (py - B) * s - 0.5, (px + 1 + B) * s - 0.5, (py + 1 + B) * s - 0.5);
-      return (u, v) => sample((px + u / ext) * s - 0.5, (py + v / ext) * s - 0.5);
-    });
-    if (model.grade) {
-      // folga de 1,5 célula: todo vértice de célula tocada pela pista fica na cota da plataforma
-      const W = N + 1, pad = d * 1.5;
-      for (let j = 0; j <= N; j++) for (let i = 0; i <= N; i++) {
-        H[j * W + i] = model.grade((i / N + ox) / f * ext, (j / N + oy) / f * ext, H[j * W + i], pad);
-      }
-    }
+    model = await roadModel(`${mz}/${px}/${py}/${Math.round(mRaw * 1e4)}/${ROAD_CATS.filter((c) => hide.has(c)).join(',')}`, getTiles, mRaw);
   }
-  // relevo antes do leito dos rios: as vias medem o rebaixamento real (e não confundem morro/vale com leito)
-  let gh0 = gh;
-  if (opts?.riverBeds) { gh0 = ghOf(H.slice()); carveRivers(H, N, E, m, feats); }
+  if (opts?.riverBeds) carveRivers(H, N, E, m, feats);
   const trans = feats('transportation'), bldF = feats('building');
   const roadsList = [];
   for (const ft of trans) {
@@ -222,7 +198,7 @@ async function buildChunk({ z, x, y, S, opts }) {
     if (p.brunnel === 'tunnel') continue;
     let key = p.class;
     if (key === 'path') key = p.subclass === 'pedestrian' ? 'pedestrian' : null;
-    if (key === 'rail' || key === 'transit') { roadsList.push({ rail: true, geom: ft.geom, p }); continue; }
+    if (key === 'rail' || key === 'transit') { if (Number(p.layer) < 0) continue; roadsList.push({ rail: true, geom: ft.geom, p }); continue; }
     const st = key && ROAD[key];
     if (!st) continue;
     const w = st.w * (p.ramp ? 0.65 : 1);
@@ -230,21 +206,10 @@ async function buildChunk({ z, x, y, S, opts }) {
   }
 
   // ---- ruas realistas (camada): perfil por tile vetorial + malhas deste bloco
-  let real = null, rmReal = null, smReal = null;
+  let real = null, rmReal = null;
   if (model) {
-    rmReal = new Mesh(true); smReal = new Mesh(true);
-    // área ocupada (prédio ou água): ali o aterro não cabe e a via elevada fica com muro de arrimo
-    const occT = occupancy([...bldF, ...feats('water')], E / 8);
-    real = buildRoads(model, { toChunk, E, m, gh, gh0, gn, L, occ: (xm, zm) => occT(xm / m, zm / m) }, rmReal, smReal);
-    // F1 (validação de fluxo): estrutura dentro do gabarito de uma pista é erro de projeto; avisa onde
-    if (real.blocks.length) {
-      console.warn(`[ruas] fluxo: ${real.blocks.length} bloqueio(s) no bloco ${z}/${x}/${y}`);
-      const nm = (ln) => `${ln.key}${ln.kind ? '/' + ln.kind : ''}#${ln.seq}`;
-      for (const b of real.blocks) {
-        const my = (y + b.z / S) / 2 ** z, lat = Math.atan(Math.sinh(Math.PI * (1 - 2 * my))) * 180 / Math.PI, lng = (x + b.x / S) / 2 ** z * 360 - 180;
-        console.warn(`  ${b.t}: ${lat.toFixed(6)},${lng.toFixed(6)} (entra ${b.d.toFixed(1)} m, ${b.h.toFixed(1)} m de altura; de ${nm(b.a)} em ${nm(b.b)})`);
-      }
-    }
+    rmReal = new Mesh(true);
+    real = buildRoads(model, { toChunk, m, S, gh, gn, L }, rmReal);
   }
 
   // ---- textura do chão
@@ -333,18 +298,15 @@ async function buildChunk({ z, x, y, S, opts }) {
   // ---- prédios
   const blds = [];
   if (lod.bld) {
-    const est = opts?.estHeights ? estFor(layers.building, (S * f) / (layers.building?.extent || E), px * 31 + py) : null;
     for (let fi = 0; fi < bldF.length; fi++) {
       const ft = bldF[fi];
       if (ft.type !== 3 || ft.props.hide_3d) continue;
       const h0 = Number(ft.props.render_height) || 0, mh = Number(ft.props.render_min_height) || 0;
       if (h0 <= mh) continue;
-      const eh = est?.[fi]; // só nas feições sem dado de altura; mesma ordem de polígonos (a conversão não inverte anéis)
-      if (!eh && lod.bld === 'tall' && h0 < 18) continue;
+      if (lod.bld === 'tall' && h0 < 18) continue;
       const polys = polygons(ft.geom);
       for (let pi = 0; pi < polys.length; pi++) {
-        const poly = polys[pi], h = eh?.[pi] || h0;
-        if (lod.bld === 'tall' && h < 18) continue;
+        const poly = polys[pi], h = h0;
         const o = poly.outer;
         let cx = 0, cy = 0;
         for (let i = 1; i < o.length; i++) { cx += o[i][0]; cy += o[i][1]; }
@@ -547,7 +509,6 @@ async function buildChunk({ z, x, y, S, opts }) {
       }
     }
     result.roads = rm.out(transfer);
-    if (smReal) result.struct = smReal.out(transfer);
   } else if (flatBridges) {
     // pontes dos blocos distantes: faixa reta entre as cabeceiras (por cima do leito rebaixado)
     const bm = new Mesh(true), major = lod.roads === 'major';
@@ -639,7 +600,7 @@ async function buildChunk({ z, x, y, S, opts }) {
 
 
   // ---- árvores (parques e matas), longe de ruas, prédios e água
-  if (lod.trees) {
+  if (lod.trees && !hide.has('trees')) {
     const MS = 256, mk = new OffscreenCanvas(MS, MS), mc = mk.getContext('2d', { willReadFrequently: true });
     const s2 = MS / E;
     mc.setTransform(s2, 0, 0, s2, 0, 0);
@@ -672,18 +633,6 @@ async function buildChunk({ z, x, y, S, opts }) {
     if (out.length) { result.trees = new Float32Array(out); transfer.push(result.trees.buffer); }
   }
 
-  // furo da trincheira dos túneis (o chão some ali; os muros de contenção fecham as bordas)
-  if (real?.holes.length) {
-    ctx.save();
-    ctx.globalCompositeOperation = 'destination-out';
-    ctx.lineCap = 'butt'; ctx.lineJoin = 'round'; ctx.strokeStyle = '#000';
-    for (const h of real.holes) {
-      if (h.pts.length < 2) continue;
-      ctx.lineWidth = h.hw * 2; path([h.pts]); ctx.stroke();
-    }
-    ctx.restore();
-    result.holes = true;
-  }
   result.tex = cv.transferToImageBitmap();
   transfer.push(result.tex);
   return { result, transfer };

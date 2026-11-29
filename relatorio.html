@@ -1,0 +1,234 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>MapsGame — Relatório de validação das vias</title>
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><text y='.9em' font-size='90'>🚧</text></svg>" />
+  <link rel="stylesheet" href="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.css" />
+  <style>
+    * { box-sizing: border-box; }
+    html, body { margin: 0; height: 100%; background: #0b1220; font-family: system-ui, Segoe UI, Roboto, sans-serif; color: #e8f0ff; font-size: 14px; }
+    body { display: grid; grid-template-columns: minmax(340px, 440px) 1fr; }
+    a { color: #7fb0ff; }
+    #side { height: 100vh; overflow-y: auto; padding: 18px 18px 30px; border-right: 1px solid rgba(140, 180, 255, 0.2); background: #0e182c; }
+    #map { height: 100vh; background: #dfeaf7; }
+    h1 { margin: 0; font-size: 20px; }
+    h2 { margin: 22px 0 8px; font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: #9fb3d8; }
+    .sub { margin: 4px 0 0; color: #9fb3d8; font-size: 13px; }
+    .kpis { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 14px; }
+    .kpi { background: #13234a; border-radius: 10px; padding: 10px 12px; }
+    .kpi b { display: block; font-size: 22px; font-variant-numeric: tabular-nums; }
+    .kpi span { font-size: 12px; color: #9fb3d8; }
+    .kpi.erro b { color: #ff7a6b; } .kpi.aviso b { color: #ffc857; }
+    .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+    .chip { border: 1px solid #34507e; background: #0b1630; color: #e8f0ff; border-radius: 999px; padding: 5px 12px; cursor: pointer; font-size: 13px; }
+    .chip.on { background: #2f6fed; border-color: #2f6fed; }
+    button.link { background: none; border: 0; color: #7fb0ff; cursor: pointer; padding: 0; font-size: 12px; }
+    table { width: 100%; border-collapse: collapse; }
+    #types td { padding: 5px 6px; border-bottom: 1px solid rgba(140, 180, 255, 0.1); cursor: pointer; }
+    #types tr:hover td { background: #13234a; }
+    #types tr.off td { opacity: .35; }
+    #types td.n { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    #types .e { color: #ff7a6b; } #types .a { color: #ffc857; }
+    .bar { height: 3px; background: #ff7a6b; border-radius: 2px; margin-top: 3px; }
+    .item { padding: 8px 10px; border-radius: 8px; background: #111d38; margin-bottom: 6px; cursor: pointer; border-left: 4px solid #ffc857; }
+    .item.erro { border-left-color: #ff7a6b; }
+    .item:hover { background: #172850; }
+    .item .t { font-weight: 600; }
+    .item .m { color: #9fb3d8; font-size: 12px; margin-top: 2px; }
+    .site { display: flex; justify-content: space-between; gap: 8px; }
+    #msg { padding: 14px; background: #3a1620; border-radius: 10px; margin-top: 14px; }
+    code { background: #24365e; border-radius: 4px; padding: 1px 6px; }
+    .maplibregl-popup-content { color: #10203c; font-size: 13px; max-width: 280px; }
+    .maplibregl-popup-content b { display: block; margin-bottom: 4px; }
+    .maplibregl-popup-content i { display: block; margin: 4px 0; color: #5a2a25; }
+    .maplibregl-popup-content a.go { display: inline-block; margin-top: 6px; padding: 6px 12px; border-radius: 6px; background: #e5392b; color: #fff; text-decoration: none; font-weight: 600; }
+    .item .w { color: #e8c9c5; }
+    .hidden { display: none; }
+    @media (max-width: 800px) { body { grid-template-columns: 1fr; grid-template-rows: 55vh auto; } #map { height: 55vh; order: -1; } #side { height: auto; } }
+  </style>
+</head>
+<body>
+  <div id="side">
+    <h1>🚧 Validação das vias</h1>
+    <p class="sub" id="label">Carregando…</p>
+    <p class="sub"><a href="./">← voltar ao MapsGame</a></p>
+    <div id="msg" class="hidden"></div>
+    <div id="body" class="hidden">
+      <div class="kpis">
+        <div class="kpi erro"><b id="k-err"></b><span>erros</span></div>
+        <div class="kpi aviso"><b id="k-warn"></b><span>avisos</span></div>
+        <div class="kpi"><b id="k-cross"></b><span>cruzamentos em desnível</span></div>
+        <div class="kpi"><b id="k-km"></b><span>km de vias</span></div>
+        <div class="kpi"><b id="k-sites"></b><span>locais críticos</span></div>
+        <div class="kpi"><b id="k-tiles"></b><span>tiles</span></div>
+      </div>
+
+      <h2>Filtro</h2>
+      <div class="row">
+        <span class="chip on" data-sev="erro">Erros</span>
+        <span class="chip" data-sev="aviso">Avisos</span>
+        <span class="chip" id="only-site">Só em cruzamentos em desnível</span>
+      </div>
+
+      <h2 class="row" style="justify-content: space-between"><span>Tipos de problema</span><span><button class="link" id="all">todos</button> · <button class="link" id="none">nenhum</button></span></h2>
+      <table id="types"></table>
+
+      <h2>Locais com mais erros</h2>
+      <div id="sites"></div>
+
+      <h2 id="list-title">Achados</h2>
+      <div id="list"></div>
+    </div>
+  </div>
+  <div id="map"></div>
+
+  <script src="https://unpkg.com/maplibre-gl@5.24.1/dist/maplibre-gl.js"></script>
+  <script>
+    // Relatório do validador de tráfego (tools/validate): lê o JSON gerado por `npm run validate`.
+    // ?f=<nome> escolhe outro arquivo de tools/validate/out (padrão: sao-paulo).
+    const $ = (id) => document.getElementById(id);
+    const esc = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+    const num = (n) => n.toLocaleString('pt-BR');
+    const file = (new URLSearchParams(location.search).get('f') || 'sao-paulo').replace(/[^\w-]/g, '');
+    const state = { sev: new Set(['erro']), off: new Set(), onlySite: false };
+    let all = [], sites = [], map, ready = false, pop = null;
+
+    const visible = () => all.filter((f) => state.sev.has(f.sev) && !state.off.has(f.type) && (!state.onlySite || f.site !== undefined));
+    // o que cada tipo de achado significa para quem dirige (a primeira regra que casa com o tipo vale)
+    const WHY = [
+      [/muro.mureta no meio/, 'O motor ergueu um muro ou mureta de outra via atravessado dentro da faixa: o carro bate nele.'],
+      [/fecho do nó no meio/, 'A parede que fecha a lateral de um entroncamento ficou dentro da faixa de outra via.'],
+      [/encontro da ponte no meio/, 'A parede de apoio (encontro) de uma ponte ficou dentro da faixa de outra via.'],
+      [/parede do túnel no meio|barreira: parede de túnel/, 'A parede de um túnel invade a faixa de rolamento.'],
+      [/muro da trincheira/, 'O muro de contenção de uma via rebaixada invade a faixa de outra via.'],
+      [/outra pista atravessa/, 'O pavimento de outra via corta esta faixa numa altura diferente: vira um degrau atravessado no caminho.'],
+      [/barreira: muro, mureta ou pilar/, 'Há um muro, mureta ou pilar na frente do carro, dentro da faixa.'],
+      [/topo de estrutura/, 'O topo de uma estrutura (laje, viga) aparece dentro do espaço por onde o carro passa.'],
+      [/lombada/, 'O greide quebra para cima de repente (quina convexa): o carro decola ou raspa.'],
+      [/vala/, 'O greide quebra para baixo de repente (quina côncava): o carro bate o fundo.'],
+      [/ondula/, 'A superfície sobe e desce em sequência curta, sem motivo no traçado.'],
+      [/rampa acima/, 'A subida ou descida é mais forte que o limite da classe da via.'],
+      [/salto na via/, 'A cota da via salta entre dois pontos vizinhos: sobra um degrau vertical na pista.'],
+      [/degrau/, 'Há um degrau vertical no pavimento, no sentido de quem dirige.'],
+      [/viaduto corta/, 'O tabuleiro de um viaduto passa baixo demais e corta a pista de baixo.'],
+      [/corta o túnel|trincheira/, 'Uma pista de superfície corta o vão de um túnel ou trincheira.'],
+      [/acaba no ar|termina no ar/, 'A via termina elevada, sem continuação nem rampa até o chão.'],
+      [/ladeira/, 'O próprio terreno é mais íngreme que o limite da via (vem do relevo, não da construção).'],
+      [/mão única sem entrada/, 'Trecho de mão única ao qual nenhuma via leva: nenhum carro consegue chegar nele.'],
+      [/mão única sem saída/, 'Trecho de mão única de onde não há como sair: o carro fica preso.'],
+      [/afunilamento/, 'A largura útil da pista cai de repente.'],
+      [/caimento lateral/, 'A pista está inclinada para o lado além do limite de norma.'],
+      [/tenda/, 'O viaduto sobe e desce em bico, sem um trecho nivelado no topo.'],
+      [/mergulho/, 'O tabuleiro afunda no meio do vão.'],
+      [/interrompido|sem pavimento/, 'Falta pavimento num trecho da faixa: o carro cai no buraco.'],
+      [/relevo invade/, 'O terreno sobe acima do piso da pista e entra na faixa.'],
+    ];
+    const why = (f) => (WHY.find(([re]) => re.test(f.type)) || [])[1] || '';
+    const open3d = (f) => './?' + new URLSearchParams({ lat: f.lat.toFixed(6), lng: f.lng.toFixed(6), mark: 1, mt: f.type, mn: f.note || '', mc: f.cls || '', mi: why(f) });
+
+    function renderTypes() {
+      const by = new Map();
+      for (const f of all) {
+        if (state.onlySite && f.site === undefined) continue;
+        let t = by.get(f.type); if (!t) by.set(f.type, (t = { e: 0, a: 0 }));
+        f.sev === 'erro' ? t.e++ : t.a++;
+      }
+      const rows = [...by].sort((a, b) => b[1].e - a[1].e || b[1].a - a[1].a), max = Math.max(1, ...rows.map((r) => r[1].e));
+      $('types').innerHTML = rows.map(([type, t]) => `<tr data-type="${esc(type)}" class="${state.off.has(type) ? 'off' : ''}">
+        <td>${esc(type)}<div class="bar" style="width:${(100 * t.e / max).toFixed(1)}%"></div></td>
+        <td class="n e">${t.e ? num(t.e) : ''}</td><td class="n a">${t.a ? num(t.a) : ''}</td></tr>`).join('');
+    }
+
+    function renderList() {
+      const v = visible().sort((a, b) => (a.sev === b.sev ? b.d - a.d : a.sev === 'erro' ? -1 : 1));
+      $('list-title').textContent = `Achados (${num(v.length)}${v.length > 300 ? ', 300 piores na lista' : ''})`;
+      $('list').innerHTML = v.slice(0, 300).map((f) => `<div class="item ${f.sev}" data-i="${f.i}">
+        <div class="t">${esc(f.type)}</div>
+        <div class="m">${esc(f.cls || '—')} · ${esc(f.note)}${f.n > 1 ? ` · ${f.n}×` : ''}</div>
+        <div class="m w">${esc(why(f))}</div>
+        <div class="m">${f.lat.toFixed(6)}, ${f.lng.toFixed(6)} · <a href="${open3d(f)}" target="_blank" rel="noopener">ver no 3D</a></div></div>`).join('') || '<p class="sub">Nada com esse filtro.</p>';
+      if (ready) map.getSource('f').setData({ type: 'FeatureCollection', features: v.map((f) => ({ type: 'Feature', geometry: { type: 'Point', coordinates: [f.lng, f.lat] }, properties: { i: f.i, erro: f.sev === 'erro' ? 1 : 0 } })) });
+    }
+
+    function renderSites() {
+      const top = sites.map((s, i) => ({ s, i, e: s.findings.filter((f) => f.sev === 'erro').length })).filter((x) => x.e).sort((a, b) => b.e - a.e).slice(0, 12);
+      $('sites').innerHTML = top.map(({ s, i, e }) => `<div class="item erro site" data-site="${i}">
+        <div><div class="t">${num(s.crossings)} cruzamentos · ${s.levels} níveis${s.rail ? ' · trilho' : ''}</div>
+        <div class="m">${esc((s.kinds || []).slice(0, 2).join('; '))}</div></div><div class="t" style="color:#ff7a6b">${num(e)}</div></div>`).join('');
+    }
+
+    function popup(f) {
+      if (pop) pop.remove();
+      pop = new maplibregl.Popup({ offset: 22 }).setLngLat([f.lng, f.lat]).setHTML(`<b>${esc(f.type)}</b>${esc(f.sev)} · ${esc(f.cls || '—')}<br>${esc(f.note)}<br><i>${esc(why(f))}</i><br>${f.lat.toFixed(6)}, ${f.lng.toFixed(6)}<br><a class="go" href="${open3d(f)}" target="_blank" rel="noopener">Ver o erro no 3D</a>`).addTo(map);
+      if (ready) map.getSource('sel').setData({ type: 'Feature', geometry: { type: 'Point', coordinates: [f.lng, f.lat] }, properties: {} });
+    }
+
+    const refresh = () => { renderTypes(); renderList(); };
+
+    fetch(`tools/validate/out/${file}.json`).then((r) => { if (!r.ok) throw new Error(r.status); return r.json(); }).then((j) => {
+      sites = j.sites;
+      all = [...j.sites.flatMap((s) => s.findings), ...j.loose];
+      all.forEach((f, i) => { f.i = i; });
+      const err = all.filter((f) => f.sev === 'erro').length;
+      $('label').textContent = j.label;
+      $('k-err').textContent = num(err); $('k-warn').textContent = num(all.length - err);
+      $('k-cross').textContent = num(j.crossings.length); $('k-km').textContent = num(Math.round(j.totals.km));
+      $('k-sites').textContent = num(j.sites.length); $('k-tiles').textContent = num(j.totals.tiles);
+      $('body').classList.remove('hidden');
+      renderSites();
+
+      map = new maplibregl.Map({ container: 'map', style: 'https://tiles.openfreemap.org/styles/liberty', center: [j.center.lng, j.center.lat], zoom: 12.5 });
+      map.addControl(new maplibregl.NavigationControl());
+      map.on('load', () => {
+        map.addSource('f', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+        map.addLayer({ id: 'f', type: 'circle', source: 'f', paint: {
+          'circle-radius': ['interpolate', ['linear'], ['zoom'], 11, 2.5, 16, 7],
+          'circle-color': ['case', ['==', ['get', 'erro'], 1], '#e5392b', '#f2a900'],
+          'circle-stroke-color': '#fff', 'circle-stroke-width': 1, 'circle-opacity': 0.85 } });
+        // achado selecionado: alvo vermelho grande em volta do ponto
+        map.addSource('sel', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+        map.addLayer({ id: 'sel-halo', type: 'circle', source: 'sel', paint: { 'circle-radius': 26, 'circle-color': '#e5392b', 'circle-opacity': 0.18, 'circle-stroke-color': '#e5392b', 'circle-stroke-width': 4 } });
+        map.addLayer({ id: 'sel-dot', type: 'circle', source: 'sel', paint: { 'circle-radius': 6, 'circle-color': '#e5392b', 'circle-stroke-color': '#fff', 'circle-stroke-width': 2 } });
+        map.on('click', 'f', (e) => { const f = all[e.features[0].properties.i]; map.flyTo({ center: [f.lng, f.lat], zoom: Math.max(map.getZoom(), 18.5) }); popup(f); });
+        map.on('mouseenter', 'f', () => { map.getCanvas().style.cursor = 'pointer'; });
+        map.on('mouseleave', 'f', () => { map.getCanvas().style.cursor = ''; });
+        ready = true; renderList();
+      });
+      refresh();
+    }).catch(() => {
+      $('label').textContent = '';
+      $('msg').classList.remove('hidden');
+      $('msg').innerHTML = `Não achei <code>tools/validate/out/${esc(file)}.json</code>. Rode <code>npm run validate</code> e recarregue a página.`;
+    });
+
+    document.querySelectorAll('[data-sev]').forEach((c) => c.addEventListener('click', () => {
+      const s = c.dataset.sev; state.sev.has(s) ? state.sev.delete(s) : state.sev.add(s);
+      c.classList.toggle('on', state.sev.has(s)); renderList();
+    }));
+    $('only-site').addEventListener('click', () => { state.onlySite = !state.onlySite; $('only-site').classList.toggle('on', state.onlySite); refresh(); });
+    $('all').addEventListener('click', () => { state.off.clear(); refresh(); });
+    $('none').addEventListener('click', () => { state.off = new Set(all.map((f) => f.type)); refresh(); });
+    $('types').addEventListener('click', (e) => {
+      const tr = e.target.closest('tr'); if (!tr) return;
+      const t = tr.dataset.type;
+      // primeiro clique com tudo ligado isola o tipo; depois liga/desliga
+      if (!state.off.size) state.off = new Set(all.map((f) => f.type).filter((x) => x !== t));
+      else state.off.has(t) ? state.off.delete(t) : state.off.add(t);
+      refresh();
+    });
+    $('list').addEventListener('click', (e) => {
+      if (e.target.closest('a')) return;
+      const el = e.target.closest('.item'); if (!el || !map) return;
+      const f = all[+el.dataset.i];
+      map.flyTo({ center: [f.lng, f.lat], zoom: 19 }); popup(f);
+    });
+    $('sites').addEventListener('click', (e) => {
+      const el = e.target.closest('.item'); if (!el || !map) return;
+      const s = sites[+el.dataset.site];
+      map.flyTo({ center: [s.lng, s.lat], zoom: 15.5 });
+    });
+  </script>
+</body>
+</html>

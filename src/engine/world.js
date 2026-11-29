@@ -45,7 +45,7 @@ export class World {
     this.matBld.shadowSide = THREE.BackSide;
     // pontes, pilares, muros e emboques (camada "Ruas realistas"): projetam sombra
     this.matStruct = new THREE.MeshLambertMaterial({ vertexColors: true });
-    this.opts = { realRoads: false, riverBeds: false, estHeights: false, overture: false };
+    this.opts = { realRoads: false, riverBeds: false, hide: '' }; // hide: categorias do OSM escondidas (engine/osm.js)
     this.matTree = new THREE.MeshLambertMaterial({ vertexColors: true });
     this.matTree.shadowSide = THREE.BackSide;
     this.treeGeo = makeTreeGeometry();
@@ -58,7 +58,14 @@ export class World {
   setOption(k, v) {
     if (this.opts[k] === v) return;
     this.opts = { ...this.opts, [k]: v };
-    for (const c of this.chunks.values()) if (k === 'riverBeds' || k === 'estHeights' || k === 'overture' || c.z === MAX_Z) c.stale = true; // leito dos rios muda o relevo, e a altura estimada os prédios, de todos os níveis
+    for (const c of this.chunks.values()) if (k === 'riverBeds' || k === 'hide' || c.z === MAX_Z) c.stale = true; // leito dos rios e os dados do OSM mudam todos os níveis
+  }
+
+  /** Esconde (ou mostra) uma categoria dos dados do OSM (engine/osm.js) em todos os blocos. */
+  setHidden(cat, hidden) {
+    const s = new Set(this.opts.hide ? this.opts.hide.split(',') : []);
+    if (hidden) s.add(cat); else s.delete(cat);
+    this.setOption('hide', [...s].sort().join(','));
   }
 
   // ------------------------------------------------------------ projeção
@@ -69,6 +76,10 @@ export class World {
     this.mx0 = (lng + 180) / 360;
     this.my0 = (1 - Math.log(Math.tan(lat * DEG) + 1 / Math.cos(lat * DEG)) / Math.PI) / 2;
     this.K = C * Math.cos(lat * DEG); // metros por unidade de Mercator na latitude da origem
+  }
+  fromLngLat(lng, lat) {
+    const mx = (lng + 180) / 360, my = (1 - Math.log(Math.tan(lat * DEG) + 1 / Math.cos(lat * DEG)) / Math.PI) / 2;
+    return { x: (mx - this.mx0) * this.K, z: (my - this.my0) * this.K };
   }
   toLngLat(x, z) {
     const mx = x / this.K + this.mx0, my = z / this.K + this.my0;

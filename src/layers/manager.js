@@ -38,21 +38,57 @@ export class LayerManager {
     for (const l of this.list) if (this.on.has(l.id)) l.update?.(this.ctx, dt);
   }
 
+  // Painel em árvore: `group` é um caminho ('Dados do OSM/Transporte'). Cada nó recolhe/expande (estado salvo)
+  // e tem uma caixa que liga/desliga tudo abaixo dele (meio marcada quando só parte está ligada).
   render() {
     const p = this.panel;
-    p.innerHTML = '<div class="lp-head"><strong>🗂️ Camadas de melhoria</strong><button type="button" data-close title="Fechar (L)">✕</button></div>';
-    let group = null;
+    const scroll = p.scrollTop;
+    p.innerHTML = '<div class="lp-head"><strong>🗂️ Camadas</strong><button type="button" data-close title="Fechar (L)">✕</button></div>';
+    const root = { kids: new Map(), leaves: [] };
     for (const l of this.list) {
-      if (l.group !== group) {
-        group = l.group;
-        p.insertAdjacentHTML('beforeend', `<div class="lp-group">${group}</div>`);
+      let n = root;
+      for (const part of (l.group || 'Outras').split('/')) {
+        if (!n.kids.has(part)) n.kids.set(part, { kids: new Map(), leaves: [], path: (n.path ? n.path + '/' : '') + part });
+        n = n.kids.get(part);
       }
+      n.leaves.push(l);
+    }
+    const leavesOf = (n) => [...n.leaves, ...[...n.kids.values()].flatMap(leavesOf)];
+    const closed = new Set(this.saved['__closed'] || []);
+    const leaf = (l) => {
       const label = document.createElement('label');
+      label.className = 'lp-leaf';
       label.title = l.desc || '';
       label.innerHTML = `<input type="checkbox" ${this.on.has(l.id) ? 'checked' : ''}/> <span>${l.name}${l.desc ? `<br><small>${l.desc}</small>` : ''}</span>`;
-      label.querySelector('input').addEventListener('change', (e) => this.set(l.id, e.target.checked));
-      p.appendChild(label);
-    }
+      label.querySelector('input').addEventListener('change', (e) => { this.set(l.id, e.target.checked); this.render(); });
+      return label;
+    };
+    const node = (name, n, depth) => {
+      const det = document.createElement('details');
+      det.className = `lp-node lp-d${depth}`;
+      det.open = !closed.has(n.path);
+      const all = leavesOf(n), on = all.filter((l) => this.on.has(l.id)).length;
+      const sum = document.createElement('summary');
+      sum.innerHTML = `<input type="checkbox" ${on === all.length ? 'checked' : ''}/> <span class="lp-name">${name}</span> <small class="lp-count">${on}/${all.length}</small>`;
+      const box = sum.querySelector('input');
+      box.indeterminate = on > 0 && on < all.length;
+      box.addEventListener('click', (e) => e.stopPropagation()); // marcar não recolhe o nó
+      box.addEventListener('change', (e) => { for (const l of all) this.set(l.id, e.target.checked); this.render(); });
+      det.appendChild(sum);
+      det.addEventListener('toggle', () => {
+        if (det.open) closed.delete(n.path); else closed.add(n.path);
+        this.saved['__closed'] = [...closed];
+        try { localStorage.setItem(STORE, JSON.stringify(this.saved)); } catch { /* sem armazenamento */ }
+      });
+      const body = document.createElement('div');
+      body.className = 'lp-body';
+      for (const [k, c] of n.kids) body.appendChild(node(k, c, depth + 1));
+      for (const l of n.leaves) body.appendChild(leaf(l));
+      det.appendChild(body);
+      return det;
+    };
+    for (const [k, c] of root.kids) p.appendChild(node(k, c, 0));
     p.querySelector('[data-close]').addEventListener('click', () => p.classList.add('hidden'));
+    p.scrollTop = scroll;
   }
 }

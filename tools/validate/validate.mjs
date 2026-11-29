@@ -28,6 +28,8 @@
 //   R7 ondulação ................ 4+ quebras alternadas (> 3 %) a menos de 15 m uma da outra
 //   R8 largura ................... as bordas das faixas têm piso; faixa útil >= 2,7 m (afunilamento)
 //   R9 continuidade do fluxo .... nenhuma mão única sem saída/sem entrada; nenhuma via acabando no ar
+//   R10 caimento lateral ........ a seção assenta no terreno; inclinação transversal: aviso > 8 %, erro > 12 %
+//       (superelevação máxima de projeto DNIT/AASHTO: 8 % usual, 12 % teto), por 3 m ou mais
 //   + tudo o que o próprio motor já registra (model.breaks C1–C5 e blocks F1).
 import fs from 'node:fs';
 import path from 'node:path';
@@ -36,7 +38,7 @@ import { loadModel, buildChunk, mercX, mercY, lngOf, latOf, MZ, F, EARTH } from 
 import { CITIES } from '../../src/cities.js';
 
 const STEP = 0.5, EDGE = 0.3, GAP_TOL = 1.0, STEP_MAX = 0.3, ENV_LO = 0.4, ENV_HI = 4.3, GLIM = 1.6, DECK_T = 1.1;
-const KINK_W = 0.06, KINK_E = 0.12, OSC = 0.03, LANE_MIN = 2.7, LINK = 120, CELL = 4;
+const KINK_W = 0.06, KINK_E = 0.12, OSC = 0.03, LANE_MIN = 2.7, LINK = 120, CELL = 4, CROSS_W = 0.08, CROSS_E = 0.12;
 const RANK = { motorway: 6, trunk: 5, primary: 4, secondary: 3, tertiary: 2, minor: 1 };
 const smooth = (t) => { t = Math.min(1, Math.max(0, t)); return t * t * (3 - 2 * t); };
 
@@ -144,7 +146,53 @@ async function runTile(tx, ty) {
   if (!t.model) return;
   const { model, side, S, ext } = t, k = side / ext;
   const pos = (x, z) => { const mx = (tx + x / side) / N14, my = (ty + z / side) / N14; return { lat: +latOf(my).toFixed(6), lng: +lngOf(mx).toFixed(6), X: (mx - MX0) * KM, Z: (my - MY0) * KM }; };
-  const add = (type, sev, x, z, d, ln, note = '') => findings.push({ type, sev, ...pos(x, z), d: +d.toFixed(3), cls: ln ? ln.p.class + (ln.kind ? `/${ln.kind}` : '') + (ln.p.ramp ? '/alça' : '') : '', note, n: 1 });
+  // PEÇAS DO ACHADO (camada "Erros da validação" do jogo): o eixo de cada via envolvida num raio de 35 m do
+  // ponto, em metros relativos a ele [dx, y, dz] (y = cota absoluta do eixo), e o triângulo que bloqueia. O
+  // número da via é o índice em model.lines do tile (o mesmo das ferramentas de diagnóstico).
+  const lineIx = new Map(model.lines.map((l, i) => [l, i])), SGC = 20, segGrid = new Map();
+  model.lines.forEach((l, li) => {
+    const P = l.pts;
+    for (let i = 0; i < P.length - 1; i++) {
+      const a = P[i], b = P[i + 1];
+      for (let gx = Math.floor(Math.min(a[0], b[0]) * k / SGC); gx <= Math.floor(Math.max(a[0], b[0]) * k / SGC); gx++)
+        for (let gz = Math.floor(Math.min(a[1], b[1]) * k / SGC); gz <= Math.floor(Math.max(a[1], b[1]) * k / SGC); gz++) { const c = gx * 65536 + gz; let o = segGrid.get(c); if (!o) segGrid.set(c, o = []); o.push(li, i); }
+    }
+  });
+  const r1 = (v) => Math.round(v * 10) / 10;
+  const pathNear = (ln, x, z, R = 35) => {
+    const P = ln.pts, runs = []; let cur = null;
+    for (let i = 0; i < P.length - 1; i++) {
+      const a = P[i], b = P[i + 1], n = Math.max(1, Math.ceil(Math.hypot(b[0] - a[0], b[1] - a[1]) * k / 2));
+      for (let j = i ? 1 : 0; j <= n; j++) {
+        const u = j / n, px = (a[0] + (b[0] - a[0]) * u) * k, pz = (a[1] + (b[1] - a[1]) * u) * k, py = a[2] + a[4] + (b[2] + b[4] - a[2] - a[4]) * u;
+        if (Math.hypot(px - x, pz - z) <= R) { if (!cur) runs.push(cur = []); cur.push([r1(px - x), r1(py), r1(pz - z)]); } else cur = null;
+      }
+    }
+    return runs;
+  };
+  const nearLines = (x, z, R, skip, max) => {
+    const best = new Map();
+    for (let gx = Math.floor((x - R) / SGC); gx <= Math.floor((x + R) / SGC); gx++) for (let gz = Math.floor((z - R) / SGC); gz <= Math.floor((z + R) / SGC); gz++) {
+      const o = segGrid.get(gx * 65536 + gz); if (!o) continue;
+      for (let q = 0; q < o.length; q += 2) {
+        const ln = model.lines[o[q]]; if (ln === skip) continue;
+        const a = ln.pts[o[q + 1]], b = ln.pts[o[q + 1] + 1], ax = a[0] * k, az = a[1] * k, dx = b[0] * k - ax, dz = b[1] * k - az;
+        const u = Math.min(1, Math.max(0, ((x - ax) * dx + (z - az) * dz) / (dx * dx + dz * dz || 1))), d = Math.hypot(x - ax - dx * u, z - az - dz * u);
+        if (d <= R && d < (best.get(ln) ?? Infinity)) best.set(ln, d);
+      }
+    }
+    return [...best.entries()].sort((a, b) => a[1] - b[1]).slice(0, max).map((e) => e[0]);
+  };
+  const part = (r, ln, x, z) => ({ r, i: lineIx.get(ln) ?? -1, cls: ln.st.rail ? 'trilho' : ln.p.class, kind: ln.kind || '', layer: ln.layer ?? 0, w: ln.w, ramp: ln.p.ramp ? 1 : 0, oneway: ln.p.oneway || 0, p: pathNear(ln, x, z) });
+  const add = (type, sev, x, z, d, ln, note = '', more = []) => {
+    const parts = [];
+    if (ln) parts.push(part('via', ln, x, z));
+    for (const m of more) if (m) parts.push(m.ln ? part(m.r, m.ln, x, z) : m);
+    if (!parts.length) for (const n of nearLines(x, z, 6, null, 3)) parts.push(part('via no ponto', n, x, z));
+    let y = null, bd = Infinity; // cota do ponto: a do eixo mais perto dele, na 1ª peça
+    for (const r of parts[0]?.p || []) for (const q of r) { const dd = q[0] * q[0] + q[2] * q[2]; if (dd < bd) { bd = dd; y = q[1]; } }
+    findings.push({ type, sev, ...pos(x, z), y, tile: `${MZ}/${tx}/${ty}`, loc: [r1(x), r1(z)], d: +d.toFixed(3), cls: ln ? ln.p.class + (ln.kind ? `/${ln.kind}` : '') + (ln.p.ramp ? '/alça' : '') : '', note, n: 1, parts });
+  };
   const inside = (x, z) => x >= EDGE && z >= EDGE && x <= side - EDGE && z <= side - EDGE;
 
   // nomes das vias (para dar nome aos locais)
@@ -200,7 +248,12 @@ async function runTile(tx, ty) {
       }
     });
     for (const h of c.holes) { let x0 = Infinity, x1 = -Infinity, z0 = Infinity, z1 = -Infinity; for (const q of h.pts) { x0 = Math.min(x0, q[0]); x1 = Math.max(x1, q[0]); z0 = Math.min(z0, q[1]); z1 = Math.max(z1, q[1]); } holes.push({ ...h, x0: x0 - h.hw - 1, x1: x1 + h.hw + 1, z0: z0 - h.hw - 1, z1: z1 + h.hw + 1 }); }
-    for (const b of c.blocks) add(`motor: ${b.t}`, 'erro', b.x, b.z, b.d, b.b, `invade ${b.d.toFixed(2)} m, altura ${b.h.toFixed(2)} m`);
+    // a face atravessa a faixa de uma via que o carro percorre (a mesma seleção da simulação): erro. Em trilho,
+    // calçadão ou via de serviço não há carro: é defeito de aparência, fica como aviso.
+    for (const b of c.blocks) {
+      const car = b.b && !b.b.st.rail && b.b.st.rank >= 1;
+      add(car ? `motor: ${b.t}` : `motor: ${b.t} (via sem carros)`, car ? 'erro' : 'aviso', b.x, b.z, b.d, b.b, `invade ${b.d.toFixed(2)} m, altura ${b.h.toFixed(2)} m`, [b.a && b.a !== b.b ? { r: 'dona da face', ln: b.a } : null]);
+    }
     c.rm = c.sm = null;
   }
   totals.tris += soup.src.length;
@@ -242,8 +295,9 @@ async function runTile(tx, ty) {
       totals.samples += n; totals.km += (n - 1) * STEP / 1000;
       const y = new Float64Array(n), bad = new Uint8Array(n);
       for (let i = 0; i < n; i++) {
-        const q = s[i], g = q.g = gh(q.x, q.z), wA = smooth((Math.abs(q.lift) - 0.3) / 1.2), f = soup.floorAt(q.x, q.z, g + yOff + q.lift + wA * (q.G - g));
-        y[i] = Math.abs(f - (g + yOff + q.lift + wA * (q.G - g))) <= GAP_TOL ? f : NaN;
+        const q = s[i], wA = smooth((Math.abs(q.lift) - 0.3) / 1.2), ref = q.G + (1 - wA) * (model.G(q.x / k, q.z / k) - q.G) + yOff + q.lift, f = soup.floorAt(q.x, q.z, ref); // cota de projeto + elevação
+        q.g = gh(q.x, q.z);
+        y[i] = Math.abs(f - ref) <= GAP_TOL ? f : NaN;
         const a = s[Math.max(0, i - 1)], b = s[Math.min(n - 1, i + 1)], l = Math.hypot(b.x - a.x, b.z - a.z) || 1;
         q.nx = -(b.z - a.z) / l; q.nz = (b.x - a.x) / l;
       }
@@ -289,39 +343,57 @@ async function runTile(tx, ty) {
         i = j + 1;
       }
       // R3 gabarito, R4 relevo sobre a pista, R8 largura
-      const wall = agg(1, (b, len) => add(`barreira: ${b.x.t}`, 'erro', b.s.x, b.s.z, b.d, ln, `ocupa de ${Math.max(0, b.x.a).toFixed(2)} a ${b.x.b.toFixed(2)} m acima do piso, por ${len.toFixed(1)} m`));
+      const wall = agg(1, (b, len) => {
+        const T = soup.T, o = b.x.id * 9, cx = (T[o] + T[o + 3] + T[o + 6]) / 3, cz = (T[o + 2] + T[o + 5] + T[o + 8]) / 3, x = b.s.x, z = b.s.z;
+        const tri = { r: 'obstáculo', what: b.x.t, tri: [0, 1, 2].flatMap((e) => [r1(T[o + e * 3] - x), r1(T[o + e * 3 + 1]), r1(T[o + e * 3 + 2] - z)]) };
+        const other = soup.src[b.x.id] === 0 ? nearLines(cx, cz, 12, ln, 1)[0] : null; // a pista dona do triângulo
+        add(`barreira: ${b.x.t}`, 'erro', x, z, b.d, ln, `ocupa de ${Math.max(0, b.x.a).toFixed(2)} a ${b.x.b.toFixed(2)} m acima do piso, por ${len.toFixed(1)} m`, [tri, other ? { r: 'outra via', ln: other } : null]);
+      });
       const bury = agg(4, (b, len) => add(b.x === 'no eixo' ? 'pista enterrada no relevo' : 'relevo invade a borda da pista', b.d > 0.6 ? 'erro' : 'aviso', b.s.x, b.s.z, b.d, ln, `chão ${b.d.toFixed(2)} m acima do piso ${b.x}, por ${len.toFixed(1)} m`));
       const edge = agg(8, (b, len) => add('borda da faixa sem pavimento', 'aviso', b.s.x, b.s.z, len, ln, `${len.toFixed(1)} m`));
+      const tilt = agg(6, (b, len) => add('caimento lateral excessivo', b.d > CROSS_E ? 'erro' : 'aviso', b.s.x, b.s.z, b.d, ln, `${(b.d * 100).toFixed(1)} % por ${len.toFixed(1)} m`));
       const thin = agg(2, (b, len) => add('afunilamento', b.d > LANE_MIN - 2.2 ? 'erro' : 'aviso', b.s.x, b.s.z, b.d, ln, `faixa de ${(LANE_MIN - b.d).toFixed(2)} m por ${len.toFixed(1)} m`));
       for (let i = 0; i < n; i++) {
         const q = s[i], yc = y[i];
         thin.feed(ln.lw * q.sc < LANE_MIN, LANE_MIN - ln.lw * q.sc, q);
-        if (yc !== yc) { wall.end(); bury.end(); edge.end(); continue; }
+        if (yc !== yc) { wall.end(); bury.end(); edge.end(); tilt.end(); continue; }
         const half = Math.max(0.9, ln.w * q.sc / 2 - 0.6), lx = q.x - q.nx * half, lz = q.z - q.nz * half, rx = q.x + q.nx * half, rz = q.z + q.nz * half;
         const lat = inside(lx, lz) && inside(rx, rz);
         let fl = lat ? soup.floorAt(lx, lz, yc) : NaN, fr = lat ? soup.floorAt(rx, rz, yc) : NaN;
-        if (Math.abs(fl - yc) > 0.6) fl = NaN; if (Math.abs(fr - yc) > 0.6) fr = NaN;
+        // a seção assenta no terreno (não é plana): a borda pode estar acima/abaixo do eixo até o caimento do chão
+        const etol = 0.6 + 0.4 * half;
+        if (Math.abs(fl - yc) > etol) fl = NaN; if (Math.abs(fr - yc) > etol) fr = NaN;
         edge.feed(lat && (fl !== fl || fr !== fr), 1, q);
+        // R10 caimento lateral (superelevação máxima de projeto: 8 %; 12 % é o teto absoluto das normas)
+        const cs = fl === fl && fr === fr ? Math.max(Math.abs(fl - fr) / (2 * half), Math.abs(fl - yc) / half, Math.abs(fr - yc) / half) : 0;
+        tilt.feed(cs > CROSS_W + 0.003, cs, q);
         if (ln.kind !== 'tunnel') {
           let up = q.g - yc, ux = q.x, uz = q.z, wh = 'no eixo';
           if (fl === fl && gh(lx, lz) - fl > up) { up = gh(lx, lz) - fl; ux = lx; uz = lz; wh = 'na borda'; }
           if (fr === fr && gh(rx, rz) - fr > up) { up = gh(rx, rz) - fr; ux = rx; uz = rz; wh = 'na borda'; }
           bury.feed(up > 0.25 && !inHole(ux, uz), up, q, wh);
         }
-        const ylo = Math.max(yc, fl === fl ? fl : yc, fr === fr ? fr : yc) + ENV_LO, yhi = yc + ENV_HI;
-        let h = lat ? soup.hit(lx, lz, rx, rz, ylo, yhi) : null;
-        if (i > 0 && y[i - 1] === y[i - 1]) {
-          const p = s[i - 1], m = Math.max(1, Math.ceil(2 * half / 1.2));
+        // gabarito sobre o piso de cada ponto da largura (seção: reta do eixo a cada borda)
+        const L0 = fl === fl ? fl : yc, R0 = fr === fr ? fr : yc, fo = (o) => yc + (o < 0 ? L0 - yc : R0 - yc) * Math.abs(o) / half;
+        q.fo = fo;
+        let h = null, hf = yc;
+        const m = Math.max(2, Math.ceil(2 * half / 1.2));
+        const test = (x0, z0, x1, z1, f0) => { const hh = soup.hit(x0, z0, x1, z1, f0 + ENV_LO, f0 + ENV_HI); if (hh && (!h || hh.h > h.h)) { h = hh; hf = f0; } };
+        if (lat) for (let j = 0; j < m; j++) { // para-choque, em fatias
+          const o0 = -half + (2 * half * j) / m, o1 = -half + (2 * half * (j + 1)) / m;
+          test(q.x + q.nx * o0, q.z + q.nz * o0, q.x + q.nx * o1, q.z + q.nz * o1, Math.max(fo(o0), fo(o1)));
+        }
+        if (i > 0 && y[i - 1] === y[i - 1] && s[i - 1].fo) {
+          const p = s[i - 1];
           for (let j = 0; j <= m; j++) {
             const o = -half + (2 * half * j) / m, x0 = p.x + p.nx * o, z0 = p.z + p.nz * o, x1 = q.x + q.nx * o, z1 = q.z + q.nz * o;
             if (!inside(x0, z0) || !inside(x1, z1)) continue;
-            const hh = soup.hit(x0, z0, x1, z1, ylo, yhi);
-            if (hh && (!h || hh.h > h.h)) h = hh;
+            test(x0, z0, x1, z1, Math.max(p.fo(o), fo(o)));
           }
         }
-        if (h) wall.feed(true, h.h, q, { t: soup.what(h.id), a: h.lo - yc, b: h.hi - yc }); else wall.end();
+        if (h) wall.feed(true, h.h, q, { t: soup.what(h.id), a: h.lo - hf, b: h.hi - hf, id: h.id }); else wall.end();
       }
-      wall.end(); bury.end(); edge.end(); thin.end();
+      wall.end(); bury.end(); edge.end(); thin.end(); tilt.end();
       // cotas nas pontas: nós (R2) e divisas de tiles
       for (const [q, yq, cut] of [[s[0], y[0], cut0], [s[n - 1], y[n - 1], cut1]]) {
         if (yq !== yq) continue;
@@ -449,7 +521,7 @@ fs.mkdirSync(opt.out, { recursive: true });
 const slug = (opt.spots.length ? 'pontos' : opt.center ? 'centro' : city.name).normalize('NFD').replace(/\p{M}/gu, '').replace(/[^\w]+/g, '-').toLowerCase();
 const fMd = path.join(opt.out, `${slug}.md`), fJson = path.join(opt.out, `${slug}.json`);
 fs.writeFileSync(fMd, md.join('\n'));
-fs.writeFileSync(fJson, JSON.stringify({ label, center, radiusKm: opt.spots.length ? null : opt.radius, totals, sites, loose, crossings, seamsMatched: seams.filter((s) => s.hit).length / 2 }, (k2, v) => (k2 === 'X' || k2 === 'Z' ? undefined : typeof v === 'number' ? +v.toFixed(6) : v), 1));
+fs.writeFileSync(fJson, JSON.stringify({ label, generated: new Date().toISOString(), center, radiusKm: opt.spots.length ? null : opt.radius, totals, sites, loose, crossings, seamsMatched: seams.filter((s) => s.hit).length / 2 }, (k2, v) => (k2 === 'X' || k2 === 'Z' ? undefined : typeof v === 'number' ? +v.toFixed(6) : v)));
 
 console.log(`\n${totals.tiles} tiles, ${totals.km.toFixed(1)} km de vias, ${crossings.length} cruzamentos em desnível em ${sites.length} locais — ${sevN(uniq, 'erro')} erros, ${sevN(uniq, 'aviso')} avisos (${((Date.now() - T0) / 1000).toFixed(0)} s; rede: ${net.requests} downloads, ${net.hits} do cache)`);
 console.log('\nAchados por tipo:');
