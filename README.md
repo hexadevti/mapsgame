@@ -7,7 +7,7 @@ clique num ponto do mapa e explore o cenário voando.
 
 ```bash
 npm start
-# abra http://127.0.0.1:5173
+# abra http://127.0.0.1:5174
 ```
 
 Não precisa de `npm install` nem de chave de API.

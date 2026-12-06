@@ -43,6 +43,12 @@ export class World {
     this.matBld = new THREE.MeshLambertMaterial({ vertexColors: true });
     // sombra pelas faces de trás (objetos fechados): a sombra nasce colada na base, sem margem de bias
     this.matBld.shadowSide = THREE.BackSide;
+    // camada "Reflexos" (layers/atmosphere.js): janelas nas paredes dos prédios; água pintada no chão e nas áreas vetoriais
+    this.matBld.defines = { A_WINDOWS: 1 };
+    this.matRoad.defines = { A_WATER: 1 };
+    // água com superfície plana no nível da margem (engine/water.js); reflexos pela camada "Reflexos na água"
+    this.matWater = new THREE.MeshLambertMaterial({ vertexColors: true });
+    this.matWater.defines = { A_WATER: 1, A_WATER_FLAT: 1 };
     // pontes, pilares, muros e emboques (camada "Ruas realistas"): projetam sombra
     this.matStruct = new THREE.MeshLambertMaterial({ vertexColors: true });
     this.opts = { realRoads: false, riverBeds: false, estHeights: false, overture: false };
@@ -220,6 +226,7 @@ export class World {
       bg.setAttribute('normal', new THREE.BufferAttribute(o.nrm, 3));
       if (o.col) bg.setAttribute('color', new THREE.BufferAttribute(o.col, 3));
       if (o.uv) bg.setAttribute('uv', new THREE.BufferAttribute(o.uv, 2));
+      if (o.win) bg.setAttribute('aWin', new THREE.BufferAttribute(o.win, 4));
       bg.setIndex(new THREE.BufferAttribute(o.idx, 1));
       return bg;
     };
@@ -230,6 +237,7 @@ export class World {
     tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
     tex.needsUpdate = true;
     const groundMat = new THREE.MeshLambertMaterial({ map: tex, side: THREE.DoubleSide, alphaTest: msg.holes ? 0.5 : 0 });
+    groundMat.defines = { A_WATER: 1 };
     const ground = new THREE.Mesh(geo(msg.ground), groundMat);
     ground.receiveShadow = true;
     ground.userData.ground = true;
@@ -245,6 +253,11 @@ export class World {
       const s = new THREE.Mesh(geo(msg.struct), this.matStruct);
       s.castShadow = true; s.receiveShadow = true;
       g.add(s);
+    }
+    if (msg.water) {
+      const w = new THREE.Mesh(geo(msg.water), this.matWater);
+      w.receiveShadow = true;
+      g.add(w);
     }
     if (msg.bld) {
       const b = new THREE.Mesh(geo(msg.bld), this.matBld);
@@ -298,7 +311,7 @@ export class World {
   }
   disposeObj(o) {
     if (o.geometry && o.geometry !== this.treeGeo && o.geometry !== this.aoGeo) o.geometry.dispose();
-    if (o.material && o.material !== this.matRoad && o.material !== this.matBld && o.material !== this.matTree && o.material !== this.matAO && o.material !== this.matStruct) {
+    if (o.material && o.material !== this.matRoad && o.material !== this.matBld && o.material !== this.matTree && o.material !== this.matAO && o.material !== this.matStruct && o.material !== this.matWater) {
       o.material.map?.dispose(); o.material.dispose();
     }
     if (o.isInstancedMesh) o.dispose();

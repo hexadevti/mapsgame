@@ -423,7 +423,7 @@ const sevN = (l, s) => l.filter((f) => f.sev === s).length;
 const byType = new Map();
 for (const f of uniq) { let o = byType.get(f.type); if (!o) byType.set(f.type, o = { n: 0, erro: 0, site: 0, max: 0 }); o.n++; if (f.sev === 'erro') o.erro++; if (f.site) o.site++; o.max = Math.max(o.max, f.d); }
 const types = [...byType.entries()].sort((a, b) => b[1].erro - a[1].erro || b[1].n - a[1].n);
-const link = (p) => `[${p.lat}, ${p.lng}](http://localhost:5173/?lat=${p.lat}&lng=${p.lng})`;
+const link = (p) => `[${p.lat}, ${p.lng}](http://localhost:5174/?lat=${p.lat}&lng=${p.lng})`;
 const fl = (f) => `- **${f.type}** (${f.sev}) — ${f.cls || 'nó'} — ${f.note}${f.n > 1 ? ` — ${f.n} ocorrências` : ''} — ${link(f)}`;
 const md = [];
 md.push(`# Validação de tráfego — ${label}`, '',

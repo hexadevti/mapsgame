@@ -36,6 +36,7 @@ function depthToTop(px, py, pz, sx, sy, sz, out) {
 // tabela do céu para um observador na altitude hc (m) com o sol na direção s; radiância para sol de intensidade 1
 function buildSky(s, hc) {
   const data = new Float32Array(LW * LH * 4);
+  if (s.y < -0.34) return { data, eSky: [0, 0, 0], T: [0, 0, 0] }; // noite fechada: nenhuma luz do sol no ar
   const oy = R0 + Math.max(0, hc), ods = [0, 0, 0];
   const eSky = [0, 0, 0]; let wSum = 0;
   const N = 24, dv = 1 / (LH - 1), g = 0.8;
@@ -95,6 +96,10 @@ export const atmo = {
   uSkyLUT: { value: null },
   uSunTint: { value: new THREE.Vector3(1, 1, 1) },        // radiância de uma superfície branca ao sol
   uSkyAmb: { value: new THREE.Vector3(0.4, 0.45, 0.55) }, // idem, só com a luz do céu
+  uReflect: { value: 0 },       // reflexos em vidro e água (0 = desligados)
+  uNight: { value: 0 },         // 0 = dia, 1 = noite fechada (estrelas, lua)
+  uLamp: { value: 0 },          // janelas: 0 de dia, sobe no pôr do sol
+  uWin: { value: 0 },           // camada "Janelas à noite"
 };
 {
   const t = new THREE.DataTexture(new Uint16Array(LW * LH * 4), LW, LH, THREE.RGBAFormat, THREE.HalfFloatType);
@@ -106,7 +111,7 @@ export const atmo = {
 const f = (x) => (Number.isInteger(x) ? x.toFixed(1) : String(x));
 const GLSL = /* glsl */ `
 uniform vec3 uSunDir;
-uniform float uTime, uCloudCover, uCloudY, uCloudShadow, uAtmoFog, uFogBase, uFogFar, uSkyOn;
+uniform float uTime, uCloudCover, uCloudY, uCloudShadow, uAtmoFog, uFogBase, uFogFar, uSkyOn, uReflect, uNight, uLamp, uWin;
 uniform vec3 uHorizon, uZenith, uSunTint, uSkyAmb;
 uniform sampler2D uSkyLUT;
 
@@ -155,6 +160,20 @@ vec3 aAerial(vec3 col, vec3 ro, vec3 rd, float dist) {
   vec3 c = col * T + sky * clamp((1.0 - T) / max(1.0 - Tinf, vec3(1e-3)), 0.0, 1.0);
   return mix(c, sky, smoothstep(uFogFar * 0.55, uFogFar, dist)); // borda do mundo some no céu
 }
+// o que um raio refletido enxerga: céu daquela direção com nuvens; para baixo (e rente ao horizonte), a cidade
+vec3 aReflEnv(vec3 ro, vec3 rd) {
+  vec3 hz = aSky(vec3(rd.x, 0.0, rd.z));
+  vec3 gnd = mix((uSkyAmb + uSunTint * max(uSunDir.y, 0.0)) * vec3(0.24, 0.23, 0.21), hz, 0.3);
+  if (rd.y <= 0.0) return gnd;
+  vec3 col = aSky(rd);
+  if (uSkyOn > 0.5 && ro.y < uCloudY) {
+    float t = (uCloudY - ro.y) / max(rd.y, 0.02);
+    float d = aCloud(ro.xz + rd.xz * t);
+    vec3 cc = mix(uSunTint * 0.8 + uSkyAmb * (1.1 - 0.45 * d), hz, 1.0 - exp(-t / 28000.0));
+    col = mix(col, cc, d * 0.92 * smoothstep(0.02, 0.08, rd.y));
+  }
+  return mix(gnd, col, smoothstep(0.0, 0.12, rd.y));
+}
 `;
 
 // ------------------------------------------------------------ sombra do sol em duas cascatas
@@ -196,6 +215,82 @@ const LIGHTS_BEGIN = LB.slice(0, dirA) + /* glsl */ `
 
 ` + LB.slice(dirB);
 
+// ------------------------------------------------------------ reflexos (vidro das janelas e água)
+// Para cada ponto de vidro ou água sai um raio refletido (vista espelhada na normal) que consulta o céu físico,
+// as nuvens e o disco do sol; a parte refletida segue Fresnel (pouco de frente, muito em ângulo rasante) e o
+// brilho do sol só aparece onde o ponto está de fato ao sol (mapa de sombra + sombra das nuvens).
+// Janelas (só à noite): grade por andar/vão que vem da malha (engine/worker.js), na medida de cada parede; cada vidro tem uma inclinação mínima própria,
+// por isso o reflexo "quebra" de janela em janela. À noite parte delas acende.
+// Água: reconhecida pela cor pintada; ondulação leve na normal.
+const REFLECT = /* glsl */ `
+#if defined( A_WINDOWS ) || defined( A_WATER )
+if (uReflect > 0.0 || uLamp * uWin > 0.0) {
+  vec3 aV = vAtmoWP - cameraPosition; float aD = length(aV); aV /= max(aD, 1e-3);
+  vec3 aN = normalize(inverseTransformDirection(normal, viewMatrix));
+  #ifdef A_WINDOWS
+  // vWin = [vão, andar, semente do prédio, tipo] vindo da malha: a grade fecha certinho em cada parede
+  float aw = uLamp * uWin;
+  if (aw > 0.0 && vWin.w > 0.5 && vWin.y > 0.0 && abs(aN.y) < 0.35) {
+    vec2 uv = vWin.xy, fw = fwidth(uv), cell = floor(uv), fr = uv - cell;
+    float lod = clamp(max(fw.x, fw.y) * 3.0 - 0.2, 0.0, 1.0);   // longe: média da fachada, sem serrilhado
+    float office = step(1.5, vWin.w);                           // torre: faixas largas de vidro; casa/prédio baixo: janelas menores
+    vec2 lo = mix(vec2(0.22, 0.32), vec2(0.07, 0.26), office), hi = mix(vec2(0.78, 0.84), vec2(0.93, 0.88), office);
+    vec2 m2 = smoothstep(lo - fw, lo + fw, fr) * (1.0 - smoothstep(hi - fw, hi + fw, fr));
+    float win = mix(m2.x * m2.y, (hi.x - lo.x) * (hi.y - lo.y), lod);
+    if (win > 0.0) {
+      vec2 id = cell + vWin.z * vec2(57.0, 113.0) + floor(aN.xz * 4.0 + 0.5) * 31.0;
+      float h1 = aHash(id), h2 = aHash(id + 31.7), h3 = aHash(id + 71.3);
+      vec3 n2 = normalize(aN + (vec3(h1, h2, h3) - 0.5) * 0.05 * (1.0 - lod));
+      vec3 R = reflect(aV, n2);
+      float fres = 0.12 + 0.88 * pow(1.0 - clamp(dot(-aV, n2), 0.0, 1.0), 5.0);
+      float lit = step(0.0, dot(aN, uSunDir)) * aCloudShadow();
+      #if defined( USE_SHADOWMAP ) && NUM_DIR_LIGHT_SHADOWS > 0
+      if (lit > 0.0 && receiveShadow) lit *= aSunShadow();
+      #endif
+      float sd = max(dot(R, uSunDir), 0.0);
+      vec3 spec = aReflEnv(vAtmoWP, R) + uSunTint * lit * (pow(sd, 2500.0) * 60.0 + pow(sd, 90.0) * 1.2);
+      vec3 body = gl_FragColor.rgb * 0.35;                       // vidro apagado
+      // cada prédio tem a sua parcela de janelas acesas; casas com luz quente, torres misturam luz fria
+      float share = mix(0.18, 0.5, fract(vWin.z * 7.31)) * mix(1.0, 0.75, office);
+      float on = mix(step(h2, share), share, lod);
+      vec3 lamp = mix(vec3(1.0, 0.74, 0.40), vec3(0.85, 0.92, 1.0), office * step(0.5, h3));
+      // a luz perde força com a distância (e a média da fachada distante não passa da janela de perto)
+      float glow = mix(0.12, 1.0, exp(-aD / 900.0)) * mix(1.0, 0.6, lod);
+      body += lamp * (0.35 + 0.65 * h1) * on * 0.9 * glow;
+      gl_FragColor.rgb = mix(gl_FragColor.rgb, mix(body, spec, fres), win * aw);
+    }
+  }
+  #endif
+  #ifdef A_WATER
+  {
+    #ifdef A_WATER_FLAT
+    float wm = step(0.5, aN.y);
+    #else
+    float wm = (1.0 - smoothstep(0.035, 0.10, distance(aAlbedo, vec3(0.2918, 0.5271, 0.7682)))) * step(0.5, aN.y);
+    #endif
+    if (wm > 0.0) {
+      vec2 p = vAtmoWP.xz;
+      vec2 g = vec2(aNoise(p * 0.35 + uTime * 0.6) - aNoise(p * 0.35 + vec2(1.7, 0.0) - uTime * 0.5),
+                    aNoise(p.yx * 0.31 - uTime * 0.55) - aNoise(p.yx * 0.31 + vec2(0.0, 1.9) + uTime * 0.45));
+      float near = 1.0 / (1.0 + aD * 0.004);                     // longe as ondas viram só um brilho mais largo
+      vec3 n2 = normalize(vec3(g.x * 0.14 * near, 1.0, g.y * 0.14 * near));
+      vec3 R = reflect(aV, n2); R.y = abs(R.y);
+      float fres = 0.02 + 0.98 * pow(1.0 - clamp(dot(-aV, n2), 0.0, 1.0), 5.0);
+      float lit = aCloudShadow();
+      #if defined( USE_SHADOWMAP ) && NUM_DIR_LIGHT_SHADOWS > 0
+      if (receiveShadow) lit *= aSunShadow();
+      #endif
+      float sd = max(dot(R, uSunDir), 0.0);
+      vec3 spec = aReflEnv(vAtmoWP, R) + uSunTint * lit * (pow(sd, mix(300.0, 1400.0, near)) * 30.0 + pow(sd, 40.0) * 0.5);
+      vec3 deep = gl_FragColor.rgb * vec3(0.30, 0.42, 0.45);
+      gl_FragColor.rgb = mix(gl_FragColor.rgb, mix(deep, spec, fres), wm * uReflect);
+    }
+  }
+  #endif
+}
+#endif
+`;
+
 // ------------------------------------------------------------ extensão dos materiais padrão
 const baseHook = THREE.Material.prototype.onBeforeCompile;
 THREE.Material.prototype.onBeforeCompile = function (shader, renderer) {
@@ -203,15 +298,18 @@ THREE.Material.prototype.onBeforeCompile = function (shader, renderer) {
   if (!shader.fragmentShader.includes('#include <fog_fragment>') || !shader.vertexShader.includes('#include <fog_vertex>')) return;
   Object.assign(shader.uniforms, atmo);
   shader.vertexShader = shader.vertexShader
-    .replace('#include <common>', '#include <common>\nvarying vec3 vAtmoWP;')
+    .replace('#include <common>', '#include <common>\nvarying vec3 vAtmoWP;\n#ifdef A_WINDOWS\nattribute vec4 aWin;\nvarying vec4 vWin;\n#endif')
     .replace('#include <fog_vertex>', `#include <fog_vertex>
+#ifdef A_WINDOWS
+  vWin = aWin;
+#endif
 #ifdef USE_INSTANCING
   vAtmoWP = (modelMatrix * instanceMatrix * vec4(transformed, 1.0)).xyz;
 #else
   vAtmoWP = (modelMatrix * vec4(transformed, 1.0)).xyz;
 #endif`);
   shader.fragmentShader = shader.fragmentShader
-    .replace('#include <common>', `#include <common>\nvarying vec3 vAtmoWP;\n${GLSL}
+    .replace('#include <common>', `#include <common>\nvarying vec3 vAtmoWP;\n#ifdef A_WINDOWS\nvarying vec4 vWin;\n#endif\n${GLSL}
 float aCloudShadow() {
   if (uCloudShadow <= 0.0) return 1.0;
   float t = (uCloudY - vAtmoWP.y) / max(uSunDir.y, 0.1);
@@ -220,8 +318,10 @@ float aCloudShadow() {
     // sombra do sol em cascata (perto: mapa fino; longe: mapa grosso) + sombra das nuvens (só a luz do sol)
     .replace('#include <shadowmap_pars_fragment>', '#include <shadowmap_pars_fragment>\n' + SUN_SHADOW)
     .replace('#include <lights_fragment_begin>', LIGHTS_BEGIN)
+    .replace('#include <color_fragment>', '#include <color_fragment>\n#ifdef A_WATER\n  vec3 aAlbedo = diffuseColor.rgb;\n#endif')
     // neblina antes do tone mapping, na mesma cor do céu daquela direção
-    .replace('#include <tonemapping_fragment>', `#ifdef USE_FOG
+    .replace('#include <tonemapping_fragment>', `${REFLECT}
+#ifdef USE_FOG
 {
   vec3 rd = vAtmoWP - cameraPosition; float dist = length(rd); rd /= max(dist, 1e-3);
   if (uAtmoFog > 0.5) gl_FragColor.rgb = aAerial(gl_FragColor.rgb, cameraPosition, rd, dist);
@@ -245,7 +345,13 @@ void main() {
   vec3 col = aSky(rd);
   if (uSkyOn > 0.5) {
     float sd = dot(rd, uSunDir);
-    // disco do sol (~0,5°) com escurecimento da borda
+    if (uNight > 0.0 && rd.y > 0.0) {
+      vec3 q = rd * 220.0, c = floor(q);
+      float h = fract(sin(dot(c, vec3(127.1, 311.7, 74.7))) * 43758.5453);
+      float d = length(q - c - 0.2 - 0.6 * fract(vec3(h * 17.0, h * 91.0, h * 53.0)));
+      col += vec3(0.85, 0.92, 1.0) * step(0.985, h) * smoothstep(0.3, 0.0, d) * fract(h * 311.0) * 1.6 * uNight * smoothstep(0.0, 0.25, rd.y);
+    }
+    // disco do sol — ou da lua, à noite — (~0,5°) com escurecimento da borda
     float disk = smoothstep(0.99990, 0.99994, sd);
     if (disk > 0.0) {
       float r = clamp((1.0 - sd) / (1.0 - 0.99990), 0.0, 1.0);
@@ -288,32 +394,40 @@ void main() {
 
 // ------------------------------------------------------------ camadas
 // O céu físico também acerta a cor das luzes: sol filtrado pelo ar e luz azulada do céu, na mesma conta.
+// A escala é fixa (o sol de referência das 10 h fica com a claridade do projeto); ao longo do dia o sol baixa,
+// avermelha e some pela conta física. A "pupila" (adapt) abre quando escurece, como o olho ou a câmera fariam.
+// À noite entram a lua (luz direcional fria), o céu noturno e o clarão da cidade.
+const NIGHT_SKY = [0.00022, 0.00036, 0.0008], MOON = [0.0045, 0.0056, 0.0075], CITY = [0.0016, 0.0015, 0.0014];
 let skyState = null;
 function applyPhysicalSky(ctx, force) {
-  const { sunDir, camera, sun, hemi } = ctx;
+  const { sunDir, lightDir, camera, sun, hemi } = ctx;
   const alt = Math.round(Math.max(0, camera.position.y) / 400) * 400;
-  const s = skyState;
-  if (!force && s.alt === alt && s.sun.equals(sunDir)) return;
-  s.alt = alt; s.sun.copy(sunDir);
+  const s = skyState, now = performance.now();
+  if (!force && s.alt === alt && (s.sun.dot(sunDir) > 0.999996 || now - s.at < 80)) return;
+  s.alt = alt; s.sun.copy(sunDir); s.at = now;
   const { data, eSky, T } = buildSky(sunDir, alt);
-  const k = s.sunE / Math.max(lum(T), 1e-4);         // sol na mesma claridade de antes, cor física
+  const night = atmo.uNight.value;
+  const Tl = T.map((c, i) => c + MOON[i] * night);                       // luz direta: sol de dia, lua à noite
+  for (let c = 0; c < 3; c++) eSky[c] += (NIGHT_SKY[c] * Math.PI + CITY[c]) * night;
+  const E0 = lum(Tl) * Math.max(lightDir.y, 0) + lum(eSky);
+  const k = s.k0 * Math.min(10, Math.max(1, (s.Eref / Math.max(E0, 1e-6)) ** 0.55));
   const tex = atmo.uSkyLUT.value;
-  for (let i = 0; i < data.length; i++) tex.image.data[i] = THREE.DataUtils.toHalfFloat(i % 4 === 3 ? 1 : data[i] * k);
+  for (let i = 0; i < data.length; i++) tex.image.data[i] = THREE.DataUtils.toHalfFloat(i % 4 === 3 ? 1 : (data[i] + NIGHT_SKY[i % 4] * night) * k);
   tex.needsUpdate = true;
   const hz = [0, 0, 0];
-  for (let i = 0; i < LW; i++) for (let c = 0; c < 3; c++) hz[c] += data[i * 4 + c] * k / LW;
+  for (let i = 0; i < LW; i++) for (let c = 0; c < 3; c++) hz[c] += (data[i * 4 + c] + NIGHT_SKY[c] * night) * k / LW;
   atmo.uHorizon.value = new THREE.Color().setRGB(hz[0], hz[1], hz[2], THREE.LinearSRGBColorSpace);
-  const m = Math.max(...T, 1e-4);
-  sun.color.setRGB(T[0] / m, T[1] / m, T[2] / m, THREE.LinearSRGBColorSpace);
+  const m = Math.max(...Tl, 1e-6);
+  sun.color.setRGB(Tl[0] / m, Tl[1] / m, Tl[2] / m, THREE.LinearSRGBColorSpace);
   sun.intensity = k * m;
   // céu azul + luz rebatida pela cidade (quase neutra): só parte do azul sobra na sombra
-  const eL = lum(eSky), E = eSky.map((c) => (c * 0.45 + eL * 0.55) * k * FILL), lE = lum(E);
+  const eL = lum(eSky), E = eSky.map((c) => (c * 0.45 + eL * 0.55) * k * FILL), lE = Math.max(lum(E), 1e-6);
   hemi.intensity = lE;
   hemi.color.setRGB(E[0] / lE, E[1] / lE, E[2] / lE, THREE.LinearSRGBColorSpace);
   // chão devolve sol + céu com albedo baixo, puxado para o tom da luz do sol
-  const sunH = Math.max(sunDir.y, 0) * k, G = [0, 1, 2].map((c) => (T[c] * sunH + eSky[c] * k) * 0.22 / lE);
+  const sunH = Math.max(lightDir.y, 0) * k, G = [0, 1, 2].map((c) => (Tl[c] * sunH + eSky[c] * k) * 0.22 / lE);
   hemi.groundColor.setRGB(G[0], G[1], G[2], THREE.LinearSRGBColorSpace);
-  atmo.uSunTint.value.set(T[0], T[1], T[2]).multiplyScalar(k / Math.PI);
+  atmo.uSunTint.value.set(Tl[0], Tl[1], Tl[2]).multiplyScalar(k / Math.PI);
   atmo.uSkyAmb.value.set(E[0], E[1], E[2]).multiplyScalar(1 / Math.PI);
 }
 
@@ -321,8 +435,11 @@ export const skyLayer = {
   id: 'sky', group: 'Atmosfera', name: 'Céu físico', desc: 'céu calculado pela luz do sol espalhada no ar: azul no alto, claro no horizonte, brilho em volta do sol; nuvens iluminadas e cirros; a cor do sol e da luz do céu seguem a mesma conta',
   enable: (ctx) => {
     const { sun, hemi } = ctx;
+    // referência: sol a 52° (meio da manhã) ao nível do chão = claridade original da cena
+    const ref = buildSky(new THREE.Vector3(Math.cos(52 * Math.PI / 180), Math.sin(52 * Math.PI / 180), 0), 0);
     skyState = {
-      alt: -1, sun: new THREE.Vector3(), sunE: sun.intensity,
+      alt: -1, sun: new THREE.Vector3(), at: 0,
+      k0: sun.intensity / Math.max(lum(ref.T), 1e-4), Eref: lum(ref.T) * Math.sin(52 * Math.PI / 180) + lum(ref.eSky),
       saved: { sc: sun.color.clone(), si: sun.intensity, hc: hemi.color.clone(), hg: hemi.groundColor.clone(), hi: hemi.intensity },
     };
     atmo.uSkyOn.value = 1;
@@ -331,6 +448,7 @@ export const skyLayer = {
   update: (ctx) => { if (skyState) applyPhysicalSky(ctx, false); },
   disable: (ctx) => {
     atmo.uSkyOn.value = 0; atmo.uHorizon.value = lin('#dde7ef'); atmo.uZenith.value = lin('#7aa6d6');
+    atmo.uSunTint.value.set(1, 1, 1); atmo.uSkyAmb.value.set(0.4, 0.45, 0.55);
     if (!skyState) return;
     const { sun, hemi } = ctx, v = skyState.saved;
     sun.color.copy(v.sc); sun.intensity = v.si; hemi.color.copy(v.hc); hemi.groundColor.copy(v.hg); hemi.intensity = v.hi;
@@ -346,4 +464,14 @@ export const cloudShadowLayer = {
   id: 'cloudShadow', group: 'Atmosfera', name: 'Sombra das nuvens', desc: 'manchas de sombra que passam pela cidade, alinhadas com as nuvens do céu',
   enable: () => { atmo.uCloudShadow.value = 0.6; },
   disable: () => { atmo.uCloudShadow.value = 0; },
+};
+export const reflectLayer = {
+  id: 'reflect', group: 'Atmosfera', name: 'Reflexos na água', desc: 'a água reflete o céu, as nuvens e o sol por um raio espelhado em cada ponto; o brilho do sol respeita as sombras',
+  enable: () => { atmo.uReflect.value = 1; },
+  disable: () => { atmo.uReflect.value = 0; },
+};
+export const windowsLayer = {
+  id: 'windows', group: 'Atmosfera', name: 'Janelas à noite', desc: 'do pôr do sol em diante aparecem as janelas dos prédios, na medida de cada parede e de cada andar; parte delas acesa',
+  enable: () => { atmo.uWin.value = 1; },
+  disable: () => { atmo.uWin.value = 0; },
 };

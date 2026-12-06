@@ -43,6 +43,9 @@ kbd { background: #24365e; border-radius: 4px; padding: 1px 6px; font-family: in
 #viewer-ui button:hover { background: #2f4a80; }
 #place-name { font-weight: 600; padding: 0 8px; max-width: 220px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #place-name:empty { display: none; }
+#time-ctl { display: flex; align-items: center; gap: 8px; padding: 0 4px; }
+#time-ctl input[type=range] { width: 170px; accent-color: #ffb648; cursor: pointer; }
+#time-label { min-width: 68px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 #viewer-hint { position: absolute; left: 50%; bottom: calc(100% + 10px); transform: translateX(-50%); z-index: 6; font-size: 12px; color: #e8f0ff; background: rgba(10, 14, 22, 0.6); padding: 4px 12px; border-radius: 8px; pointer-events: none; white-space: nowrap; }
 #loading-more { position: absolute; top: 14px; right: 14px; z-index: 6; font-size: 13px; background: rgba(14, 24, 44, 0.85); padding: 6px 12px; border-radius: 8px; }
 

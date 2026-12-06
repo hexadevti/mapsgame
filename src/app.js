@@ -5,7 +5,7 @@
 import * as THREE from 'three';
 import { CITIES } from './cities.js';
 import { World } from './engine/world.js';
-import { atmo, makeSkyMaterial, skyLayer, fogLayer, cloudShadowLayer } from './layers/atmosphere.js';
+import { atmo, makeSkyMaterial, skyLayer, fogLayer, cloudShadowLayer, reflectLayer, windowsLayer } from './layers/atmosphere.js';
 import { toneLayer, vignetteLayer, flareLayer } from './layers/camera-fx.js';
 import { LayerManager } from './layers/manager.js';
 import { roadsLayer, riverBedLayer } from './layers/roads.js';
@@ -27,6 +27,7 @@ $('copy-pos').addEventListener('click', async (e) => {
   const url = new URL(location.origin + location.pathname);
   url.searchParams.set('lat', sceneLL.lat.toFixed(6)); url.searchParams.set('lng', sceneLL.lng.toFixed(6));
   url.searchParams.set('cam', [cam.pos.x, cam.pos.y, cam.pos.z, cam.heading, cam.pitch].map((v) => v.toFixed(1)).join(','));
+  url.searchParams.set('t', timeH.toFixed(2));
   const text = `${url} (câmera em ${ll.lat.toFixed(6)}, ${ll.lng.toFixed(6)})`;
   let ok = false;
   try { await navigator.clipboard.writeText(text); ok = true; } catch { /* sem permissão */ }
@@ -101,14 +102,31 @@ sunNear.shadow.mapSize.set(SHADOW_RES, SHADOW_RES);
 sunNear.shadow.bias = 0; sunNear.shadow.normalBias = 0; sunNear.shadow.radius = 0.8;
 sunNear.shadow.autoUpdate = false;
 scene.add(sunNear, sunNear.target);
-const SUN_DIR = new THREE.Vector3();
-function setSunFor(lat) {
-  // sol do meio da manhã, vindo do lado do equador
-  const az = (lat < 0 ? 30 : 210) * DEG, el = 52 * DEG;
-  SUN_DIR.set(Math.sin(az) * Math.cos(el), Math.sin(el), -Math.cos(az) * Math.cos(el)).normalize();
+// Hora do dia: o sol segue a hora solar local, a latitude do cenário e a época do ano (declinação de hoje).
+// SUN_DIR = onde o sol está de verdade (céu físico); LIGHT_DIR = de onde vem a luz direta e a sombra
+// (o sol de dia, a lua à noite — a troca acontece no crepúsculo, quando nenhuma das duas ilumina).
+const SUN_DIR = new THREE.Vector3(), LIGHT_DIR = new THREE.Vector3();
+const DECL = (() => {
+  const d = new Date(), n = Math.floor((d - new Date(d.getFullYear(), 0, 0)) / 864e5);
+  return -23.44 * DEG * Math.cos((2 * Math.PI * (n + 10)) / 365);
+})();
+const sstep = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+const TIME_STORE = 'mapsgame.time.v1';
+let sceneLat = -23, timeH = 10, timePlay = false;
+try { const t = parseFloat(localStorage.getItem(TIME_STORE)); if (t >= 0 && t < 24) timeH = t; } catch { /* sem armazenamento */ }
+{ const t = parseFloat(new URLSearchParams(location.search).get('t')); if (t >= 0 && t < 24) timeH = t; } // link com a hora
+function updateSun() {
+  const phi = sceneLat * DEG, H = (timeH - 12) * 15 * DEG;
+  const sd = Math.sin(DECL), cd = Math.cos(DECL), sp = Math.sin(phi), cp = Math.cos(phi);
+  // leste, cima, norte → mundo (+x = leste, −z = norte)
+  SUN_DIR.set(-cd * Math.sin(H), sp * sd + cp * cd * Math.cos(H), -(cp * sd - sp * cd * Math.cos(H))).normalize();
+  if (SUN_DIR.y > -0.07) LIGHT_DIR.copy(SUN_DIR);
+  else LIGHT_DIR.set(-SUN_DIR.x, 0.2 - 0.8 * SUN_DIR.y, -SUN_DIR.z).normalize();
+  atmo.uNight.value = sstep(-0.07, -0.21, SUN_DIR.y);
+  atmo.uLamp.value = sstep(0.02, -0.1, SUN_DIR.y); // janelas só aparecem do pôr do sol em diante
+  shadowAt = null;
 }
-setSunFor(-23);
-atmo.uSunDir.value = SUN_DIR;
+atmo.uSunDir.value = LIGHT_DIR;
 
 const world = new World(scene, renderer);
 
@@ -248,7 +266,7 @@ function updateCam(dt) {
   const fwd = k('KeyW') + k('ArrowUp') - k('KeyS') - k('ArrowDown');
   const side = k('KeyD') + k('ArrowRight') - k('KeyA') - k('ArrowLeft');
   const up = k('KeyE') - k('KeyQ');
-  const speed = Math.max(8, Math.min(400, camHeight() * 0.9)) * (keys.has('ShiftLeft') || keys.has('ShiftRight') ? 0.25 : 1);
+  const speed = Math.max(8, Math.min(400, camHeight() * 0.9)) * (keys.has('ShiftLeft') || keys.has('ShiftRight') ? 3 : 1);
   const { f, r } = axes(cam.heading, cam.pitch);
   const want = new THREE.Vector3().addScaledVector(f, fwd).addScaledVector(r, side).addScaledVector(UP, up).multiplyScalar(speed);
   camVel.lerp(want, 1 - Math.exp(-dt * 10));
@@ -275,15 +293,17 @@ function fitShadow(light, B, g, force) {
   const prev = shadowFit.get(light);
   if (!force && prev && Math.hypot(fx - prev.x, fz - prev.z) < B * 0.05 && Math.abs(B - prev.B) < B * 0.15 && Math.abs(fy - prev.y) < Math.max(2, B * 0.03)) return;
   const texel = (2 * B) / light.shadow.mapSize.x;
-  const right = new THREE.Vector3().crossVectors(UP, SUN_DIR).normalize();
-  const up2 = new THREE.Vector3().crossVectors(SUN_DIR, right);
+  // a sombra acompanha a luz direta (sol ou lua)
+  const right = new THREE.Vector3().crossVectors(UP, LIGHT_DIR);
+  if (right.lengthSq() < 1e-8) right.set(1, 0, 0); else right.normalize(); // luz a pino
+  const up2 = new THREE.Vector3().crossVectors(LIGHT_DIR, right);
   const p = new THREE.Vector3(fx, fy, fz);
   // centro preso à grade de texels: a sombra não "ferve" quando a caixa anda
-  const a = Math.round(p.dot(right) / texel) * texel, b = Math.round(p.dot(up2) / texel) * texel, c = p.dot(SUN_DIR);
-  const target = right.multiplyScalar(a).addScaledVector(up2, b).addScaledVector(SUN_DIR, c);
+  const a = Math.round(p.dot(right) / texel) * texel, b = Math.round(p.dot(up2) / texel) * texel, c = p.dot(LIGHT_DIR);
+  const target = right.multiplyScalar(a).addScaledVector(up2, b).addScaledVector(LIGHT_DIR, c);
   light.target.position.copy(target);
   const D = 700, depth = D + 2 * B;
-  light.position.copy(target).addScaledVector(SUN_DIR, D);
+  light.position.copy(target).addScaledVector(LIGHT_DIR, D);
   const sc = light.shadow.camera;
   sc.left = -B; sc.right = B; sc.top = B; sc.bottom = -B; sc.near = 1; sc.far = depth;
   sc.updateProjectionMatrix();
@@ -326,11 +346,33 @@ function adaptResolution(now, rawDt) {
 }
 
 // ---------------------------------------------------------------- camadas de melhoria
+// ---------------------------------------------------------------- hora do dia
+const timeRange = $('time-range'), timeLabel = $('time-label'), timePlayBtn = $('time-play');
+function showTime() {
+  const m = Math.round(timeH * 60) % 1440;
+  timeLabel.textContent = `${SUN_DIR.y > 0 ? '☀️' : SUN_DIR.y > -0.21 ? '🌆' : '🌙'} ${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+  if (document.activeElement !== timeRange) timeRange.value = timeH;
+}
+function setTime(h, save = true) {
+  timeH = ((h % 24) + 24) % 24;
+  updateSun(); showTime();
+  if (save) { try { localStorage.setItem(TIME_STORE, timeH.toFixed(2)); } catch { /* sem armazenamento */ } }
+}
+function setTimePlay(on) {
+  timePlay = on;
+  timePlayBtn.textContent = on ? '⏸' : '▶';
+  if (!on) setTime(timeH);
+}
+timeRange.addEventListener('input', () => setTime(parseFloat(timeRange.value)));
+timeRange.addEventListener('change', () => timeRange.blur()); // devolve o teclado para a câmera
+timePlayBtn.addEventListener('click', (e) => { e.currentTarget.blur(); setTimePlay(!timePlay); });
+setTime(timeH, false);
+
 const layersPanel = $('layers-panel');
 const layers = new LayerManager({
-  THREE, scene, renderer, camera, world, sky, sun, hemi, keys, cam, sunDir: SUN_DIR,
+  THREE, scene, renderer, camera, world, sky, sun, hemi, keys, cam, sunDir: SUN_DIR, lightDir: LIGHT_DIR,
   active: () => state === 'exploring',
-}, layersPanel).add(roadsLayer, riverBedLayer, heightsLayer, overtureLayer, skyLayer, fogLayer, cloudShadowLayer, toneLayer, vignetteLayer, flareLayer);
+}, layersPanel).add(roadsLayer, riverBedLayer, heightsLayer, overtureLayer, skyLayer, fogLayer, cloudShadowLayer, reflectLayer, windowsLayer, toneLayer, vignetteLayer, flareLayer);
 const toggleLayers = () => layersPanel.classList.toggle('hidden');
 $('layers-btn').addEventListener('click', (e) => { e.currentTarget.blur(); toggleLayers(); });
 window.addEventListener('keydown', (e) => {
@@ -346,7 +388,10 @@ renderer.setAnimationLoop(() => {
   const rawDt = now - last;
   const dt = Math.min(0.1, rawDt / 1000);
   last = now;
-  if (state === 'exploring') { updateCam(dt); adaptResolution(now, rawDt); }
+  if (state === 'exploring') {
+    updateCam(dt); adaptResolution(now, rawDt);
+    if (timePlay) setTime(timeH + dt * 0.4, false); // um dia inteiro em 1 minuto
+  }
   const g = groundAt(cam.pos.x, cam.pos.z);
   if (world.heightAt(cam.pos.x, cam.pos.z) != null) lastGround = g;
   world.update(cam.pos, g);
@@ -386,8 +431,8 @@ async function openScene(ll, restore = null) {
   $('map').style.visibility = 'hidden';
   $('viewer-ui').classList.add('hidden');
   world.setOrigin(ll.lng, ll.lat);
-  setSunFor(ll.lat);
-  shadowAt = null;
+  sceneLat = ll.lat;
+  updateSun();
   world.stats.built = 0;
   let h0 = 0;
   try { h0 = await world.queryHeight(ll.lng, ll.lat); } catch (e) { console.warn('[relevo]', e); }
@@ -404,7 +449,7 @@ async function openScene(ll, restore = null) {
   last = loadT0;
   opened = true;
   const url = new URL(location.href);
-  url.searchParams.set('lat', ll.lat.toFixed(6)); url.searchParams.set('lng', ll.lng.toFixed(6)); url.searchParams.delete('cam');
+  url.searchParams.set('lat', ll.lat.toFixed(6)); url.searchParams.set('lng', ll.lng.toFixed(6)); url.searchParams.delete('cam'); url.searchParams.delete('t');
   history.replaceState(null, '', url);
 }
 function finishLoading() {

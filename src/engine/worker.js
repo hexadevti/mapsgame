@@ -17,6 +17,7 @@ import { Mesh, occupancy } from './mesh.js';
 import { roadModel, buildRoads } from './roads.js';
 import { estimateHeights } from './heights.js';
 import { overtureBuildings } from './overture.js';
+import { waterModel, inside, edgeDist } from './water.js';
 
 const TILEJSON = 'https://tiles.openfreemap.org/planet';
 const MVT_MAX = 14;
@@ -147,6 +148,26 @@ function carveRivers(H, N, E, m, feats) {
   }
 }
 
+// o fundo sob a água fica abaixo do nível; na faixa de ~meia célula em volta, a margem desce até a água
+// (riacho mais fino que a grade do chão continua aparecendo)
+function sinkUnderWater(H, N, water, f, ox, oy) {
+  const ext = water.ext, W = N + 1, cu = ext / (N * f), band = cu * 0.7;
+  for (const poly of water.polys) {
+    const x0 = poly.x0 - band, x1 = poly.x1 + band, y0 = poly.y0 - band, y1 = poly.y1 + band;
+    const i0 = Math.max(0, Math.ceil(((x0 / ext) * f - ox) * N)), i1 = Math.min(N, Math.floor(((x1 / ext) * f - ox) * N));
+    const j0 = Math.max(0, Math.ceil(((y0 / ext) * f - oy) * N)), j1 = Math.min(N, Math.floor(((y1 / ext) * f - oy) * N));
+    for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+      const u = ((i / N + ox) / f) * ext, v = ((j / N + oy) / f) * ext;
+      let drop;
+      if (inside(poly.rings, u, v)) drop = poly.cls === 'ocean' ? 3 : poly.S ? 1.6 : 1.2;
+      else if (edgeDist(poly.rings, u, v) < band) drop = 0.15;
+      else continue;
+      const k = j * W + i, lv = water.level(poly, u, v) - drop;
+      if (H[k] > lv) H[k] = lv;
+    }
+  }
+}
+
 // ---------------------------------------------------------------- malhas
 // ---------------------------------------------------------------- montagem de um bloco
 async function buildChunk({ z, x, y, S, opts }) {
@@ -212,8 +233,20 @@ async function buildChunk({ z, x, y, S, opts }) {
     }
   }
   // relevo antes do leito dos rios: as vias medem o rebaixamento real (e não confundem morro/vale com leito)
+  // água com nível pela margem (engine/water.js): a superfície é plana e o fundo desce para baixo dela
+  let water = null;
+  if (layers.water) {
+    const ext = layers.water.extent, dz = Math.min(mz, DEM_MAX), s = (2 ** dz * 256) / 2 ** mz, B = 0.1;
+    water = await waterModel(`${mz}/${px}/${py}`, layers.water.features, ext, (S * f) / ext, async () => {
+      const sample = await demSampler(dz, (px - B) * s - 0.5, (py - B) * s - 0.5, (px + 1 + B) * s - 0.5, (py + 1 + B) * s - 0.5);
+      return (u, v) => sample((px + u / ext) * s - 0.5, (py + v / ext) * s - 0.5);
+    });
+    if (water) water.ext = ext;
+  }
   let gh0 = gh;
-  if (opts?.riverBeds) { gh0 = ghOf(H.slice()); carveRivers(H, N, E, m, feats); }
+  if (opts?.riverBeds || water) gh0 = ghOf(H.slice());
+  if (water) sinkUnderWater(H, N, water, f, ox, oy);
+  if (opts?.riverBeds) carveRivers(H, N, E, m, feats);
   const trans = feats('transportation'), bldF = feats('building');
   const roadsList = [];
   for (const ft of trans) {
@@ -300,7 +333,7 @@ async function buildChunk({ z, x, y, S, opts }) {
   }
   // vias
   const sorted = roadsList.filter((r) => !r.rail).sort((a, b) => a.st.rank - b.st.rank);
-  const flatBridges = !!opts?.riverBeds && lod.roads !== 'mesh';
+  const flatBridges = (!!opts?.riverBeds || !!water) && lod.roads !== 'mesh';
   if (lod.roads === 'mesh') {
     // só a calçada/acostamento: o asfalto é malha 3D
     if (real) {
@@ -455,7 +488,6 @@ async function buildChunk({ z, x, y, S, opts }) {
     }
     for (const ft of feats('park')) if (ft.type === 3) drape(ft.geom, 0.03, COL.park);
     for (const ft of feats('landuse')) if (ft.type === 3 && (ft.props.class === 'pitch' || ft.props.class === 'playground' || ft.props.class === 'track')) drape(ft.geom, 0.035, COL.pitch);
-    for (const ft of feats('water')) if (ft.type === 3 && ft.props.brunnel !== 'tunnel') drape(ft.geom, 0.045, COL.water);
     const onEdge = (q) => q[0] <= 0.01 || q[1] <= 0.01 || q[0] >= E - 0.01 || q[1] >= E - 0.01;
     if (!real) for (const r of sorted) {
       const col = L(r.st.col), yOff = 0.22 + r.st.rank * 0.035, half = r.w / 2;
@@ -577,9 +609,52 @@ async function buildChunk({ z, x, y, S, opts }) {
     result.roads = bm.out(transfer);
   }
 
+  // ---- água: superfície plana no nível da margem
+  if (water) {
+    const wm = new Mesh(true), col = L(COL.water), ext = water.ext;
+    const toM = (q) => [((q[0] / ext) * f - ox) * S, ((q[1] / ext) * f - oy) * S];
+    const lvl = (poly, xm, zm) => water.level(poly, ((xm / S + ox) / f) * ext, ((zm / S + oy) / f) * ext);
+    for (const poly of water.polys) {
+      const bx0 = ((poly.x0 / ext) * f - ox) * S, bx1 = ((poly.x1 / ext) * f - ox) * S, bz0 = ((poly.y0 / ext) * f - oy) * S, bz1 = ((poly.y1 / ext) * f - oy) * S;
+      if (bx1 <= 0 || bz1 <= 0 || bx0 >= S || bz0 >= S) continue;
+      for (const pc of polygons(poly.rings)) {
+        const flat = [], holes = [];
+        for (const r of [pc.outer, ...pc.holes]) {
+          if (r !== pc.outer) holes.push(flat.length / 2);
+          for (let k = 0; k < r.length - 1; k++) flat.push(...toM(r[k]));
+        }
+        const tris = earcut(flat, holes.length ? holes : null);
+        const put = (P) => {
+          if (P.length < 3) return;
+          const b0 = wm.p.length / 3;
+          for (const q of P) wm.v(q[0], lvl(poly, q[0], q[1]), q[1], 0, 1, 0, col);
+          for (let k = 1; k < P.length - 1; k++) wm.tri(b0, b0 + k, b0 + k + 1, 0, 1, 0);
+        };
+        for (let t = 0; t < tris.length; t += 3) {
+          const T = [tris[t], tris[t + 1], tris[t + 2]].map((i) => [flat[i * 2], flat[i * 2 + 1]]);
+          // água parada: um plano só (basta recortar no bloco); rio: pedaços por célula para o nível acompanhar o curso
+          const c = poly.S ? d : S;
+          const i0 = Math.max(0, Math.floor(Math.min(T[0][0], T[1][0], T[2][0]) / c)), i1 = Math.min(Math.ceil(S / c) - 1, Math.floor(Math.max(T[0][0], T[1][0], T[2][0]) / c));
+          const j0 = Math.max(0, Math.floor(Math.min(T[0][1], T[1][1], T[2][1]) / c)), j1 = Math.min(Math.ceil(S / c) - 1, Math.floor(Math.max(T[0][1], T[1][1], T[2][1]) / c));
+          for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) {
+            let P = T;
+            P = clipHalf(P, 1, 0, -i * c); P = clipHalf(P, 0, 1, -j * c);
+            P = clipHalf(P, -1, 0, (i + 1) * c); P = clipHalf(P, 0, -1, (j + 1) * c);
+            put(P);
+          }
+        }
+      }
+    }
+    result.water = wm.out(transfer);
+  }
+
   // ---- prédios em 3D
   if (blds.length) {
     const bm = new Mesh(true);
+    // janelas (camada "Janelas à noite"): por vértice [u, v, semente do prédio, tipo]. u conta vãos ao longo da
+    // parede e v conta andares a partir do chão, sempre números inteiros de ponta a ponta — a grade cabe
+    // exatamente na largura de cada parede e na altura do prédio. tipo: 0 sem janela, 1 residencial, 2 torre.
+    const win = [];
     const full = lod.bld === 'full';
     for (const b of blds) {
       const rings = [b.poly.outer, ...b.poly.holes].map((r) => r.map((q) => [q[0] * m, q[1] * m]));
@@ -602,6 +677,12 @@ async function buildChunk({ z, x, y, S, opts }) {
       const dark = wall.map((v) => v * 0.5), topC = wall.map((v) => Math.min(1, v * 1.05));
       const band = full && b.mh === 0 && top - base > 5;
       const yb = Math.min(top - 0.5, gavg + 3);
+      // prédio fino (largura média < 7 m, ou muito mais alto que largo: chaminé, torre de antena, muro) fica sem janelas
+      let wPer = 0;
+      for (let k = 1; k < outer.length; k++) wPer += Math.hypot(outer[k][0] - outer[k - 1][0], outer[k][1] - outer[k - 1][1]);
+      const wWide = (4 * area) / Math.max(wPer, 1e-3); // lado do quadrado equivalente; num retângulo comprido ≈ 2 × o lado menor
+      const wH = top - gavg, wKind = wH < 2.6 || wWide < 7 || wH > wWide * 6 ? 0 : b.h >= 30 ? 2 : 1;
+      const wFloor = wH / Math.max(1, Math.round(wH / 3.1)), wSeed = (hsh % 1000) / 1000, wBay = wKind === 2 ? 3.4 : 2.8;
       // paredes
       for (const r of rings) {
         for (let k = 0; k < r.length - 1; k++) {
@@ -609,7 +690,10 @@ async function buildChunk({ z, x, y, S, opts }) {
           const len = Math.hypot(x1 - x0, z1 - z0);
           if (len < 0.05) continue;
           const nx = (z1 - z0) / len, nz = -(x1 - x0) / len; // para fora (lado direito no sentido do anel)
+          const nb = len < 1.8 ? 0 : Math.max(1, Math.round(len / wBay)), wk = nb ? wKind : 0;
           const quad = (ya, yb2, ca, cb) => {
+            const va = (ya - gavg) / wFloor, vb = (yb2 - gavg) / wFloor;
+            win.push(0, va, wSeed, wk, nb, va, wSeed, wk, nb, vb, wSeed, wk, 0, vb, wSeed, wk);
             const i0 = bm.v(x0, ya, z0, nx, 0, nz, ca);
             bm.v(x1, ya, z1, nx, 0, nz, ca);
             bm.v(x1, yb2, z1, nx, 0, nz, cb);
@@ -630,11 +714,12 @@ async function buildChunk({ z, x, y, S, opts }) {
       const faces = b.mh > 0 ? [[top, 1, roof], [base, -1, dark]] : [[top, 1, roof]];
       for (const [yy, ny, cc] of faces) {
         const i0 = bm.p.length / 3;
-        for (let k = 0; k < flat.length; k += 2) bm.v(flat[k], yy, flat[k + 1], 0, ny, 0, cc);
+        for (let k = 0; k < flat.length; k += 2) { bm.v(flat[k], yy, flat[k + 1], 0, ny, 0, cc); win.push(0, 0, 0, 0); }
         for (let k = 0; k < tris.length; k += 3) bm.tri(i0 + tris[k], i0 + tris[k + 1], i0 + tris[k + 2], 0, ny, 0);
       }
     }
     result.bld = bm.out(transfer);
+    if (result.bld) { result.bld.win = new Float32Array(win); transfer.push(result.bld.win.buffer); }
   }
 
 
