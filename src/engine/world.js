@@ -45,7 +45,7 @@ export class World {
     this.matBld.shadowSide = THREE.BackSide;
     // camada "Reflexos" (layers/atmosphere.js): janelas nas paredes dos prédios; água pintada no chão e nas áreas vetoriais
     this.matBld.defines = { A_WINDOWS: 1 };
-    this.matRoad.defines = { A_WATER: 1 };
+    this.matRoad.defines = { A_WATER: 1, A_GRASS: 1 };
     // água com superfície plana no nível da margem (engine/water.js); reflexos pela camada "Reflexos na água"
     this.matWater = new THREE.MeshLambertMaterial({ vertexColors: true });
     this.matWater.defines = { A_WATER: 1, A_WATER_FLAT: 1 };
@@ -242,7 +242,7 @@ export class World {
     tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
     tex.needsUpdate = true;
     const groundMat = new THREE.MeshLambertMaterial({ map: tex, side: THREE.DoubleSide, alphaTest: msg.holes ? 0.5 : 0 });
-    groundMat.defines = { A_WATER: 1 };
+    groundMat.defines = { A_WATER: 1, A_GRASS: 1 };
     const ground = new THREE.Mesh(geo(msg.ground), groundMat);
     ground.receiveShadow = true;
     ground.userData.ground = true;

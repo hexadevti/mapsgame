@@ -314,6 +314,37 @@ if (uReflect > 0.0 || uLamp * uWin > 0.0) {
 // Lado da mata fechada (manta das copas): nas faces íngremes da borda, a sombra sob as copas escurece a base e
 // troncos escuros sobem da borda de baixo e somem na folhagem, continuando os troncos 3D de baixo.
 // Normal da face pela derivada da posição (a manta é facetada); vCanH = altura sobre o chão (m).
+// Gramado: o chão verde (pintado pela foto ou pela cor do mapa) ganha textura procedural em coordenadas do mundo:
+// manchas grandes entre verde viçoso e mais seco, touceiras de ~2 m, o grão das folhas de perto e, espalhados,
+// pontinhos de trevo/flor. Reconhecido pela cor (verde dominante) em faces quase horizontais; cada escala some
+// quando fica menor que o pixel (fwidth), para não cintilar longe.
+const GRASS = `
+#ifdef A_GRASS
+{
+  vec3 c = diffuseColor.rgb;
+  float gm = smoothstep(0.10, 0.22, (c.g - max(c.r, c.b)) / max(c.g, 1e-3));
+  vec3 gn = normalize(cross(dFdx(vAtmoWP), dFdy(vAtmoWP)));
+  gm *= smoothstep(0.75, 0.9, abs(gn.y));
+  if (gm > 0.0) {
+    vec2 p = vAtmoWP.xz; float px = length(fwidth(p));
+    float big = aNoise(p * 0.03) * 0.55 + aNoise(p * 0.09 + 31.0) * 0.45;
+    float mid = aNoise(p * 0.5 + 17.0) * 0.65 + aNoise(p * 1.3 + 3.0) * 0.35;
+    float fine = aNoise(p * 4.0) * 0.5 + aNoise(vec2(p.x * 9.0, p.y * 7.0) + 5.0) * 0.5;
+    float fM = 1.0 - smoothstep(0.5, 2.5, px), fF = 1.0 - smoothstep(0.06, 0.35, px);
+    vec3 g = mix(c * vec3(0.74, 0.92, 0.74), c * vec3(1.08, 1.03, 0.80), smoothstep(0.5, 0.85, big));
+    g *= 1.0 + (big - 0.5) * 0.18;
+    g *= 1.0 + (mid - 0.5) * 0.42 * fM;
+    g *= 1.0 + (fine - 0.5) * 0.45 * fF;
+    float bl = aNoise(vec2(p.x * 26.0, p.y * 19.0) + 3.0) * 0.6 + aNoise(vec2(p.x * 47.0, p.y * 38.0)) * 0.4;   // folhas: salpicado claro/escuro bem de perto
+    g *= 1.0 + (bl - 0.5) * 0.55 * (1.0 - smoothstep(0.015, 0.06, px));
+    vec2 fc = floor(p * 2.0); float fh = aHashL(fc + 7.0), fs = aHashL(fc + 19.0);
+    float spot = step(0.975, fh) * (1.0 - smoothstep(0.10, 0.16, length(fract(p * 2.0) - 0.5 - (fs - 0.5) * 0.5))) * fF;
+    g = mix(g, fs > 0.55 ? vec3(0.95, 0.93, 0.85) : vec3(0.95, 0.78, 0.18), spot * 0.85);
+    diffuseColor.rgb = mix(c, g, gm);
+  }
+}
+#endif`;
+
 const CANOPY_SIDE = `
 #ifdef A_CANOPY
 {
@@ -364,7 +395,7 @@ float aCloudShadow() {
     // sombra do sol em cascata (perto: mapa fino; longe: mapa grosso) + sombra das nuvens (só a luz do sol)
     .replace('#include <shadowmap_pars_fragment>', '#include <shadowmap_pars_fragment>\n' + SUN_SHADOW)
     .replace('#include <lights_fragment_begin>', LIGHTS_BEGIN)
-    .replace('#include <color_fragment>', '#include <color_fragment>\n#ifdef A_WATER\n  vec3 aAlbedo = diffuseColor.rgb;\n#endif\n' + CANOPY_SIDE + '\n  diffuseColor.rgb *= 1.0 - 0.3 * uRain;')
+    .replace('#include <color_fragment>', '#include <color_fragment>\n#ifdef A_WATER\n  vec3 aAlbedo = diffuseColor.rgb;\n#endif\n' + GRASS + CANOPY_SIDE + '\n  diffuseColor.rgb *= 1.0 - 0.3 * uRain;')
     // neblina antes do tone mapping, na mesma cor do céu daquela direção
     .replace('#include <tonemapping_fragment>', `${REFLECT}
 #ifdef USE_FOG
