@@ -6,9 +6,10 @@ import * as THREE from 'three';
 import { CITIES } from './cities.js';
 import { World } from './engine/world.js';
 import { atmo, makeSkyMaterial, skyLayer, fogLayer, cloudShadowLayer, reflectLayer, windowsLayer } from './layers/atmosphere.js';
+import { rainLayer, rainFx } from './layers/rain.js';
 import { toneLayer, vignetteLayer, flareLayer } from './layers/camera-fx.js';
 import { LayerManager } from './layers/manager.js';
-import { roadsLayer, riverBedLayer } from './layers/roads.js';
+import { roadsLayer, riverBedLayer, vegLayer } from './layers/roads.js';
 import { heightsLayer, overtureLayer } from './layers/buildings.js';
 
 const $ = (id) => document.getElementById(id);
@@ -61,7 +62,7 @@ document.body.insertBefore(canvas, $('pick-banner'));
 const attrib = document.createElement('div');
 attrib.id = 'attrib3d';
 attrib.className = 'hidden';
-attrib.innerHTML = '© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> · <a href="https://openfreemap.org" target="_blank" rel="noopener">OpenFreeMap</a> · Relevo: Mapzen/AWS';
+attrib.innerHTML = '© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> · <a href="https://openfreemap.org" target="_blank" rel="noopener">OpenFreeMap</a> · Relevo: Mapzen/AWS · Imagens: Esri, Maxar, Earthstar Geographics';
 document.body.appendChild(attrib);
 
 const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, reversedDepthBuffer: true, powerPreference: 'high-performance' });
@@ -350,7 +351,7 @@ function adaptResolution(now, rawDt) {
 const timeRange = $('time-range'), timeLabel = $('time-label'), timePlayBtn = $('time-play');
 function showTime() {
   const m = Math.round(timeH * 60) % 1440;
-  timeLabel.textContent = `${SUN_DIR.y > 0 ? '☀️' : SUN_DIR.y > -0.21 ? '🌆' : '🌙'} ${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
+  timeLabel.textContent = `${atmo.uRain.value > 0.2 ? '🌧️' : SUN_DIR.y > 0 ? '☀️' : SUN_DIR.y > -0.21 ? '🌆' : '🌙'} ${String(Math.floor(m / 60)).padStart(2, '0')}:${String(m % 60).padStart(2, '0')}`;
   if (document.activeElement !== timeRange) timeRange.value = timeH;
 }
 function setTime(h, save = true) {
@@ -363,6 +364,38 @@ function setTimePlay(on) {
   timePlayBtn.textContent = on ? '⏸' : '▶';
   if (!on) setTime(timeH);
 }
+// ---------------------------------------------------------------- tempo (nuvens)
+// Cada cenário sorteia um "clima": direção e força do vento e uma série lenta de quantidade de nuvens, que muda
+// ao longo do dia (e de um dia para o outro quando o tempo passa sozinho), com cúmulos crescendo à tarde.
+// As nuvens andam com o vento no tempo real e também com a hora do dia (arrastar a hora = time-lapse).
+// ?clouds=0..1 fixa a quantidade.
+const wx = { seed: 0, dir: 0, speed: 10, day: 0, realT: 0, fixed: null };
+{ const c = parseFloat(new URLSearchParams(location.search).get('clouds')); if (c >= 0 && c <= 1) wx.fixed = c; }
+function rollWeather() {
+  wx.seed = Math.random() * 1000; wx.dir = Math.random() * 2 * Math.PI; wx.speed = 4 + Math.random() * 12; wx.day = 0;
+}
+const wxHash = (n) => { const s = Math.sin(n * 127.1 + wx.seed * 311.7) * 43758.5453; return s - Math.floor(s); };
+function cloudCover(T) { // T = horas desde o começo do cenário
+  const k = T / 7, i = Math.floor(k), t = k - i, s = t * t * (3 - 2 * t);
+  const n = wxHash(i) * (1 - s) + wxHash(i + 1) * s;                 // muda devagar, a cada ~7 h
+  const base = 0.04 + 0.78 * Math.pow(n, 1.4);                        // limpo a encoberto, mais vezes parcial
+  const h = ((T % 24) + 24) % 24;
+  const conv = 0.2 * Math.exp(-(((h - 15) / 3.2) ** 2)) * (1 - base); // cúmulos de tarde
+  return Math.min(0.86, base + conv);
+}
+function updateClouds(dt) {
+  wx.realT += dt;
+  const T = wx.day * 24 + timeH;
+  const cover = (atmo.uCloudCover.value = wx.fixed ?? cloudCover(T));
+  // céu fechado a partir de ~55% de nuvens; chove quando passa de ~66% (nuvem grossa e contínua)
+  atmo.uOvercast.value = sstep(0.55, 0.82, cover);
+  atmo.uRain.value = rainFx.on ? sstep(0.66, 0.82, cover) : 0;
+  atmo.uWind.value.set(Math.cos(wx.dir) * wx.speed, Math.sin(wx.dir) * wx.speed);
+  const d = wx.speed * (wx.realT + T * 600); // 1 h no relógio = 10 min de vento
+  atmo.uCloudOff.value.set(Math.cos(wx.dir) * d, Math.sin(wx.dir) * d);
+  atmo.uCloudEvo.value = wx.realT * 0.002 + T * 0.12;
+}
+rollWeather();
 timeRange.addEventListener('input', () => setTime(parseFloat(timeRange.value)));
 timeRange.addEventListener('change', () => timeRange.blur()); // devolve o teclado para a câmera
 timePlayBtn.addEventListener('click', (e) => { e.currentTarget.blur(); setTimePlay(!timePlay); });
@@ -372,7 +405,7 @@ const layersPanel = $('layers-panel');
 const layers = new LayerManager({
   THREE, scene, renderer, camera, world, sky, sun, hemi, keys, cam, sunDir: SUN_DIR, lightDir: LIGHT_DIR,
   active: () => state === 'exploring',
-}, layersPanel).add(roadsLayer, riverBedLayer, heightsLayer, overtureLayer, skyLayer, fogLayer, cloudShadowLayer, reflectLayer, windowsLayer, toneLayer, vignetteLayer, flareLayer);
+}, layersPanel).add(roadsLayer, riverBedLayer, vegLayer, heightsLayer, overtureLayer, skyLayer, fogLayer, cloudShadowLayer, reflectLayer, windowsLayer, rainLayer, toneLayer, vignetteLayer, flareLayer);
 const toggleLayers = () => layersPanel.classList.toggle('hidden');
 $('layers-btn').addEventListener('click', (e) => { e.currentTarget.blur(); toggleLayers(); });
 window.addEventListener('keydown', (e) => {
@@ -390,7 +423,7 @@ renderer.setAnimationLoop(() => {
   last = now;
   if (state === 'exploring') {
     updateCam(dt); adaptResolution(now, rawDt);
-    if (timePlay) setTime(timeH + dt * 0.4, false); // um dia inteiro em 1 minuto
+    if (timePlay) { const h = timeH + dt * 0.4; if (h >= 24) wx.day++; setTime(h, false); } // um dia inteiro em 1 minuto
   }
   const g = groundAt(cam.pos.x, cam.pos.z);
   if (world.heightAt(cam.pos.x, cam.pos.z) != null) lastGround = g;
@@ -398,7 +431,7 @@ renderer.setAnimationLoop(() => {
   world.pump();
   applyCamera();
   updateSunAndView(g);
-  atmo.uTime.value += dt; atmo.uFogBase.value = g; atmo.uFogFar.value = scene.fog.far;
+  atmo.uTime.value += dt; updateClouds(dt); atmo.uFogBase.value = g; atmo.uFogFar.value = scene.fog.far;
   layers.update(dt);
   renderer.render(scene, camera);
 
@@ -433,6 +466,7 @@ async function openScene(ll, restore = null) {
   world.setOrigin(ll.lng, ll.lat);
   sceneLat = ll.lat;
   updateSun();
+  if (!restore) rollWeather();
   world.stats.built = 0;
   let h0 = 0;
   try { h0 = await world.queryHeight(ll.lng, ll.lat); } catch (e) { console.warn('[relevo]', e); }

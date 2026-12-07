@@ -1,6 +1,7 @@
 // Efeitos de câmera: curva de tons de filme, vinheta e brilho do sol na lente.
 
 import * as THREE from 'three';
+import { atmo } from './atmosphere.js';
 
 const tmp = new THREE.Vector3();
 
@@ -53,7 +54,7 @@ export const flareLayer = {
     tmp.copy(camera.position).addScaledVector(sunDir, 1000).project(camera);
     const sx = (tmp.x * 0.5 + 0.5) * W, sy = (-tmp.y * 0.5 + 0.5) * H;
     const onScreen = sunDir.y > -0.01 && facing > 0 && tmp.z < 1 && sx > -200 && sx < W + 200 && sy > -200 && sy < H + 200;
-    const want = onScreen ? Math.min(1, Math.max(0, (facing - 0.55) / 0.4)) : 0;
+    const want = onScreen ? Math.min(1, Math.max(0, (facing - 0.55) / 0.4)) * (1 - atmo.uOvercast.value) : 0; // céu fechado: sem sol na lente
     flare.vis += (want - flare.vis) * (1 - Math.exp(-dt * 10));
     flare.root.style.opacity = flare.vis.toFixed(3);
     if (flare.vis < 0.01) return;

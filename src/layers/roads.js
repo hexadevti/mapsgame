@@ -17,3 +17,13 @@ export const riverBedLayer = {
   enable: ({ world }) => world.setOption('riverBeds', true),
   disable: ({ world }) => world.setOption('riverBeds', false),
 };
+
+// Camada "Vegetação (satélite)": nas áreas verdes do mapa, a foto de satélite (Esri World Imagery) diz onde há
+// copa de árvore, gramado, terra e trilha. O chão é pintado assim e as copas viram uma manta 3D na altura das
+// árvores (calombos do tamanho de copas, cor da foto). Refaz os blocos de z14 em diante.
+export const vegLayer = {
+  id: 'satveg', group: 'Mundo', name: 'Vegetação (satélite)',
+  desc: 'áreas verdes pela foto de satélite: copas em 3D onde há árvores, gramado, terra e trilhas no chão',
+  enable: ({ world }) => world.setOption('satVeg', true),
+  disable: ({ world }) => world.setOption('satVeg', false),
+};

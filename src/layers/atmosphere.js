@@ -85,6 +85,11 @@ export const atmo = {
   uSunDir: { value: new THREE.Vector3(0, 1, 0) },
   uTime: { value: 0 },
   uCloudCover: { value: 0.42 },
+  uCloudOff: { value: new THREE.Vector2() }, // deslocamento das nuvens pelo vento (m)
+  uCloudEvo: { value: 0 },      // fase da mudança de forma das nuvens
+  uWind: { value: new THREE.Vector2() },     // vento (m/s, x/z)
+  uOvercast: { value: 0 },      // céu fechado: 0 = nuvens soltas, 1 = encoberto (luz do sol bloqueada, céu cinza)
+  uRain: { value: 0 },          // força da chuva (0 a 1)
   uCloudY: { value: 1500 },
   uCloudShadow: { value: 0 },   // força da sombra das nuvens (0 = desligada)
   uAtmoFog: { value: 0 },       // 1 = perspectiva atmosférica, 0 = neblina simples
@@ -111,14 +116,19 @@ export const atmo = {
 const f = (x) => (Number.isInteger(x) ? x.toFixed(1) : String(x));
 const GLSL = /* glsl */ `
 uniform vec3 uSunDir;
+uniform vec2 uCloudOff;
+uniform float uCloudEvo, uRain;
 uniform float uTime, uCloudCover, uCloudY, uCloudShadow, uAtmoFog, uFogBase, uFogFar, uSkyOn, uReflect, uNight, uLamp, uWin;
 uniform vec3 uHorizon, uZenith, uSunTint, uSkyAmb;
 uniform sampler2D uSkyLUT;
 
 float aHash(vec2 p) { p = fract(p * vec2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+// hash dos nós da grade: coordenadas inteiras dobradas em 289 e multiplicadores pequenos, para que o mesmo nó dê
+// exatamente o mesmo valor visto de células vizinhas mesmo longe da origem (senão o ruído racha em emendas retas)
+float aHashL(vec2 i) { i = mod(i, 289.0); vec3 p3 = fract(i.xyx * 0.1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
 float aNoise(vec2 p) {
   vec2 i = floor(p), f = fract(p), u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
-  return mix(mix(aHash(i), aHash(i + vec2(1, 0)), u.x), mix(aHash(i + vec2(0, 1)), aHash(i + vec2(1, 1)), u.x), u.y);
+  return mix(mix(aHashL(i), aHashL(i + vec2(1, 0)), u.x), mix(aHashL(i + vec2(0, 1)), aHashL(i + vec2(1, 1)), u.x), u.y);
 }
 float aFbm(vec2 p) {
   float s = 0.0, a = 0.5;
@@ -126,10 +136,11 @@ float aFbm(vec2 p) {
   for (int i = 0; i < 5; i++) { s += a * aNoise(p); p = m * p; a *= 0.5; }
   return s;
 }
-// densidade das nuvens na camada horizontal (coordenadas do mundo, m); vento ~10 m/s; forma torcida (domain warp)
+// densidade das nuvens na camada horizontal (coordenadas do mundo, m); o vento leva o campo (uCloudOff) e a
+// torção (domain warp) muda devagar com o tempo (uCloudEvo): as nuvens se deslocam e mudam de forma
 float aCloud(vec2 xz) {
-  vec2 p = xz / 2600.0 + vec2(uTime * 0.0040, uTime * 0.0016);
-  vec2 w = vec2(aNoise(p * 0.6 + 3.1), aNoise(p * 0.6 + 7.7)) - 0.5;
+  vec2 p = (xz - uCloudOff) / 2600.0;
+  vec2 w = vec2(aNoise(p * 0.6 + 3.1 + uCloudEvo), aNoise(p * 0.6 + 7.7 - uCloudEvo * 0.8)) - 0.5;
   float n = aFbm(p + w * 0.9);
   float c = 1.0 - uCloudCover;
   return smoothstep(c, c + 0.2, n);
@@ -158,6 +169,7 @@ vec3 aAerial(vec3 col, vec3 ro, vec3 rd, float dist) {
   vec3 Tinf = rd.y > 1e-4 ? exp(-(BRv * exp(-h / ${f(HR)}) * ${f(HR)} + BMv * exp(-h / ${f(HM)}) * ${f(HM)}) / rd.y) : vec3(0.0);
   vec3 sky = aSky(rd);
   vec3 c = col * T + sky * clamp((1.0 - T) / max(1.0 - Tinf, vec3(1e-3)), 0.0, 1.0);
+  c = mix(c, uHorizon, (1.0 - exp(-dist * uRain / 3500.0)) * 0.85);  // chuva: cortina cinza que fecha a distância
   return mix(c, sky, smoothstep(uFogFar * 0.55, uFogFar, dist)); // borda do mundo some no céu
 }
 // o que um raio refletido enxerga: céu daquela direção com nuvens; para baixo (e rente ao horizonte), a cidade
@@ -272,6 +284,7 @@ if (uReflect > 0.0 || uLamp * uWin > 0.0) {
       vec2 p = vAtmoWP.xz;
       vec2 g = vec2(aNoise(p * 0.35 + uTime * 0.6) - aNoise(p * 0.35 + vec2(1.7, 0.0) - uTime * 0.5),
                     aNoise(p.yx * 0.31 - uTime * 0.55) - aNoise(p.yx * 0.31 + vec2(0.0, 1.9) + uTime * 0.45));
+      g += uRain * (vec2(aNoise(p * 2.7 + uTime * 3.0), aNoise(p.yx * 2.9 - uTime * 3.3)) - 0.5) * 1.4; // respingos da chuva
       float near = 1.0 / (1.0 + aD * 0.004);                     // longe as ondas viram só um brilho mais largo
       vec3 n2 = normalize(vec3(g.x * 0.14 * near, 1.0, g.y * 0.14 * near));
       vec3 R = reflect(aV, n2); R.y = abs(R.y);
@@ -284,12 +297,42 @@ if (uReflect > 0.0 || uLamp * uWin > 0.0) {
       vec3 spec = aReflEnv(vAtmoWP, R) + uSunTint * lit * (pow(sd, mix(300.0, 1400.0, near)) * 30.0 + pow(sd, 40.0) * 0.5);
       vec3 deep = gl_FragColor.rgb * vec3(0.30, 0.42, 0.45);
       gl_FragColor.rgb = mix(gl_FragColor.rgb, mix(deep, spec, fres), wm * uReflect);
+    } else if (uRain > 0.0 && aN.y > 0.6) {
+      vec2 p = vAtmoWP.xz;
+      float film = uRain * mix(0.35, 1.0, smoothstep(0.35, 0.75, aNoise(p * 0.08)));  // poças onde junta mais água
+      vec3 n2 = normalize(vec3((vec2(aNoise(p * 1.3 + uTime * 2.0), aNoise(p.yx * 1.4 - uTime * 2.2)) - 0.5) * 0.06, 1.0).xzy);
+      vec3 R = reflect(aV, n2); R.y = abs(R.y);
+      float fres = 0.02 + 0.98 * pow(1.0 - clamp(dot(-aV, n2), 0.0, 1.0), 5.0);
+      gl_FragColor.rgb = mix(gl_FragColor.rgb, aReflEnv(vAtmoWP, R), fres * film * 0.8 * uReflect);
     }
   }
   #endif
 }
 #endif
 `;
+
+// Lado da mata fechada (manta das copas): nas faces íngremes da borda, a sombra sob as copas escurece a base e
+// troncos escuros sobem da borda de baixo e somem na folhagem, continuando os troncos 3D de baixo.
+// Normal da face pela derivada da posição (a manta é facetada); vCanH = altura sobre o chão (m).
+const CANOPY_SIDE = `
+#ifdef A_CANOPY
+{
+  vec3 cn = normalize(cross(dFdx(vAtmoWP), dFdy(vAtmoWP)));
+  float side = 1.0 - smoothstep(0.35, 0.8, abs(cn.y));
+  if (side > 0.0) {
+    // ao longo da face: o eixo horizontal dominante (estável; a normal por derivada tem ruído por pixel)
+    float al = abs(cn.x) > abs(cn.z) ? vAtmoWP.z : vAtmoWP.x, h = vCanH, cam = length(vAtmoWP - cameraPosition);
+    float low = 1.0 - smoothstep(3.0, 16.0, h);
+    diffuseColor.rgb *= mix(1.0, 0.45, side) * mix(1.0, 0.18, side * pow(low, 0.5));
+    float cell = floor(al / 1.5), r1 = aHashL(vec2(cell, 3.7)), r2 = aHashL(vec2(cell, 9.1));
+    float cx = (cell + 0.3 + 0.4 * r1) * 1.5, w = 0.24 + 0.24 * r2, aa = fwidth(al) + 1e-3;
+    float top = 8.0 + 5.0 * r2;
+    float wt = w * (1.0 - 0.55 * smoothstep(2.0, top, h));
+    float tr = step(0.08, r1) * (1.0 - smoothstep(wt - aa, wt + aa, abs(al - cx))) * (1.0 - smoothstep(top - 1.5, top, h));
+    diffuseColor.rgb = mix(diffuseColor.rgb, vec3(0.018, 0.012, 0.008), side * tr * (1.0 - smoothstep(180.0, 420.0, cam)));
+  }
+}
+#endif`;
 
 // ------------------------------------------------------------ extensão dos materiais padrão
 const baseHook = THREE.Material.prototype.onBeforeCompile;
@@ -298,10 +341,13 @@ THREE.Material.prototype.onBeforeCompile = function (shader, renderer) {
   if (!shader.fragmentShader.includes('#include <fog_fragment>') || !shader.vertexShader.includes('#include <fog_vertex>')) return;
   Object.assign(shader.uniforms, atmo);
   shader.vertexShader = shader.vertexShader
-    .replace('#include <common>', '#include <common>\nvarying vec3 vAtmoWP;\n#ifdef A_WINDOWS\nattribute vec4 aWin;\nvarying vec4 vWin;\n#endif')
+    .replace('#include <common>', '#include <common>\nvarying vec3 vAtmoWP;\n#ifdef A_WINDOWS\nattribute vec4 aWin;\nvarying vec4 vWin;\n#endif\n#ifdef A_CANOPY\nattribute float aCanH;\nvarying float vCanH;\n#endif')
     .replace('#include <fog_vertex>', `#include <fog_vertex>
 #ifdef A_WINDOWS
   vWin = aWin;
+#endif
+#ifdef A_CANOPY
+  vCanH = aCanH;
 #endif
 #ifdef USE_INSTANCING
   vAtmoWP = (modelMatrix * instanceMatrix * vec4(transformed, 1.0)).xyz;
@@ -309,7 +355,7 @@ THREE.Material.prototype.onBeforeCompile = function (shader, renderer) {
   vAtmoWP = (modelMatrix * vec4(transformed, 1.0)).xyz;
 #endif`);
   shader.fragmentShader = shader.fragmentShader
-    .replace('#include <common>', `#include <common>\nvarying vec3 vAtmoWP;\n#ifdef A_WINDOWS\nvarying vec4 vWin;\n#endif\n${GLSL}
+    .replace('#include <common>', `#include <common>\nvarying vec3 vAtmoWP;\n#ifdef A_WINDOWS\nvarying vec4 vWin;\n#endif\n#ifdef A_CANOPY\nvarying float vCanH;\n#endif\n${GLSL}
 float aCloudShadow() {
   if (uCloudShadow <= 0.0) return 1.0;
   float t = (uCloudY - vAtmoWP.y) / max(uSunDir.y, 0.1);
@@ -318,7 +364,7 @@ float aCloudShadow() {
     // sombra do sol em cascata (perto: mapa fino; longe: mapa grosso) + sombra das nuvens (só a luz do sol)
     .replace('#include <shadowmap_pars_fragment>', '#include <shadowmap_pars_fragment>\n' + SUN_SHADOW)
     .replace('#include <lights_fragment_begin>', LIGHTS_BEGIN)
-    .replace('#include <color_fragment>', '#include <color_fragment>\n#ifdef A_WATER\n  vec3 aAlbedo = diffuseColor.rgb;\n#endif')
+    .replace('#include <color_fragment>', '#include <color_fragment>\n#ifdef A_WATER\n  vec3 aAlbedo = diffuseColor.rgb;\n#endif\n' + CANOPY_SIDE + '\n  diffuseColor.rgb *= 1.0 - 0.3 * uRain;')
     // neblina antes do tone mapping, na mesma cor do céu daquela direção
     .replace('#include <tonemapping_fragment>', `${REFLECT}
 #ifdef USE_FOG
@@ -362,8 +408,8 @@ void main() {
       // cirros: véu alto e fibroso, mais fino que as nuvens baixas
       {
         float t = (uCloudY + 6500.0 - cameraPosition.y) / max(rd.y, 0.02);
-        vec2 p = (cameraPosition.xz + rd.xz * t) * mat2(0.8, -0.6, 0.6, 0.8);
-        vec2 q = vec2(p.x / 7000.0, p.y / 4200.0) + vec2(uTime * 0.0012, 0.0);
+        vec2 p = (cameraPosition.xz + rd.xz * t - uCloudOff * 1.6) * mat2(0.8, -0.6, 0.6, 0.8); // vento mais forte no alto
+        vec2 q = vec2(p.x / 7000.0, p.y / 4200.0) + uCloudEvo * 0.05;
         q += (vec2(aFbm(q * 0.5 + 5.3), aFbm(q * 0.5 + 1.7)) - 0.5) * 1.6;
         float n = aFbm(q * mat2(0.6, 0.8, -0.8, 0.6) + 9.1);
         float ci = smoothstep(0.56, 0.9, n) * 0.32 * exp(-t / 60000.0);
@@ -403,8 +449,9 @@ function applyPhysicalSky(ctx, force) {
   const { sunDir, lightDir, camera, sun, hemi } = ctx;
   const alt = Math.round(Math.max(0, camera.position.y) / 400) * 400;
   const s = skyState, now = performance.now();
-  if (!force && s.alt === alt && (s.sun.dot(sunDir) > 0.999996 || now - s.at < 80)) return;
-  s.alt = alt; s.sun.copy(sunDir); s.at = now;
+  const oc = atmo.uOvercast.value;
+  if (!force && s.alt === alt && Math.abs(s.oc - oc) < 0.01 && (s.sun.dot(sunDir) > 0.999996 || now - s.at < 80)) return;
+  s.alt = alt; s.sun.copy(sunDir); s.at = now; s.oc = oc;
   const { data, eSky, T } = buildSky(sunDir, alt);
   const night = atmo.uNight.value;
   const Tl = T.map((c, i) => c + MOON[i] * night);                       // luz direta: sol de dia, lua à noite
@@ -412,22 +459,33 @@ function applyPhysicalSky(ctx, force) {
   const E0 = lum(Tl) * Math.max(lightDir.y, 0) + lum(eSky);
   const k = s.k0 * Math.min(10, Math.max(1, (s.Eref / Math.max(E0, 1e-6)) ** 0.55));
   const tex = atmo.uSkyLUT.value;
-  for (let i = 0; i < data.length; i++) tex.image.data[i] = THREE.DataUtils.toHalfFloat(i % 4 === 3 ? 1 : (data[i] + NIGHT_SKY[i % 4] * night) * k);
+  // encoberto: o céu vira cinza (a nuvem espalha todas as cores igual) e mais escuro
+  const grey = 0.85 * oc, dark = 1 - 0.45 * oc, hz = [0, 0, 0], v = [0, 0, 0];
+  for (let i = 0; i < data.length; i += 4) {
+    for (let c = 0; c < 3; c++) v[c] = (data[i + c] + NIGHT_SKY[c] * night) * k;
+    const L = lum(v);
+    for (let c = 0; c < 3; c++) {
+      const x = (v[c] + (L - v[c]) * grey) * dark;
+      tex.image.data[i + c] = THREE.DataUtils.toHalfFloat(x);
+      if (i < LW * 4) hz[c] += x / LW;
+    }
+    tex.image.data[i + 3] = THREE.DataUtils.toHalfFloat(1);
+  }
   tex.needsUpdate = true;
-  const hz = [0, 0, 0];
-  for (let i = 0; i < LW; i++) for (let c = 0; c < 3; c++) hz[c] += (data[i * 4 + c] + NIGHT_SKY[c] * night) * k / LW;
   atmo.uHorizon.value = new THREE.Color().setRGB(hz[0], hz[1], hz[2], THREE.LinearSRGBColorSpace);
   const m = Math.max(...Tl, 1e-6);
   sun.color.setRGB(Tl[0] / m, Tl[1] / m, Tl[2] / m, THREE.LinearSRGBColorSpace);
-  sun.intensity = k * m;
+  sun.intensity = k * m * (1 - 0.97 * oc);
   // céu azul + luz rebatida pela cidade (quase neutra): só parte do azul sobra na sombra
-  const eL = lum(eSky), E = eSky.map((c) => (c * 0.45 + eL * 0.55) * k * FILL), lE = Math.max(lum(E), 1e-6);
+  const eL = lum(eSky), E = eSky.map((c) => (c * 0.45 + eL * 0.55) * k * FILL * (1 - 0.1 * oc)), lE0 = Math.max(lum(E), 1e-6);
+  for (let c = 0; c < 3; c++) E[c] += (lE0 - E[c]) * 0.8 * oc;   // luz da nuvem: difusa e sem cor
+  const lE = Math.max(lum(E), 1e-6);
   hemi.intensity = lE;
   hemi.color.setRGB(E[0] / lE, E[1] / lE, E[2] / lE, THREE.LinearSRGBColorSpace);
   // chão devolve sol + céu com albedo baixo, puxado para o tom da luz do sol
   const sunH = Math.max(lightDir.y, 0) * k, G = [0, 1, 2].map((c) => (Tl[c] * sunH + eSky[c] * k) * 0.22 / lE);
   hemi.groundColor.setRGB(G[0], G[1], G[2], THREE.LinearSRGBColorSpace);
-  atmo.uSunTint.value.set(Tl[0], Tl[1], Tl[2]).multiplyScalar(k / Math.PI);
+  atmo.uSunTint.value.set(Tl[0], Tl[1], Tl[2]).multiplyScalar((k / Math.PI) * (1 - 0.7 * oc)); // nuvem de chuva: base escura
   atmo.uSkyAmb.value.set(E[0], E[1], E[2]).multiplyScalar(1 / Math.PI);
 }
 
@@ -438,7 +496,7 @@ export const skyLayer = {
     // referência: sol a 52° (meio da manhã) ao nível do chão = claridade original da cena
     const ref = buildSky(new THREE.Vector3(Math.cos(52 * Math.PI / 180), Math.sin(52 * Math.PI / 180), 0), 0);
     skyState = {
-      alt: -1, sun: new THREE.Vector3(), at: 0,
+      alt: -1, sun: new THREE.Vector3(), at: 0, oc: 0,
       k0: sun.intensity / Math.max(lum(ref.T), 1e-4), Eref: lum(ref.T) * Math.sin(52 * Math.PI / 180) + lum(ref.eSky),
       saved: { sc: sun.color.clone(), si: sun.intensity, hc: hemi.color.clone(), hg: hemi.groundColor.clone(), hi: hemi.intensity },
     };

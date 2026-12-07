@@ -51,7 +51,12 @@ export class World {
     this.matWater.defines = { A_WATER: 1, A_WATER_FLAT: 1 };
     // pontes, pilares, muros e emboques (camada "Ruas realistas"): projetam sombra
     this.matStruct = new THREE.MeshLambertMaterial({ vertexColors: true });
-    this.opts = { realRoads: false, riverBeds: false, estHeights: false, overture: false };
+    this.opts = { realRoads: false, riverBeds: false, estHeights: false, overture: false, satVeg: false };
+    // manta das copas (vegetação pela foto de satélite): facetada, cor por vértice
+    this.matCanopy = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
+    this.matCanopy.defines = { A_CANOPY: 1 };
+    this.matTrunk = new THREE.MeshLambertMaterial({ color: new THREE.Color().setRGB(0.17, 0.11, 0.07) });
+    this.trunkGeo = new THREE.CylinderGeometry(0.16, 0.24, 1, 6, 1, true).translate(0, 0.5, 0);
     this.matTree = new THREE.MeshLambertMaterial({ vertexColors: true });
     this.matTree.shadowSide = THREE.BackSide;
     this.treeGeo = makeTreeGeometry();
@@ -64,7 +69,7 @@ export class World {
   setOption(k, v) {
     if (this.opts[k] === v) return;
     this.opts = { ...this.opts, [k]: v };
-    for (const c of this.chunks.values()) if (k === 'riverBeds' || k === 'estHeights' || k === 'overture' || c.z === MAX_Z) c.stale = true; // leito dos rios muda o relevo, e a altura estimada os prédios, de todos os níveis
+    for (const c of this.chunks.values()) if (k === 'riverBeds' || k === 'estHeights' || k === 'overture' || k === 'satVeg' || c.z === MAX_Z) c.stale = true; // leito dos rios muda o relevo, e a altura estimada os prédios, de todos os níveis
   }
 
   // ------------------------------------------------------------ projeção
@@ -266,6 +271,21 @@ export class World {
       g.add(b);
       c.bld = b;
     }
+    if (msg.canopy) {
+      const cg = geo(msg.canopy);
+      cg.setAttribute('aCanH', new THREE.BufferAttribute(msg.canopy.ah, 1));
+      const cp = new THREE.Mesh(cg, this.matCanopy);
+      cp.castShadow = true; cp.receiveShadow = true;
+      g.add(cp);
+    }
+    if (msg.trunks) {
+      const t = msg.trunks, n = t.length / 5, mtx = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), p = new THREE.Vector3();
+      const im = new THREE.InstancedMesh(this.trunkGeo, this.matTrunk, n);
+      for (let i = 0; i < n; i++) { const k = i * 5; im.setMatrixAt(i, mtx.compose(p.set(t[k], t[k + 1], t[k + 2]), q, s.set(t[k + 4], t[k + 3], t[k + 4]))); }
+      im.computeBoundingSphere();
+      im.castShadow = true; im.receiveShadow = true;
+      g.add(im);
+    }
     if (msg.trees) {
       const t = msg.trees, n = t.length / 5;
       const im = new THREE.InstancedMesh(this.treeGeo, this.matTree, n);
@@ -310,8 +330,8 @@ export class World {
     }
   }
   disposeObj(o) {
-    if (o.geometry && o.geometry !== this.treeGeo && o.geometry !== this.aoGeo) o.geometry.dispose();
-    if (o.material && o.material !== this.matRoad && o.material !== this.matBld && o.material !== this.matTree && o.material !== this.matAO && o.material !== this.matStruct && o.material !== this.matWater) {
+    if (o.geometry && o.geometry !== this.treeGeo && o.geometry !== this.aoGeo && o.geometry !== this.trunkGeo) o.geometry.dispose();
+    if (o.material && o.material !== this.matRoad && o.material !== this.matBld && o.material !== this.matTree && o.material !== this.matAO && o.material !== this.matStruct && o.material !== this.matWater && o.material !== this.matCanopy && o.material !== this.matTrunk) {
       o.material.map?.dispose(); o.material.dispose();
     }
     if (o.isInstancedMesh) o.dispose();

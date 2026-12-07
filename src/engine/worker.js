@@ -18,6 +18,7 @@ import { roadModel, buildRoads } from './roads.js';
 import { estimateHeights } from './heights.js';
 import { overtureBuildings } from './overture.js';
 import { waterModel, inside, edgeDist } from './water.js';
+import { satImage, classify, groundPaint, canopyMesh, singleTrees } from './vegetation.js';
 
 const TILEJSON = 'https://tiles.openfreemap.org/planet';
 const MVT_MAX = 14;
@@ -51,6 +52,8 @@ const ROAD = {
   track: { w: 3, rank: 0, col: '#c4b597' },
   pedestrian: { w: 5, rank: 0, col: '#d8d1c3' },
 };
+// chão das áreas verdes pintado pela foto (sRGB 0-255), nos tons da paleta
+const VEG_PAL = { grass: [186, 214, 152], under: [64, 90, 52], soil: [208, 192, 156], path: [224, 217, 201] };
 const MAJOR = new Set(['motorway', 'trunk', 'primary', 'secondary']);
 const WALLS = ['#f1ece3', '#e8e1d2', '#ddd5c5', '#efe5d6', '#d9d8d4', '#e5d2be', '#cfc6b7', '#eee8de', '#e2dccf', '#d6cbb9'];
 const TOWERS = ['#cfd5dc', '#c0c9d3', '#d9dde2', '#b9c3cd', '#c9ccce', '#dcd8d0'];
@@ -724,7 +727,57 @@ async function buildChunk({ z, x, y, S, opts }) {
 
 
   // ---- árvores (parques e matas), longe de ruas, prédios e água
-  if (lod.trees) {
+  // Com "Vegetação (satélite)" ligada (z14+), a foto decide onde há copa, gramado, terra e trilha; as árvores
+  // avulsas ficam só como reserva quando a foto falha.
+  const satVeg = opts?.satVeg && z >= 14;
+  let vegDone = false;
+  if (lod.trees || satVeg) {
+    const MS = satVeg ? 512 : 256, mk = new OffscreenCanvas(MS, MS), mc = mk.getContext('2d', { willReadFrequently: true });
+    const s2 = MS / E;
+    mc.setTransform(s2, 0, 0, s2, 0, 0);
+    const mpath = (geom) => { mc.beginPath(); for (const r of geom) { mc.moveTo(r[0][0], r[0][1]); for (let i = 1; i < r.length; i++) mc.lineTo(r[i][0], r[i][1]); } };
+    const area = (name, pick) => { for (const ft of feats(name)) { if (ft.type !== 3) continue; const c = pick(ft.props); if (c) { mc.fillStyle = c; mpath(ft.geom); mc.fill(); } } };
+    area('landcover', (p) => (p.class === 'wood' ? 'rgb(255,0,0)' : p.class === 'grass' && (p.subclass === 'park' || p.subclass === 'garden') ? 'rgb(70,0,0)' : null));
+    area('park', (p) => (p.class === 'park' ? 'rgb(110,0,0)' : null));
+    area('landuse', (p) => (p.class === 'cemetery' ? 'rgb(60,0,0)' : null));
+    mc.fillStyle = mc.strokeStyle = 'rgb(0,255,0)'; mc.lineCap = 'round';
+    area('water', () => 'rgb(0,255,0)');
+    area('landuse', (p) => (p.class === 'pitch' || p.class === 'playground' || p.class === 'track' ? 'rgb(0,255,0)' : null));
+    for (const r of roadsList) { mc.lineWidth = ((r.w ?? 3) + 3) / m; mpath(r.geom); mc.stroke(); }
+    mc.beginPath();
+    for (const b of blds) { const o = b.poly.outer; mc.moveTo(o[0][0], o[0][1]); for (let i = 1; i < o.length; i++) mc.lineTo(o[i][0], o[i][1]); }
+    mc.lineWidth = 2 / m; mc.fill(); mc.stroke();
+    const img = mc.getImageData(0, 0, MS, MS).data;
+    if (satVeg) {
+      const green = new Uint8Array(MS * MS);
+      let any = 0;
+      for (let i = 0; i < MS * MS; i++) { const R = img[i * 4], G = img[i * 4 + 1]; green[i] = G > 40 || R < 30 ? 0 : R > 200 ? 2 : 1; if (green[i]) any++; }
+      if (any > MS * MS * 0.005) {
+        const sat = await satImage(z, x, y, z + 1).catch(() => null);
+        const cls = sat && sat.W === MS ? classify(sat, green) : null;
+        if (cls) {
+          const gi = groundPaint(cls, green, VEG_PAL), gc = new OffscreenCanvas(MS, MS);
+          gc.getContext('2d').putImageData(gi, 0, 0);
+          ctx.drawImage(gc, 0, 0, E, E);
+          const cm = new Mesh();
+          const tr = canopyMesh(cls, S, z >= 16 ? 3 : z === 15 ? 6 : 12, gh, (xm, zm) => green[Math.min(MS - 1, Math.floor((zm / S) * MS)) * MS + Math.min(MS - 1, Math.floor((xm / S) * MS))] === 2, cm, x * S, y * S, z >= 16);
+          result.canopy = cm.out(transfer);
+          if (result.canopy) {   // altura sobre o chão por vértice (desenho dos troncos no lado da mata)
+            const p = result.canopy.pos, ah = new Float32Array(p.length / 3);
+            for (let i = 0; i < ah.length; i++) ah[i] = p[i * 3 + 1] - gh(p[i * 3], p[i * 3 + 2]);
+            result.canopy.ah = ah; transfer.push(ah.buffer);
+          }
+          if (tr.length) { result.trunks = new Float32Array(tr); transfer.push(result.trunks.buffer); }
+          if (lod.trees) {
+            const st = singleTrees(cls, S, gh);
+            if (st.length) { result.trees = new Float32Array(st); transfer.push(result.trees.buffer); }
+          }
+          vegDone = true;
+        }
+      }
+    }
+  }
+  if (lod.trees && !vegDone) {
     const MS = 256, mk = new OffscreenCanvas(MS, MS), mc = mk.getContext('2d', { willReadFrequently: true });
     const s2 = MS / E;
     mc.setTransform(s2, 0, 0, s2, 0, 0);
