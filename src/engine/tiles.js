@@ -127,3 +127,6 @@ export function polygons(rings) {
   }
   return out;
 }
+
+/** TileJSON do OpenFreeMap (esquema OpenMapTiles): o motor e o download de região leem o mesmo. */
+export const TILEJSON = 'https://tiles.openfreemap.org/planet';

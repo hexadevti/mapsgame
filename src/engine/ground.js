@@ -7,7 +7,7 @@
 // remove saliências mais estreitas que a janela e preserva rampas e encostas,
 // seguida de um leve desfoque.
 
-const TERRARIUM_URL = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
+export const TERRARIUM_URL = 'https://s3.amazonaws.com/elevation-tiles-prod/terrarium/{z}/{x}/{y}.png';
 const SIZE = 256;
 const PAD = 16;                 // pixels emprestados dos tiles vizinhos
 const OPEN_WIDTH_M = 100;       // largura da janela da abertura

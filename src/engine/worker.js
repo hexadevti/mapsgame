@@ -11,18 +11,17 @@
 //   13/12: só relevo + chão pintado (uso do solo, água, vias principais, quadras)
 
 import earcut from 'https://unpkg.com/earcut@3.0.1/src/earcut.js';
-import { decodeTile, clipLine, polygons } from './tiles.js';
+import { decodeTile, clipLine, polygons, TILEJSON } from './tiles.js';
 import { DEM_MAX, demSampler, heightGrid, groundSampler } from './terrain.js';
 import { Mesh, occupancy } from './mesh.js';
 import { roadModel, buildRoads } from './roads.js';
 import { estimateHeights } from './heights.js';
 import { overtureBuildings } from './overture.js';
 import { waterModel, inside, edgeDist } from './water.js';
-import { satImage, classify, groundPaint, canopyMesh, singleTrees } from './vegetation.js';
+import { satImage, classify, groundPaint, canopyMesh, singleTrees, freeGround } from './vegetation.js';
 
-const TILEJSON = 'https://tiles.openfreemap.org/planet';
 const MVT_MAX = 14;
-const LAYERS = new Set(['transportation', 'building', 'water', 'waterway', 'landcover', 'landuse', 'park']);
+const LAYERS = new Set(['transportation', 'building', 'water', 'waterway', 'landcover', 'landuse', 'park', 'poi']);
 
 const LOD = {
   16: { N: 64, tex: 1024, roads: 'mesh', bld: 'full', trees: true },
@@ -324,6 +323,38 @@ async function buildChunk({ z, x, y, S, opts }) {
     if (ft.type !== 2 || !w || ft.props.brunnel === 'tunnel') continue;
     ctx.strokeStyle = COL.water; ctx.lineWidth = wU(w); path(ft.geom); ctx.stroke();
   }
+  // chão livre (camada "Chão pela foto"): onde não há prédio, via, água nem área verde, a foto de satélite diz o
+  // que há (planta ou piso); o chão ganha pisos de cor lisa e calçada cinza sob as plantas, e as plantas viram
+  // árvores e arbustos 3D (só perto). Vem antes das vias e calçadas pintadas, que ficam por cima.
+  let freeTrees = null, freeShrubs = null;
+  if (opts?.satGround && z >= 14) {
+    const sat = await satImage(z, x, y, z + 1).catch(() => null);
+    if (sat) {
+      const MS = sat.W, mk = new OffscreenCanvas(MS, MS), mc = mk.getContext('2d', { willReadFrequently: true });
+      mc.setTransform(MS / E, 0, 0, MS / E, 0, 0);
+      mc.fillStyle = '#fff'; mc.fillRect(0, 0, E, E);
+      mc.fillStyle = mc.strokeStyle = '#000'; mc.lineCap = 'round'; mc.lineJoin = 'round';
+      const mpath = (geom) => { mc.beginPath(); for (const r of geom) { mc.moveTo(r[0][0], r[0][1]); for (let i = 1; i < r.length; i++) mc.lineTo(r[i][0], r[i][1]); } };
+      const fill = (name, pick) => { for (const ft of feats(name)) if (ft.type === 3 && pick(ft.props)) { mpath(ft.geom); mc.fill(); } };
+      fill('landcover', (p) => p.class === 'wood' || p.class === 'grass' || p.class === 'wetland');
+      fill('park', () => true);
+      fill('landuse', (p) => p.class === 'pitch' || p.class === 'playground' || p.class === 'track' || p.class === 'cemetery');
+      fill('water', (p) => p.brunnel !== 'tunnel');
+      for (const ft of feats('waterway')) { const w = WW[ft.props.class]; if (ft.type === 2 && w) { mc.lineWidth = w / m; mpath(ft.geom); mc.stroke(); } }
+      for (const r of roadsList) { mc.lineWidth = ((r.rail ? 3 : r.w) + 1) / m; mpath(r.geom); mc.stroke(); }
+      mc.lineWidth = 1.5 / m;
+      for (const ft of bldF) if (ft.type === 3) { mpath(ft.geom); mc.fill(); mc.stroke(); }
+      const md = mc.getImageData(0, 0, MS, MS).data, free = new Uint8Array(MS * MS);
+      for (let i = 0; i < free.length; i++) free[i] = md[i * 4] > 127 ? 1 : 0;
+      const fg = freeGround(sat, free, S, gh, !!lod.trees);
+      if (fg) {
+        const gc = new OffscreenCanvas(fg.img.width, fg.img.width); gc.getContext('2d').putImageData(fg.img, 0, 0);
+        ctx.imageSmoothingEnabled = false; ctx.drawImage(gc, 0, 0, E, E); ctx.imageSmoothingEnabled = true;   // bordas nítidas
+        if (fg.trees.length) freeTrees = fg.trees;
+        if (fg.shrubs.length) freeShrubs = fg.shrubs;
+      }
+    }
+  }
   // quadras (prédios pintados no chão) onde não haverá prédio 3D
   if (lod.paintBld) {
     ctx.fillStyle = COL.blockPaint;
@@ -369,6 +400,49 @@ async function buildChunk({ z, x, y, S, opts }) {
   // ---- prédios
   const blds = [];
   if (lod.bld) {
+    // Prédio que nasce no chão não fica em cima de rua aberta. O OSM marca o contorno das estações de metrô
+    // (e de outras obras subterrâneas) como construção sem dizer que é subterrâneo; no tile vem sem etiqueta,
+    // então a regra é geométrica: se uma parte grande do contorno (RUA_FRAC) cai sobre o leito de ruas de carros
+    // (local ou maior, sem túnel nem viaduto, na largura nominal), aquilo não é prédio de superfície. Pega também
+    // a caixa no canteiro entre as duas pistas de uma avenida, que não cruza o eixo de nenhuma delas.
+    // Segunda prova: o contorno contém o ponto de uma estação de metrô marcada como subterrânea (layer < 0), o caso
+    // da estação sob praça, que não cruza rua. As duas só valem para construção baixa (até 12 m) que nasce no chão.
+    const RUA_FRAC = 0.3, CELL = 256, segGrid = new Map();
+    for (const r of roadsList) {
+      if (r.rail || r.st.rank < 1 || r.p.brunnel === 'bridge') continue;
+      const hw = r.w / 2 / m;
+      for (const g of r.geom) for (let k = 0; k < g.length - 1; k++) {
+        const a = g[k], b = g[k + 1];
+        const i0 = Math.floor((Math.min(a[0], b[0]) - hw) / CELL), i1 = Math.floor((Math.max(a[0], b[0]) + hw) / CELL);
+        const j0 = Math.floor((Math.min(a[1], b[1]) - hw) / CELL), j1 = Math.floor((Math.max(a[1], b[1]) + hw) / CELL);
+        if ((i1 - i0 + 1) * (j1 - j0 + 1) > 400) continue;
+        const seg = [a[0], a[1], b[0], b[1], hw];
+        for (let j = j0; j <= j1; j++) for (let i = i0; i <= i1; i++) { const kk = i * 65536 + j; let l = segGrid.get(kk); if (!l) segGrid.set(kk, (l = [])); l.push(seg); }
+      }
+    }
+    const inRing = (x, y, ring) => { let c = false; for (let i = 0, j = ring.length - 1; i < ring.length; j = i++) { const [xi, yi] = ring[i], [xj, yj] = ring[j]; if ((yi > y) !== (yj > y) && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) c = !c; } return c; };
+    const onRoad = (o) => {
+      let x0 = Infinity, x1 = -Infinity, y0 = Infinity, y1 = -Infinity;
+      for (const q of o) { if (q[0] < x0) x0 = q[0]; if (q[0] > x1) x1 = q[0]; if (q[1] < y0) y0 = q[1]; if (q[1] > y1) y1 = q[1]; }
+      const segs = new Set();
+      for (let j = Math.floor(y0 / CELL); j <= Math.floor(y1 / CELL); j++) for (let i = Math.floor(x0 / CELL); i <= Math.floor(x1 / CELL); i++) for (const sg of segGrid.get(i * 65536 + j) || []) {
+        if (Math.max(sg[0], sg[2]) + sg[4] >= x0 && Math.min(sg[0], sg[2]) - sg[4] <= x1 && Math.max(sg[1], sg[3]) + sg[4] >= y0 && Math.min(sg[1], sg[3]) - sg[4] <= y1) segs.add(sg);
+      }
+      if (!segs.size) return false;
+      const st = Math.max(1.5 / m, Math.sqrt((x1 - x0) * (y1 - y0)) / 24);
+      let inside = 0, wet = 0;
+      for (let y = y0 + st / 2; y < y1; y += st) for (let x = x0 + st / 2; x < x1; x += st) {
+        if (!inRing(x, y, o)) continue;
+        inside++;
+        for (const [ax, ay, bx, by, hw] of segs) {
+          const dx = bx - ax, dy = by - ay, t = Math.min(1, Math.max(0, ((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy || 1)));
+          if (Math.hypot(x - ax - dx * t, y - ay - dy * t) < hw) { wet++; break; }
+        }
+      }
+      return inside > 0 && wet >= RUA_FRAC * inside;
+    };
+    const subSt = feats('poi').filter((p) => p.type === 1 && p.props.subclass === 'subway' && Number(p.props.layer) < 0).map((p) => p.geom[0][0]);
+    const underground = (o) => subSt.some((q) => inRing(q[0], q[1], o)) || onRoad(o);
     const est = opts?.estHeights ? estFor(layers.building, (S * f) / (layers.building?.extent || E), px * 31 + py) : null;
     for (let fi = 0; fi < bldF.length; fi++) {
       const ft = bldF[fi];
@@ -386,6 +460,7 @@ async function buildChunk({ z, x, y, S, opts }) {
         for (let i = 1; i < o.length; i++) { cx += o[i][0]; cy += o[i][1]; }
         cx /= o.length - 1; cy /= o.length - 1;
         if (cx < 0 || cy < 0 || cx >= E || cy >= E) continue; // cada prédio fica no bloco do seu centro
+        if (mh < 3 && h <= 12 && underground(o)) continue;
         blds.push({ poly, h, mh, colour: ft.props.colour, cx, cy });
       }
     }
@@ -809,6 +884,10 @@ async function buildChunk({ z, x, y, S, opts }) {
     }
     if (out.length) { result.trees = new Float32Array(out); transfer.push(result.trees.buffer); }
   }
+
+  // plantas do chão livre (camada "Chão pela foto") somam às árvores das áreas verdes
+  if (freeTrees) { const t = result.trees ? [...result.trees, ...freeTrees] : freeTrees; result.trees = new Float32Array(t); transfer.push(result.trees.buffer); }
+  if (freeShrubs) { result.shrubs = new Float32Array(freeShrubs); transfer.push(result.shrubs.buffer); }
 
   // furo da trincheira dos túneis (o chão some ali; os muros de contenção fecham as bordas)
   if (real?.holes.length) {

@@ -10,7 +10,10 @@
 //  2. Altura: `height` (m, do chão ao topo). Sem ela, `num_floors` x 3,66 m (mesmo pé-direito do tile atual).
 //     Sem as duas, 5 m, o mesmo "não sei" do tile atual; a camada "Altura estimada" trata os dois do mesmo jeito.
 //  3. Base: `min_height` (m), ou `min_floor` x 3,66 m: o volume começa acima do chão (passarela, torre sobre pódio).
-//  4. is_underground = true não é desenhado.
+//  4. Subterrâneo não é desenhado: is_underground = true, ou `level` negativo (abaixo do nível do chão). O
+//     is_underground vem false em estações de metrô (Paulista: level -5, sem altura) e garagens (level -1, ~3 m),
+//     que viravam caixas sobre a rua. Fica só o level negativo com altura de prédio de verdade (>= 12 m): é erro
+//     de marcação numa torre que existe.
 //  5. Cor: `facade_color`, quando há.
 //  6. A versão sai no nome do arquivo e as antigas são apagadas: a atual vem do catálogo do Overture.
 //
@@ -45,6 +48,7 @@ export function adapt(layers) {
     for (const ft of ly.features) {
       const p = ft.props;
       if (ft.type !== 3 || p.is_underground) continue;                                    // regra 4
+      if (Number(p.level) < 0 && !(num(p.height) >= 12)) continue;                       // regra 4 (level)
       const mh = num(p.min_height) || num(p.min_floor) * FLOOR;                          // regra 3
       let h = num(p.height) || num(p.num_floors) * FLOOR + (num(p.num_floors) ? mh : 0); // regra 2
       if (!h) h = mh + DEFAULT_H;

@@ -51,7 +51,7 @@ export class World {
     this.matWater.defines = { A_WATER: 1, A_WATER_FLAT: 1 };
     // pontes, pilares, muros e emboques (camada "Ruas realistas"): projetam sombra
     this.matStruct = new THREE.MeshLambertMaterial({ vertexColors: true });
-    this.opts = { realRoads: false, riverBeds: false, estHeights: false, overture: false, satVeg: false };
+    this.opts = { realRoads: false, riverBeds: false, estHeights: false, overture: false, satVeg: false, satGround: false };
     // manta das copas (vegetação pela foto de satélite): facetada, cor por vértice
     this.matCanopy = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
     this.matCanopy.defines = { A_CANOPY: 1 };
@@ -60,6 +60,7 @@ export class World {
     this.matTree = new THREE.MeshLambertMaterial({ vertexColors: true });
     this.matTree.shadowSide = THREE.BackSide;
     this.treeGeo = makeTreeGeometry();
+    this.shrubGeo = makeShrubGeometry();
     // sombra de contato no pé das árvores (escurece o chão por multiplicação; só nos blocos perto)
     this.aoGeo = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
     this.matAO = makeContactMaterial();
@@ -69,7 +70,7 @@ export class World {
   setOption(k, v) {
     if (this.opts[k] === v) return;
     this.opts = { ...this.opts, [k]: v };
-    for (const c of this.chunks.values()) if (k === 'riverBeds' || k === 'estHeights' || k === 'overture' || k === 'satVeg' || c.z === MAX_Z) c.stale = true; // leito dos rios muda o relevo, e a altura estimada os prédios, de todos os níveis
+    for (const c of this.chunks.values()) if (k === 'riverBeds' || k === 'estHeights' || k === 'overture' || k === 'satVeg' || k === 'satGround' || c.z === MAX_Z) c.stale = true; // leito dos rios muda o relevo, e a altura estimada os prédios, de todos os níveis
   }
 
   // ------------------------------------------------------------ projeção
@@ -124,10 +125,19 @@ export class World {
   }
 
   // ------------------------------------------------------------ quadtree
-  update(cam, groundY) {
+  update(cam, groundY, heading = null) {
     if (this.K == null) return;
     const now = performance.now();
     const cx = cam.x, cz = cam.z, hy = Math.max(0, cam.y - groundY);
+    // ordem de carga: do ponto de vista para fora. Prioridade = distância, com peso maior para o que fica
+    // atrás da câmera (até 1,8× bem atrás), para a frente da vista encher primeiro.
+    const fx = heading == null ? 0 : Math.sin(heading * Math.PI / 180), fz = heading == null ? 0 : -Math.cos(heading * Math.PI / 180);
+    const prio = (b, dist) => {
+      const ox = b.x0 + b.S / 2 - cx, oz = b.z0 + b.S / 2 - cz, l = Math.hypot(ox, oz);
+      if (l < b.S * 0.75) return dist; // bloco em volta da câmera
+      return dist * (1 + 0.4 * (1 - (ox * fx + oz * fz) / l));
+    };
+    this.camXZ = [cx, cz, prio];
     const wantLeaves = [];
     const touched = new Set();
     const self = this;
@@ -146,7 +156,7 @@ export class World {
         if (c?.state === 'ready') return { list: [c], complete: true };
         return { list: parts.flatMap((p) => p.list), complete: false };
       }
-      wantLeaves.push({ z, x, y, k, dist });
+      wantLeaves.push({ z, x, y, k, dist, pri: prio(b, dist) });
       if (c?.state === 'ready') return { list: [c], complete: true };
       // afastando: os 4 filhos ainda prontos cobrem enquanto este carrega
       const kids = [[2 * x, 2 * y], [2 * x + 1, 2 * y], [2 * x, 2 * y + 1], [2 * x + 1, 2 * y + 1]].map(([a, bb]) => self.chunks.get(key(z + 1, a, bb)));
@@ -179,12 +189,17 @@ export class World {
       const c = this.chunks.get(l.k);
       return !c || (c.state === 'failed' && now > c.retryAt) || (c.stale && c.state === 'ready' && !c.loading);
     });
-    missing.sort((a, b) => a.dist - b.dist);
+    missing.sort((a, b) => a.pri - b.pri);
     this.missing = missing.length;
     this.nearMissing = wantLeaves.filter((l) => l.z >= 15 && this.chunks.get(l.k)?.state !== 'ready').length;
-    for (const l of missing) {
-      const w = this.workerFor(l.z, l.x, l.y);
-      if (w.busy >= 2) continue;
+    // só a frente da fila: um bloco longe não pula na frente de um perto. Se o worker preferido (o que já tem
+    // o tile vetorial decodificado) estiver ocupado, o bloco perto vai para outro worker livre.
+    const ahead = this.workers.length * 2;
+    for (let i = 0; i < missing.length && i < ahead; i++) {
+      const l = missing[i];
+      let w = this.workerFor(l.z, l.x, l.y);
+      if (w.busy >= 2) w = this.workers.reduce((m, o) => (o.busy < m.busy ? o : m));
+      if (w.busy >= 2) break; // todos ocupados
       this.request(l, w);
     }
 
@@ -212,6 +227,11 @@ export class World {
   // transforma respostas em malhas, com limite de tempo por quadro
   pump() {
     const t0 = performance.now();
+    if (this.arrived.length > 1 && this.camXZ) { // monta primeiro o que está mais perto da vista
+      const [cx, cz, prio] = this.camXZ;
+      const p = (c) => { const b = c.box; return prio(b, Math.hypot(Math.max(b.x0 - cx, 0, cx - b.x0 - b.S), Math.max(b.z0 - cz, 0, cz - b.z0 - b.S))); };
+      this.arrived.sort((a, b) => p(a.c) - p(b.c));
+    }
     while (this.arrived.length && performance.now() - t0 < BUILD_BUDGET_MS) {
       const { c, msg } = this.arrived.shift();
       if (c.gen !== this.generation || this.chunks.get(c.key) !== c) { msg.tex?.close?.(); continue; }
@@ -314,6 +334,22 @@ export class World {
         g.add(ao);
       }
     }
+    if (msg.shrubs) {   // plantas baixas do chão livre (camada "Chão pela foto")
+      const t = msg.shrubs, n = t.length / 5;
+      const im = new THREE.InstancedMesh(this.shrubGeo, this.matTree, n);
+      const mtx = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), p = new THREE.Vector3(), col = new THREE.Color();
+      const up = new THREE.Vector3(0, 1, 0);
+      for (let i = 0; i < n; i++) {
+        const k = i * 5, sc = t[k + 3], v = t[k + 4];
+        q.setFromAxisAngle(up, v * Math.PI * 2);
+        p.set(t[k], t[k + 1], t[k + 2]); s.set(sc * (0.9 + 0.3 * v), sc * (0.7 + 0.5 * v), sc);
+        im.setMatrixAt(i, mtx.compose(p, q, s));
+        im.setColorAt(i, col.setRGB(0.85 + v * 0.3, 0.92 + (1 - v) * 0.15, 0.8 + v * 0.15));
+      }
+      im.computeBoundingSphere();
+      im.castShadow = true; im.receiveShadow = true;
+      g.add(im);
+    }
     if (!g.parent) this.root.add(g);
     c.state = 'ready';
     this.stats.built++;
@@ -330,7 +366,7 @@ export class World {
     }
   }
   disposeObj(o) {
-    if (o.geometry && o.geometry !== this.treeGeo && o.geometry !== this.aoGeo && o.geometry !== this.trunkGeo) o.geometry.dispose();
+    if (o.geometry && o.geometry !== this.treeGeo && o.geometry !== this.shrubGeo && o.geometry !== this.aoGeo && o.geometry !== this.trunkGeo) o.geometry.dispose();
     if (o.material && o.material !== this.matRoad && o.material !== this.matBld && o.material !== this.matTree && o.material !== this.matAO && o.material !== this.matStruct && o.material !== this.matWater && o.material !== this.matCanopy && o.material !== this.matTrunk) {
       o.material.map?.dispose(); o.material.dispose();
     }
@@ -393,13 +429,26 @@ function makeContactMaterial() {
 }
 
 // árvore low-poly: tronco de 5 lados + copa icosaedro (faces chapadas), cores no vértice
+/** Arbusto: bola facetada achatada, ~1,6 m de largura e ~1 m de altura na escala 1, apoiada no chão. */
+function makeShrubGeometry() {
+  const a = new THREE.IcosahedronGeometry(0.8, 0).toNonIndexed();
+  a.scale(1, 0.62, 1); a.translate(0, 0.42, 0);
+  const b = new THREE.IcosahedronGeometry(0.5, 0).toNonIndexed();
+  b.translate(0.45, 0.35, 0.2);
+  return coloredGeometry([[a, [0.24, 0.4, 0.15]], [b, [0.28, 0.44, 0.17]]]);
+}
+
 function makeTreeGeometry() {
   const trunk = new THREE.CylinderGeometry(0.22, 0.32, 2.6, 5, 1).toNonIndexed();
   trunk.translate(0, 1.3, 0);
   const crown = new THREE.IcosahedronGeometry(2.4, 0);
   crown.scale(1, 1.2, 1);
   crown.translate(0, 4.6, 0);
-  const parts = [[trunk, [0.32, 0.22, 0.14]], [crown, [0.2, 0.36, 0.13]]];
+  return coloredGeometry([[trunk, [0.32, 0.22, 0.14]], [crown, [0.2, 0.36, 0.13]]]);
+}
+
+/** Junta partes (geometria, cor) numa só geometria com cor por vértice. */
+function coloredGeometry(parts) {
   let total = 0;
   for (const [g] of parts) total += g.attributes.position.count;
   const pos = new Float32Array(total * 3), nrm = new Float32Array(total * 3), col = new Float32Array(total * 3);

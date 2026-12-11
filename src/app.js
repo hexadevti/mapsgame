@@ -6,10 +6,10 @@ import * as THREE from 'three';
 import { CITIES } from './cities.js';
 import { World } from './engine/world.js';
 import { atmo, makeSkyMaterial, skyLayer, fogLayer, cloudShadowLayer, reflectLayer, windowsLayer } from './layers/atmosphere.js';
-import { rainLayer, rainFx } from './layers/rain.js';
+import { rainFx } from './layers/rain.js'; // chuva fora da lista de camadas por ora: só dia de sol
 import { toneLayer, vignetteLayer, flareLayer } from './layers/camera-fx.js';
 import { LayerManager } from './layers/manager.js';
-import { roadsLayer, riverBedLayer, vegLayer } from './layers/roads.js';
+import { roadsLayer, riverBedLayer, vegLayer, satGroundLayer } from './layers/roads.js';
 import { heightsLayer, overtureLayer } from './layers/buildings.js';
 
 const $ = (id) => document.getElementById(id);
@@ -369,7 +369,7 @@ function setTimePlay(on) {
 // ao longo do dia (e de um dia para o outro quando o tempo passa sozinho), com cúmulos crescendo à tarde.
 // As nuvens andam com o vento no tempo real e também com a hora do dia (arrastar a hora = time-lapse).
 // ?clouds=0..1 fixa a quantidade.
-const wx = { seed: 0, dir: 0, speed: 10, day: 0, realT: 0, fixed: null };
+const wx = { seed: 0, dir: 0, speed: 10, day: 0, realT: 0, fixed: 0.2 }; // dia de sol: poucas nuvens fixas (?clouds=0..1 muda)
 { const c = parseFloat(new URLSearchParams(location.search).get('clouds')); if (c >= 0 && c <= 1) wx.fixed = c; }
 function rollWeather() {
   wx.seed = Math.random() * 1000; wx.dir = Math.random() * 2 * Math.PI; wx.speed = 4 + Math.random() * 12; wx.day = 0;
@@ -405,7 +405,7 @@ const layersPanel = $('layers-panel');
 const layers = new LayerManager({
   THREE, scene, renderer, camera, world, sky, sun, hemi, keys, cam, sunDir: SUN_DIR, lightDir: LIGHT_DIR,
   active: () => state === 'exploring',
-}, layersPanel).add(roadsLayer, riverBedLayer, vegLayer, heightsLayer, overtureLayer, skyLayer, fogLayer, cloudShadowLayer, reflectLayer, windowsLayer, rainLayer, toneLayer, vignetteLayer, flareLayer);
+}, layersPanel).add(roadsLayer, riverBedLayer, vegLayer, satGroundLayer, heightsLayer, overtureLayer, skyLayer, fogLayer, cloudShadowLayer, reflectLayer, windowsLayer, toneLayer, vignetteLayer, flareLayer);
 const toggleLayers = () => layersPanel.classList.toggle('hidden');
 $('layers-btn').addEventListener('click', (e) => { e.currentTarget.blur(); toggleLayers(); });
 window.addEventListener('keydown', (e) => {
@@ -427,7 +427,7 @@ renderer.setAnimationLoop(() => {
   }
   const g = groundAt(cam.pos.x, cam.pos.z);
   if (world.heightAt(cam.pos.x, cam.pos.z) != null) lastGround = g;
-  world.update(cam.pos, g);
+  world.update(cam.pos, g, cam.heading);
   world.pump();
   applyCamera();
   updateSunAndView(g);

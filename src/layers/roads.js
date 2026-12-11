@@ -27,3 +27,13 @@ export const vegLayer = {
   enable: ({ world }) => world.setOption('satVeg', true),
   disable: ({ world }) => world.setOption('satVeg', false),
 };
+
+// Camada "Chão pela foto": no chão livre (sem prédio, via, água nem área verde: quintais, pátios, calçadões,
+// terrenos) a foto de satélite só é lida, nunca estampada. Verde de planta vira árvores e arbustos 3D sobre
+// calçada cinza; as outras cores viram pisos de cor lisa (concreto, cerâmica, pedra, terra). Refaz z14+.
+export const satGroundLayer = {
+  id: 'satground', group: 'Mundo', name: 'Chão pela foto',
+  desc: 'espaços livres entre prédios e ruas: plantas 3D e pisos nas cores lidas da foto de satélite',
+  enable: ({ world }) => world.setOption('satGround', true),
+  disable: ({ world }) => world.setOption('satGround', false),
+};
