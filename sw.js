@@ -1,4 +1,4 @@
-// Cache de rede permanente: tudo o que vem de fora (tiles, pmtiles, relevo, satélite, LiDAR, bibliotecas)
+// Cache de rede permanente: tudo o que vem de fora (tiles, pmtiles, relevo, satélite, bibliotecas)
 // é baixado uma vez e depois servido daqui, inclusive sem internet. O código do próprio app (mesma origem)
 // não passa pela cache, para que editar o código continue funcionando sem limpar nada.
 //

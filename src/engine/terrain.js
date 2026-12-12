@@ -1,5 +1,6 @@
 // Relevo dos blocos: amostragem do relevo suavizado (ground.js) e altura na malha do chão.
 // Fica fora do worker para o validador (tools/validate) usar exatamente as mesmas contas.
+import { softFail } from './chunkstore.js';
 import { groundTile } from './ground.js';
 
 export const DEM_MAX = 14;
@@ -13,7 +14,7 @@ export async function demSampler(dz, gx0, gy0, gx1, gy1) {
   for (let ty = ty0; ty <= ty1; ty++) {
     for (let tx = tx0; tx <= tx1; tx++) {
       const wx = ((tx % n) + n) % n;
-      jobs.push(groundTile(dz, wx, ty).catch(() => null).then((t) => tiles.set(`${tx}/${ty}`, t)));
+      jobs.push(groundTile(dz, wx, ty).catch(softFail(null)).then((t) => tiles.set(`${tx}/${ty}`, t)));
     }
   }
   await Promise.all(jobs);

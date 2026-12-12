@@ -10,7 +10,7 @@ const C = 40075016.686;
 const DEG = Math.PI / 180;
 const MIN_Z = 12, MAX_Z = 16;
 const SPLIT = 1.25;          // divide o tile quando a câmera está a menos de SPLIT × (tamanho) dele
-const MAX_CACHED = 150;      // blocos guardados (visíveis ou não) antes de descartar os mais antigos
+const MAX_CACHED = 80;       // blocos guardados (visíveis ou não) antes de descartar os mais antigos
 const BUILD_BUDGET_MS = 6;   // tempo por quadro para transformar blocos recebidos em malhas
 
 const key = (z, x, y) => `${z}/${x}/${y}`;
@@ -25,7 +25,7 @@ export class World {
     this.reqId = 0;
     this.pending = new Map();    // id -> { resolve, reject } (consultas de altura)
     this.generation = 0;
-    this.stats = { requested: 0, built: 0, failed: 0 };
+    this.stats = { requested: 0, built: 0, failed: 0, disk: 0 };
     this.changed = false;        // conjunto visível mudou (para refazer sombra)
 
     const n = Math.max(2, Math.min(4, (navigator.hardwareConcurrency || 4) - 2));
@@ -51,7 +51,8 @@ export class World {
     this.matWater.defines = { A_WATER: 1, A_WATER_FLAT: 1 };
     // pontes, pilares, muros e emboques (camada "Ruas realistas"): projetam sombra
     this.matStruct = new THREE.MeshLambertMaterial({ vertexColors: true });
-    this.opts = { realRoads: false, riverBeds: false, estHeights: false, overture: false, satVeg: false, satGround: false };
+    this.opts = { realRoads: false, riverBeds: false, estHeights: false, overture: false, satVeg: false, satGround: false, life: false,
+      disk: typeof location === 'undefined' || !new URLSearchParams(location.search).has('nodisk') }; // blocos montados em disco (?nodisk desliga)
     // manta das copas (vegetação pela foto de satélite): facetada, cor por vértice
     this.matCanopy = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
     this.matCanopy.defines = { A_CANOPY: 1 };
@@ -92,10 +93,11 @@ export class World {
   }
 
   // ------------------------------------------------------------ workers
-  workerFor(z, x, y) {
-    // irmãos do mesmo tile vetorial z14 vão para o mesmo worker (aproveita o tile já decodificado)
-    const s = Math.max(0, z - 14), h = ((x >> s) * 73856093) ^ ((y >> s) * 19349663);
-    return this.workers[Math.abs(h) % this.workers.length];
+  workerFor(z, x, y, alt = 0) {
+    // irmãos do mesmo tile vetorial z14 vão para o mesmo worker: o modelo de ruas do tile (~150 MB) é montado
+    // e guardado num worker só. Em grade (x + 2y): tiles vizinhos caem em workers diferentes.
+    const s = Math.max(0, z - 14);
+    return this.workers[((x >> s) + 2 * (y >> s) + alt) % this.workers.length];
   }
   onMessage(msg) {
     if (msg.type === 'height') {
@@ -108,6 +110,7 @@ export class World {
     this.byId.delete(msg.id);
     c.worker.busy--;
     c.loading = false;
+    if (msg.disk) this.stats.disk++;
     if (!msg.ok) {
       console.warn('[bloco]', c.key, msg.error);
       if (c.state === 'ready') return; // refazendo: fica o que já estava
@@ -198,8 +201,8 @@ export class World {
     for (let i = 0; i < missing.length && i < ahead; i++) {
       const l = missing[i];
       let w = this.workerFor(l.z, l.x, l.y);
-      if (w.busy >= 2) w = this.workers.reduce((m, o) => (o.busy < m.busy ? o : m));
-      if (w.busy >= 2) break; // todos ocupados
+      if (w.busy >= 2) w = this.workerFor(l.z, l.x, l.y, 1); // um único reserva: o modelo de ruas não se espalha por todos
+      if (w.busy >= 2) continue;
       this.request(l, w);
     }
 
@@ -268,6 +271,7 @@ export class World {
     ground.userData.ground = true;
     g.add(ground);
     c.N = msg.N; c.S = msg.S; c.heights = msg.ground.pos;
+    c.net = msg.net || null; // camada "Vida" (life/life.js)
     c.ground = ground;
     if (msg.roads) {
       const r = new THREE.Mesh(geo(msg.roads), this.matRoad);

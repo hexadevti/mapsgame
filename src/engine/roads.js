@@ -119,7 +119,7 @@ export function roadModel(key, getTiles, mRaw, makeG) {
     });
     p.catch(() => models.delete(key));
     models.set(key, p);
-    while (models.size > 4) models.delete(models.keys().next().value);
+    while (models.size > 2) models.delete(models.keys().next().value);
   }
   return p;
 }
@@ -2777,7 +2777,23 @@ export function buildRoads(model, env, rm, sm) {
       }
     }
   }
-  return { holes, paint, blocks };
+  return { holes, paint, blocks, net: env.net ? packNet(preps) : null };
+}
+
+// Camada "Vida" (life/life.js): os eixos das vias deste bloco, em metros do bloco, com a cota final da pista.
+// Por pedaço: [n, classe, faixas, largura da faixa, largura, mão (1/-1/0), obra (0 chão, 1 ponte, 2 túnel), alça],
+// depois n × [x, y, z].
+const NET_CLS = ['motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'minor', 'busway', 'service', 'track', 'pedestrian'];
+function packNet(preps) {
+  const out = [];
+  for (const pr of preps) {
+    const ln = pr.ln, c = NET_CLS.indexOf(ln.key);
+    if (c < 0 || ln.st.rail) continue;
+    const ow = ln.p.oneway === 1 || ln.p.oneway === -1 ? ln.p.oneway : 0;
+    out.push(pr.n, c, ln.lanes || 1, ln.lw || ln.w, ln.w, ow, ln.kind === 'bridge' ? 1 : ln.kind === 'tunnel' ? 2 : 0, ln.p.ramp ? 1 : 0);
+    for (let k = 0; k < pr.n; k++) out.push(pr.X[k], pr.HS[k], pr.Z[k]);
+  }
+  return new Float32Array(out);
 }
 
 // trechos pintados de [s0,s1]: tracejado por comprimento global (o corte nos cruzamentos vem do pavimento, P1)

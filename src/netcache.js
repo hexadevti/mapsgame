@@ -4,6 +4,7 @@
 // Arquivo .mgcache: "MGCACHE1" | uint32 LE (tamanho do índice) | índice JSON | corpos concatenados.
 // Índice: { v: 1, created, entries: [[url, status, contentType, bytes], ...] }, na mesma ordem dos corpos.
 
+import { clearChunks } from './engine/chunkstore.js';
 import { REGIONS, around, plan, AVG_BYTES } from './engine/region.js';
 
 const CACHE = 'mg-net-v1';
@@ -84,7 +85,7 @@ export async function importCache(file, progress = () => {}) {
   return { count: entries.length, bytes: file.size };
 }
 
-export const clearCache = () => caches.delete(CACHE);
+export const clearCache = () => Promise.all([caches.delete(CACHE), clearChunks()]); // rede + blocos montados
 
 // ---------------------------------------------------------------- painel no Menu
 const panel = document.querySelector('#menu .panel');
@@ -92,7 +93,7 @@ if (panel && 'caches' in window) {
   const box = document.createElement('details');
   box.className = 'help';
   box.innerHTML = `<summary>💾 Cache offline</summary>
-    <p class="sub" style="margin:8px 0">Tudo o que é baixado (mapa, prédios, relevo, satélite, LiDAR) fica guardado neste navegador e
+    <p class="sub" style="margin:8px 0">Tudo o que é baixado (mapa, prédios, relevo, satélite) fica guardado neste navegador e
     não é baixado de novo. Exporte para um arquivo para levar a outra máquina ou guardar.</p>
     <p id="nc-stats" style="margin:6px 0">…</p>
     <div id="nc-row" style="display:flex;gap:8px;flex-wrap:wrap">

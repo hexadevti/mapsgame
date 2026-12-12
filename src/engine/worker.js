@@ -18,6 +18,7 @@ import { roadModel, buildRoads } from './roads.js';
 import { estimateHeights } from './heights.js';
 import { overtureBuildings } from './overture.js';
 import { waterModel, inside, edgeDist } from './water.js';
+import { soft, softFail, chunkKey, loadChunk, saveChunk } from './chunkstore.js';
 import { satImage, classify, groundPaint, canopyMesh, singleTrees, freeGround } from './vegetation.js';
 
 const MVT_MAX = 14;
@@ -172,14 +173,14 @@ function sinkUnderWater(H, N, water, f, ox, oy) {
 
 // ---------------------------------------------------------------- malhas
 // ---------------------------------------------------------------- montagem de um bloco
-async function buildChunk({ z, x, y, S, opts }) {
+async function buildChunk({ z, x, y, S, opts }, disk = false) {
   const lod = LOD[Math.min(16, Math.max(12, z))];
   const N = lod.N, d = S / N;
   const mz = Math.min(z, MVT_MAX), f = 2 ** (z - mz);
   const px = x >> (z - mz), py = y >> (z - mz);
   // camada "Prédios Overture": troca só a camada de prédios; se o Overture falhar, ficam os do tile
-  const ovP = opts?.overture && lod.bld ? overtureBuildings(mz, px, py).catch(() => null) : null;
-  const [H, base, ov] = await Promise.all([heightGrid(z, x, y, N), mvt(mz, px, py).catch(() => ({})), ovP]);
+  const ovP = opts?.overture && lod.bld ? overtureBuildings(mz, px, py).catch(softFail(null)) : null;
+  const [H, base, ov] = await Promise.all([heightGrid(z, x, y, N), mvt(mz, px, py).catch(softFail({})), ovP]);
   const layers = ov ? { ...base, building: ov } : base;
   const E = 4096;
   // unidades do tile vetorial -> unidades do bloco [0, E]
@@ -217,7 +218,7 @@ async function buildChunk({ z, x, y, S, opts }) {
       for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
         const ty = py + dy;
         if (ty < 0 || ty >= n) continue;
-        jobs.push((dx || dy ? mvt(mz, (((px + dx) % n) + n) % n, ty).catch(() => ({})) : Promise.resolve(layers)).then((l) => ({ dx, dy, layers: l })));
+        jobs.push((dx || dy ? mvt(mz, (((px + dx) % n) + n) % n, ty).catch(softFail({})) : Promise.resolve(layers)).then((l) => ({ dx, dy, layers: l })));
       }
       return Promise.all(jobs);
     };
@@ -270,7 +271,7 @@ async function buildChunk({ z, x, y, S, opts }) {
     rmReal = new Mesh(true); smReal = new Mesh(true);
     // área ocupada (prédio ou água): ali o aterro não cabe e a via elevada fica com muro de arrimo
     const occT = occupancy([...bldF, ...feats('water')], E / 8);
-    real = buildRoads(model, { toChunk, E, m, gh, gh0, gn, L, occ: (xm, zm) => occT(xm / m, zm / m) }, rmReal, smReal);
+    real = buildRoads(model, { toChunk, E, m, gh, gh0, gn, L, net: !!opts?.life, occ: (xm, zm) => occT(xm / m, zm / m) }, rmReal, smReal);
     // F1 (validação de fluxo): estrutura dentro do gabarito de uma pista é erro de projeto; avisa onde
     if (real.blocks.length) {
       console.warn(`[ruas] fluxo: ${real.blocks.length} bloqueio(s) no bloco ${z}/${x}/${y}`);
@@ -285,7 +286,7 @@ async function buildChunk({ z, x, y, S, opts }) {
   // ---- textura do chão
   const T = lod.tex;
   const cv = new OffscreenCanvas(T, T);
-  const ctx = cv.getContext('2d');
+  const ctx = cv.getContext('2d', { willReadFrequently: disk }); // vai para o disco: canvas em memória, leitura dos pixels sem custo
   const sc = T / E; // px por unidade do bloco
   ctx.setTransform(sc, 0, 0, sc, 0, 0);
   const minW = 1 / sc;
@@ -328,7 +329,7 @@ async function buildChunk({ z, x, y, S, opts }) {
   // árvores e arbustos 3D (só perto). Vem antes das vias e calçadas pintadas, que ficam por cima.
   let freeTrees = null, freeShrubs = null;
   if (opts?.satGround && z >= 14) {
-    const sat = await satImage(z, x, y, z + 1).catch(() => null);
+    const sat = await satImage(z, x, y, z + 1).catch(softFail(null));
     if (sat) {
       const MS = sat.W, mk = new OffscreenCanvas(MS, MS), mc = mk.getContext('2d', { willReadFrequently: true });
       mc.setTransform(MS / E, 0, 0, MS / E, 0, 0);
@@ -828,7 +829,7 @@ async function buildChunk({ z, x, y, S, opts }) {
       let any = 0;
       for (let i = 0; i < MS * MS; i++) { const R = img[i * 4], G = img[i * 4 + 1]; green[i] = G > 40 || R < 30 ? 0 : R > 200 ? 2 : 1; if (green[i]) any++; }
       if (any > MS * MS * 0.005) {
-        const sat = await satImage(z, x, y, z + 1).catch(() => null);
+        const sat = await satImage(z, x, y, z + 1).catch(softFail(null));
         const cls = sat && sat.W === MS ? classify(sat, green) : null;
         if (cls) {
           const gi = groundPaint(cls, green, VEG_PAL), gc = new OffscreenCanvas(MS, MS);
@@ -901,9 +902,12 @@ async function buildChunk({ z, x, y, S, opts }) {
     ctx.restore();
     result.holes = true;
   }
+  if (real?.net) { result.net = real.net; transfer.push(result.net.buffer); } // camada "Vida": eixos das vias
+  let texBlob = null; // pixels da textura do chão, para guardar o bloco em disco (crus: codificar PNG leva ~1 s)
+  if (disk) try { texBlob = ctx.getImageData(0, 0, cv.width, cv.height); } catch { /* sem leitura: não guarda */ }
   result.tex = cv.transferToImageBitmap();
   transfer.push(result.tex);
-  return { result, transfer };
+  return { result, transfer, texBlob };
 }
 
 async function heightAt(lng, lat) {
@@ -918,7 +922,11 @@ self.onmessage = async (e) => {
   const msg = e.data;
   try {
     if (msg.type === 'chunk') {
-      const { result, transfer } = await buildChunk(msg);
+      // bloco já montado antes (mesmo código, mesmas opções) volta do disco
+      const key = msg.opts?.disk === false ? null : await chunkKey(import.meta.url, msg), hit = key && await loadChunk(key);
+      if (hit) { self.postMessage({ type: 'chunk', id: msg.id, ok: true, disk: true, ...hit.result }, hit.transfer); return; }
+      const s0 = soft.n, { result, transfer, texBlob } = await buildChunk(msg, !!key);
+      if (key && texBlob && soft.n === s0) await saveChunk(key, result, texBlob); // montado com dado faltando não é guardado
       self.postMessage({ type: 'chunk', id: msg.id, ok: true, ...result }, transfer);
     } else if (msg.type === 'height') {
       self.postMessage({ type: 'height', id: msg.id, ok: true, h: await heightAt(msg.lng, msg.lat) });

@@ -9,6 +9,7 @@
 // "manta" 3D baixa-poli na altura das árvores, com calombos do tamanho de copas e cor tirada da foto. Não é
 // árvore por árvore: é o aspecto do maciço de vegetação.
 
+import { softFail } from './chunkstore.js';
 export const SAT_URL = (z, x, y) => `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${x}`;
 const tiles = new Map();
 
@@ -16,7 +17,7 @@ function satTile(z, x, y) {
   const k = `${z}/${x}/${y}`;
   let p = tiles.get(k);
   if (!p) {
-    p = fetch(SAT_URL(z, x, y)).then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? createImageBitmap(b) : null)).catch(() => null);
+    p = fetch(SAT_URL(z, x, y)).then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? createImageBitmap(b) : null)).catch(softFail(null));
     tiles.set(k, p);
     if (tiles.size > 96) { const old = tiles.keys().next().value; tiles.get(old).then((b) => b?.close?.()); tiles.delete(old); }
   }
