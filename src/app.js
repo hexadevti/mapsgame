@@ -9,9 +9,9 @@ import { atmo, makeSkyMaterial, skyLayer, fogLayer, cloudShadowLayer, reflectLay
 import { rainFx } from './layers/rain.js'; // chuva fora da lista de camadas por ora: só dia de sol
 import { toneLayer, vignetteLayer, flareLayer } from './layers/camera-fx.js';
 import { LayerManager } from './layers/manager.js';
-import { roadsLayer, riverBedLayer, vegLayer, satGroundLayer } from './layers/roads.js';
+import { roadsLayer, roadMapLayer, trafficDebugLayer, roadTypeLayers, riverBedLayer, vegLayer, satGroundLayer } from './layers/roads.js';
 import { heightsLayer, overtureLayer } from './layers/buildings.js';
-import { lifeLayers } from './life/life.js';
+import { lifeLayers, trafficSelectedPose, trafficDebugHide, trafficFollow } from './life/life.js';
 import { initTrafficPanel } from './life/traffic-panel.js';
 
 const $ = (id) => document.getElementById(id);
@@ -407,16 +407,60 @@ const layersPanel = $('layers-panel');
 const layers = new LayerManager({
   THREE, scene, renderer, camera, world, sky, sun, hemi, keys, cam, sunDir: SUN_DIR, lightDir: LIGHT_DIR,
   active: () => state === 'exploring', hour: () => timeH,
-}, layersPanel).add(roadsLayer, riverBedLayer, vegLayer, satGroundLayer, heightsLayer, overtureLayer, skyLayer, fogLayer, cloudShadowLayer, reflectLayer, windowsLayer, toneLayer, vignetteLayer, flareLayer, ...lifeLayers);
+}, layersPanel).add(roadsLayer, ...roadTypeLayers, roadMapLayer, riverBedLayer, vegLayer, satGroundLayer, heightsLayer, overtureLayer, skyLayer, fogLayer, cloudShadowLayer, reflectLayer, windowsLayer, toneLayer, vignetteLayer, flareLayer, ...lifeLayers, trafficDebugLayer);
 const toggleLayers = () => layersPanel.classList.toggle('hidden');
-const trafficPanel = initTrafficPanel($('traffic-panel'));
+const trafficPanel = initTrafficPanel($('traffic-panel'), [roadMapLayer, trafficDebugLayer].map((l) => ({ ...l, get: () => layers.on.has(l.id), set: (on) => layers.set(l.id, on) })));
 $('layers-btn').addEventListener('click', (e) => { e.currentTarget.blur(); toggleLayers(); });
 $('traffic-btn').addEventListener('click', (e) => { e.currentTarget.blur(); trafficPanel.toggle(); });
 window.addEventListener('keydown', (e) => {
   if (state !== 'exploring' || e.target instanceof HTMLInputElement || e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.code === 'KeyL') toggleLayers();
   else if (e.code === 'KeyT') trafficPanel.toggle();
+  else if (e.code === 'KeyF') toggleVcam('follow');
+  else if (e.code === 'KeyC') toggleVcam('ride');
 });
+
+// ---------------------------------------------------------------- câmera presa a um veículo
+// Clique num veículo e: F segue (câmera atrás, em órbita: botão direito gira, roda aproxima), C vai para dentro
+// dele (botão direito olha em volta). A mesma tecla, Esc, uma tecla de movimento ou perder o veículo solta.
+let vcam = null, vehHintKey = '';
+const vehHint = $('veh-hint');
+const VEH_EYE = { cars: [1.22, 0.04], motos: [1.45, -0.1], bus: [2.25, 0.38], trucks: [2.45, 0.34] }; // altura do olho e avanço (× comprimento)
+function stopVcam(back) { if (!vcam) return; if (back) { const b = vcam.back; cam.pos.copy(b.pos); cam.heading = b.h; cam.pitch = b.p; } vcam = null; camVel.set(0, 0, 0); camZoom.set(0, 0, 0); cam.pitch = Math.max(CAM_MIN_PITCH, Math.min(CAM_MAX_PITCH, cam.pitch)); }
+function toggleVcam(mode) {
+  if (vcam?.mode === mode) { stopVcam(); return; }
+  const p = trafficSelectedPose(); if (!p) return;
+  vcam = { mode, yaw: 0, pitch: mode === 'follow' ? -16 : -2, dist: vcam?.dist || Math.max(11, p.L * 2.6), h: 180 - p.yaw / DEG, lh: null, lp: 0, back: vcam?.back || { pos: cam.pos.clone(), h: cam.heading, p: cam.pitch } }; // back: a visão de antes, para o Esc
+}
+function updateVcam(dt) {
+  const p = trafficSelectedPose(), v = vcam;
+  if (!p) { stopVcam(); return false; }
+  for (const c of MOVE_KEYS) if (keys.has(c) && !c.startsWith('Shift')) { stopVcam(); return false; }
+  if (v.lh != null) { v.yaw += ((cam.heading - v.lh + 540) % 360) - 180; v.pitch = Math.max(-80, Math.min(40, v.pitch + cam.pitch - v.lp)); } // o que o botão direito girou desde o último quadro
+  let dh = 180 - p.yaw / DEG - v.h; dh -= Math.round(dh / 360) * 360; v.h += dh * (1 - Math.exp(-dt * (v.mode === 'ride' ? 14 : 4)));
+  const ride = v.mode === 'ride', heading = (((v.h + v.yaw) % 360) + 360) % 360, pitch = v.pitch + (ride ? Math.atan(p.g) / DEG * Math.cos(v.yaw * DEG) : 0);
+  const { f } = axes(heading, pitch);
+  if (ride) {
+    const [eye, adv] = VEH_EYE[p.kind] || VEH_EYE.cars, d = adv * p.L;
+    cam.pos.set(p.x + Math.sin(p.yaw) * d, p.y + eye, p.z + Math.cos(p.yaw) * d);
+  } else {
+    v.dist = Math.max(4, Math.min(300, v.dist - camZoom.dot(f)));
+    cam.pos.set(p.x, p.y + 1.3, p.z).addScaledVector(f, -v.dist);
+    const g = groundAt(cam.pos.x, cam.pos.z); if (cam.pos.y < g + 0.6) cam.pos.y = g + 0.6;
+  }
+  camZoom.set(0, 0, 0); camVel.set(0, 0, 0);
+  cam.heading = v.lh = heading; cam.pitch = v.lp = pitch;
+  return true;
+}
+function updateVehHint() {
+  const key = state !== 'exploring' || !trafficSelectedPose() ? '' : vcam ? vcam.mode : 'sel';
+  trafficFollow(!!vcam); trafficDebugHide(!!vcam); // seguindo ou de dentro do veículo, sem os desenhos de depuração na frente
+  if (key === vehHintKey) return;
+  vehHintKey = key; vehHint.classList.toggle('hidden', !key);
+  vehHint.innerHTML = key === 'follow' ? 'Seguindo o veículo · <kbd>F</kbd> soltar · <kbd>C</kbd> câmera do veículo · <kbd>Esc</kbd> voltar · Botão direito: girar · Roda: distância'
+    : key === 'ride' ? 'Câmera do veículo · <kbd>C</kbd> soltar · <kbd>F</kbd> seguir · <kbd>Esc</kbd> voltar · Botão direito: olhar em volta'
+    : key ? 'Veículo selecionado · <kbd>F</kbd> seguir · <kbd>C</kbd> câmera do veículo' : '';
+}
 
 // ---------------------------------------------------------------- laço
 const stats = new URLSearchParams(location.search).has('stats') ? document.body.appendChild(Object.assign(document.createElement('div'), { id: 'stats3d' })) : null;
@@ -428,14 +472,15 @@ renderer.setAnimationLoop(() => {
   const dt = Math.min(0.1, rawDt / 1000);
   last = now;
   if (state === 'exploring') {
-    updateCam(dt); adaptResolution(now, rawDt);
+    if (!(vcam && updateVcam(dt))) updateCam(dt);
+    adaptResolution(now, rawDt);
     if (timePlay) { const h = timeH + dt * 0.4; if (h >= 24) wx.day++; setTime(h, false); } // um dia inteiro em 1 minuto
   }
   const g = groundAt(cam.pos.x, cam.pos.z);
   if (world.heightAt(cam.pos.x, cam.pos.z) != null) lastGround = g;
   world.update(cam.pos, g, cam.heading);
   world.pump();
-  applyCamera();
+  applyCamera(); updateVehHint();
   updateSunAndView(g);
   atmo.uTime.value += dt; updateClouds(dt); atmo.uFogBase.value = g; atmo.uFogFar.value = scene.fog.far;
   layers.update(dt);
@@ -569,7 +614,8 @@ function resume() {
 window.addEventListener('keydown', (e) => {
   if (e.target instanceof HTMLInputElement) return;
   if (e.code === 'Escape') {
-    if (state === 'exploring') { state = 'menu'; $('viewer-ui').classList.add('hidden'); showMenu(); }
+    if (state === 'exploring' && vcam) stopVcam(true); // Esc primeiro solta a câmera do veículo e volta para a visão de antes
+    else if (state === 'exploring') { state = 'menu'; $('viewer-ui').classList.add('hidden'); showMenu(); }
     else if (state === 'menu' && opened) resume();
     else if (state === 'picking') {
       endPicking();

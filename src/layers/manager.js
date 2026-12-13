@@ -1,5 +1,7 @@
 // Camadas de melhoria: cada melhoria visual é um módulo que pode ser ligado/desligado na hora.
 // Uma camada é { id, name, desc, group, default, enable(ctx), disable(ctx), update?(ctx, dt) }.
+// Opcionais: parent (id da camada-mãe: aparece recuada logo abaixo dela), color (quadrado de legenda) e
+// hidden (fora da lista do painel: o controle dela fica em outra tela, que usa set()).
 // O estado fica salvo no navegador (localStorage).
 
 const STORE = 'mapsgame.layers.v1';
@@ -43,13 +45,15 @@ export class LayerManager {
     p.innerHTML = '<div class="lp-head"><strong>🗂️ Camadas de melhoria</strong><button type="button" data-close title="Fechar (L)">✕</button></div>';
     let group = null;
     for (const l of this.list) {
+      if (l.hidden) continue;
       if (l.group !== group) {
         group = l.group;
         p.insertAdjacentHTML('beforeend', `<div class="lp-group">${group}</div>`);
       }
       const label = document.createElement('label');
       label.title = l.desc || '';
-      label.innerHTML = `<input type="checkbox" ${this.on.has(l.id) ? 'checked' : ''}/> <span>${l.name}${l.desc ? `<br><small>${l.desc}</small>` : ''}</span>`;
+      if (l.parent) label.className = 'lp-child';
+      label.innerHTML = `<input type="checkbox" ${this.on.has(l.id) ? 'checked' : ''}/>${l.color ? `<i class="lp-swatch" style="background:${l.color}"></i>` : ''} <span>${l.name}${l.desc ? `<br><small>${l.desc}</small>` : ''}</span>`;
       label.querySelector('input').addEventListener('change', (e) => this.set(l.id, e.target.checked));
       p.appendChild(label);
     }

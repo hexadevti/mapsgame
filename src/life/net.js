@@ -39,13 +39,28 @@ function retan(e) {
   e.mx = (e.x[0] + e.x[n - 1]) / 2; e.mz = (e.z[0] + e.z[n - 1]) / 2;
 }
 
-export class Net {
-  constructor(tune = () => {}) { this.tune = tune; this.chunks = new Map(); this.edges = []; this.nodes = []; this.ctls = []; this.rails = []; this.rsrc = []; this.ver = 0; this.eid = 0; }
+function curveSpeed(e) {
+  const n = e.n;
+  for (let k = 0; k < n; k++) {
+    let v = 60;
+    if (k > 0 && k < n - 1) {
+      const ax = e.x[k] - e.x[k - 1], az = e.z[k] - e.z[k - 1], bx = e.x[k + 1] - e.x[k], bz = e.z[k + 1] - e.z[k];
+      const phi = Math.abs(Math.atan2(ax * bz - az * bx, ax * bx + az * bz)), arc = Math.min(6, (Math.hypot(ax, az) + Math.hypot(bx, bz)) / 2);
+      if (phi > 0.01) v = Math.min(60, Math.max(2.5, Math.sqrt(2 * arc / phi)));
+    }
+    e.vk[k] = v;
+  }
+  for (let k = 1; k < n; k++) e.vk[k] = Math.min(e.vk[k], Math.sqrt(e.vk[k - 1] ** 2 + 4 * (e.cum[k] - e.cum[k - 1])));
+  for (let k = n - 2; k >= 0; k--) e.vk[k] = Math.min(e.vk[k], Math.sqrt(e.vk[k + 1] ** 2 + 4 * (e.cum[k + 1] - e.cum[k])));
+}
 
-  /** Acompanha os blocos z16 visíveis com rede; devolve true se o grafo mudou. */
+export class Net {
+  constructor(tune = () => {}) { this.tune = tune; this.P = { zebraBack: 0, sigBack: 0 }; /* recuos dos cruzamentos (painel de trânsito); quem muda chama relink() */ this.chunks = new Map(); this.edges = []; this.nodes = []; this.ctls = []; this.rails = []; this.rsrc = []; this.ver = 0; this.eid = 0; this.welds = new Map(); }
+
+  /** Acompanha os blocos visíveis com rede (z16, e os mais grossos até o zoom mínimo da rede); devolve true se o grafo mudou. */
   sync(world, side) {
-    const want = new Map();
-    for (const c of world.visible) if (c.z === 16 && c.net && c.net.length) want.set(c.key, c);
+    const want = new Map(), minZ = world.opts?.lifeZ ?? 16;
+    for (const c of world.visible) if (c.z >= minZ && c.net && c.net.length) want.set(c.key, c);
     let changed = false;
     for (const [k, rec] of this.chunks) if (want.get(k)?.net !== rec.net) { for (const e of rec.edges) e.dead = true; for (const e of rec.rails) e.dead = true; this.chunks.delete(k); changed = true; }
     for (const [k, c] of want) if (!this.chunks.has(k)) { const rails = []; this.chunks.set(k, { net: c.net, edges: this.parse(c, rails), rails }); changed = true; }
@@ -53,10 +68,12 @@ export class Net {
     return changed;
   }
 
-  parse(c, rails) {
+  parse(c, rails, stops = []) {
     const A = c.net, ox = c.box.x0, oz = c.box.z0, S = c.box.S, pieces = [];
     for (let i = 0; i < A.length;) {
-      const n = A[i]; pieces.push({ n, cls: A[i + 1], lanes: A[i + 2], lw: A[i + 3], w: A[i + 4], ow: A[i + 5], kind: A[i + 6], ramp: A[i + 7], o: i + 8 });
+      const n = A[i];
+      if (A[i + 1] === 20) { stops.push({ x: A[i + 8] + ox, z: A[i + 10] + oz }); i += 8 + n * 4; continue; }   // ponto de ônibus (ver linkStops)
+      pieces.push({ n, cls: A[i + 1], lanes: A[i + 2], lw: A[i + 3], w: A[i + 4], ow: A[i + 5], kind: A[i + 6], ramp: A[i + 7], o: i + 8 });
       i += 8 + n * 4;
     }
     // nó = ponta de pedaço, ou vértice interno em comum com outro pedaço QUE SE SEPARA dele ali: a ponta de outra
@@ -112,17 +129,7 @@ export class Net {
         // VELOCIDADE QUE O TRAÇADO PERMITE em cada vértice: v² = a·R, com R = raio local do eixo (dobra do vértice
         // sobre o arco que a cerca, no máximo 6 m: uma quina não vira curva suave só porque os trechos vizinhos são
         // longos); depois, de trás para a frente e de frente para trás, o que dá para frear/acelerar a 2 m/s².
-        for (let k = 0; k < n; k++) {
-          let v = 60;
-          if (k > 0 && k < n - 1) {
-            const ax = e.x[k] - e.x[k - 1], az = e.z[k] - e.z[k - 1], bx = e.x[k + 1] - e.x[k], bz = e.z[k + 1] - e.z[k];
-            const phi = Math.abs(Math.atan2(ax * bz - az * bx, ax * bx + az * bz)), arc = Math.min(6, (Math.hypot(ax, az) + Math.hypot(bx, bz)) / 2);
-            if (phi > 0.01) v = Math.min(60, Math.max(2.5, Math.sqrt(2 * arc / phi)));
-          }
-          e.vk[k] = v;
-        }
-        for (let k = 1; k < n; k++) e.vk[k] = Math.min(e.vk[k], Math.sqrt(e.vk[k - 1] ** 2 + 4 * (e.cum[k] - e.cum[k - 1])));
-        for (let k = n - 2; k >= 0; k--) e.vk[k] = Math.min(e.vk[k], Math.sqrt(e.vk[k + 1] ** 2 + 4 * (e.cum[k + 1] - e.cum[k])));
+        curveSpeed(e);
         // ponta na divisa do bloco: a via continua no bloco vizinho (se ele não está carregado, é borda da área viva)
         const edgeOf = (k) => { const lx = e.x[k] - ox, lz = e.z[k] - oz; return lx < 0.4 || lz < 0.4 || lx > S - 0.4 || lz > S - 0.4; };
         e.openA = edgeOf(0); e.openB = edgeOf(n - 1);
@@ -205,6 +212,167 @@ export class Net {
     }
   }
 
+  // EMENDA DOS PEDAÇOS: a rede chega em pedaços por bloco, e uma via que atravessa a divisa vem cortada
+  // ali. O corte não é da via: sem emendar, a divisa virava um nó de passagem, e quando caía a poucos metros de um
+  // cruzamento o trecho que chega nele ficava com 4 m — a linha de retenção (que cabe em até 45% do trecho) ia
+  // parar dentro da via cruzada, e sumiam a faixa de pedestres e o raio de conversão. Aqui os pedaços da mesma
+  // via que se encontram sozinhos numa divisa viram UM trecho. O trecho emendado é guardado (mesmos pedaços =
+  // mesmo objeto), e os veículos que estavam nos pedaços (ou numa emenda que mudou) passam para o trecho novo.
+  weld() {
+    const raw = [];
+    for (const rec of this.chunks.values()) for (const e of rec.edges) {
+      if (e.gx) { e.x.set(e.gx); e.z.set(e.gz); e.gx = e.gz = null; retan(e); }
+      e.host = null; e.hoff = 0; raw.push(e);
+    }
+    const grid = new Map(), cell = (x, z) => Math.floor(x) * 73856 + Math.floor(z);
+    for (const e of raw) for (const end of [0, 1]) { const k = end ? e.n - 1 : 0, c = cell(e.x[k], e.z[k]); let l = grid.get(c); if (!l) grid.set(c, (l = [])); l.push(e, end); }
+    const next = new Map(), prev = new Map();
+    for (const e of raw) {
+      // (não só na divisa: o mapa também corta a mesma via no meio do quarteirão, e o efeito é o mesmo)
+      const L = e.n - 1, x = e.x[L], y = e.y[L], z = e.z[L]; let cnt = 0, hit = null;
+      for (let dx = -1; dx <= 1; dx++) for (let dz = -1; dz <= 1; dz++) {
+        const l = grid.get(cell(x + dx, z + dz)); if (!l) continue;
+        for (let i = 0; i < l.length; i += 2) {
+          const g = l[i], k = l[i + 1] ? g.n - 1 : 0;
+          if ((g === e && l[i + 1] === 1) || Math.abs(g.x[k] - x) > 0.4 || Math.abs(g.z[k] - z) > 0.4 || Math.abs(g.y[k] - y) > 1.5) continue;
+          cnt++; if (l[i + 1] === 0 && g !== e) hit = g;
+        }
+      }
+      if (cnt !== 1 || !hit || prev.has(hit)) continue;   // só os dois: qualquer outra ponta ali é entroncamento de verdade
+      if (hit.cls !== e.cls || hit.lanes !== e.lanes || hit.ow !== e.ow || hit.kind !== e.kind || hit.ramp !== e.ramp || Math.abs(hit.w - e.w) > 0.1) continue;
+      next.set(e, hit); prev.set(hit, e);
+    }
+    const out = [], live = new Set();
+    for (const e of raw) {
+      if (prev.has(e)) continue;
+      if (!next.has(e)) { out.push(e); continue; }
+      const ch = [e]; for (let c = e; next.has(c);) { c = next.get(c); ch.push(c); }
+      const key = ch.map((c) => c.id).join('+'); let W = this.welds.get(key);
+      if (!W) {
+        const n = ch.reduce((a, c) => a + c.n - 1, 1);
+        W = { id: this.eid++, cls: e.cls, rank: e.rank, lanes: e.lanes, lw: e.lw, w: e.w, ow: e.ow, kind: e.kind, ramp: e.ramp, n,
+          x: new Float32Array(n), y: new Float32Array(n), z: new Float32Array(n), sc: new Float32Array(n), vk: new Float32Array(n), tx: new Float32Array(n), tz: new Float32Array(n), cum: new Float32Array(n), len: 0,
+          na: null, nb: null, ena: null, enb: null, q: [[], []], dead: false, parts: [], openA: e.openA, openB: ch[ch.length - 1].openB, nd: e.nd, lwd: e.lwd, mx: 0, mz: 0 };
+        let o = 0;
+        for (const c of ch) { const k0 = o ? 1 : 0; for (let k = k0; k < c.n; k++, o++) { W.x[o] = c.x[k]; W.y[o] = c.y[k]; W.z[o] = c.z[k]; W.sc[o] = c.sc[k]; } }
+        retan(W); curveSpeed(W);
+        let off = 0; for (const c of ch) { W.parts.push({ e: c, off }); off += c.len; }
+        this.welds.set(key, W);
+      }
+      live.add(key);
+      for (const p of W.parts) { p.e.host = W; p.e.hoff = p.off; }
+      out.push(W);
+    }
+    for (const e of raw) if (prev.has(e) && !e.host) out.push(e);   // anel fechado só de pedaços: fica como veio
+    // veículos: de um pedaço (posição u a partir da ponta A) para o trecho que agora o contém
+    const place = (a, m, u) => {
+      const T = m.host || m, uT = Math.min(T.len, Math.max(0, (m.host ? m.hoff : 0) + u));
+      a.edge = T; a.s = a.dir > 0 ? uT : T.len - uT; a.k = 0; T.q[a.di].push(a);
+    };
+    const moved = [];
+    for (const [key, W] of this.welds) {
+      if (live.has(key)) continue;
+      W.dead = true; this.welds.delete(key);
+      for (const q of W.q) { for (const a of q) { const u = a.dir > 0 ? a.s : W.len - a.s; let p = W.parts[0]; for (const c of W.parts) if (u >= c.off) p = c; if (!p.e.dead) moved.push([a, p.e, u - p.off]); } }
+      // quem estava num pedaço que saiu fica no trecho morto: a simulação tira (onRelink)
+      for (const q of W.q) for (let i = q.length - 1; i >= 0; i--) if (moved.some((m) => m[0] === q[i])) q.splice(i, 1);
+    }
+    for (const e of raw) if (e.host) for (const q of e.q) { for (const a of q) moved.push([a, e, a.dir > 0 ? a.s : e.len - a.s]); q.length = 0; }
+    for (const [a, m, u] of moved) place(a, m, u);
+    return out;
+  }
+
+  // ALÇA OBRIGATÓRIA: onde uma alça sai da via antes do cruzamento e entrega na transversal depois dele, a
+  // conversão direta no cruzamento fica proibida — é para isso que a alça existe (ilha de canalização: quem vai
+  // virar sai antes). Para cada alça (cadeia de trechos `ramp` de S até T): segue a via de origem de S para a
+  // frente e a via de destino de T para trás; se as duas se encontram num nó X, o movimento "chega pela via de
+  // origem → sai pela via de destino rumo a T" em X é o que a alça substitui. Fica em `ban` do braço de chegada.
+  /** PONTOS DE ÔNIBUS. O mapa dá só a posição do ponto (na calçada). Cada um é preso à via mais próxima (até 22 m;
+   *  alça e túnel não têm ponto) e ao sentido de quem anda do lado da calçada em que ele está (na mão única, o
+   *  sentido da via). Fica em `e.stops` = [{ u (m desde A), dir, x, z (o ponto), px, py, pz (no eixo) }]. */
+  linkStops(side) {
+    this.nStops = 0;
+    for (const e of this.edges) e.stops = null;
+    const all = []; for (const c of this.chunks.values()) if (c.stops) for (const s of c.stops) all.push(s);
+    if (!all.length) return;
+    const G = new Map(), C = 40, key = (i, j) => i * 73856 + j;
+    for (const e of this.edges) {
+      if (e.cls > BUSWAY || e.ramp || e.kind === 2) continue;
+      for (let k = 0; k < e.n - 1; k++) {
+        const n = Math.max(1, Math.ceil((e.cum[k + 1] - e.cum[k]) / 20));
+        for (let i = 0; i <= n; i++) {
+          const t = i / n, c = key(Math.floor((e.x[k] + (e.x[k + 1] - e.x[k]) * t) / C), Math.floor((e.z[k] + (e.z[k + 1] - e.z[k]) * t) / C));
+          let L = G.get(c); if (!L) G.set(c, (L = []));
+          if (L[L.length - 2] !== e || L[L.length - 1] !== k) L.push(e, k);
+        }
+      }
+    }
+    for (const s of all) {
+      let be = null, bk = 0, bt = 0, bd = 22;
+      const ci = Math.floor(s.x / C), cj = Math.floor(s.z / C);
+      for (let i = ci - 1; i <= ci + 1; i++) for (let j = cj - 1; j <= cj + 1; j++) {
+        const L = G.get(key(i, j)); if (!L) continue;
+        for (let q = 0; q < L.length; q += 2) {
+          const e = L[q], k = L[q + 1], dx = e.x[k + 1] - e.x[k], dz = e.z[k + 1] - e.z[k], l2 = dx * dx + dz * dz || 1e-9;
+          const t = Math.min(1, Math.max(0, ((s.x - e.x[k]) * dx + (s.z - e.z[k]) * dz) / l2)), d = Math.hypot(s.x - e.x[k] - dx * t, s.z - e.z[k] - dz * t);
+          if (d < bd) { bd = d; be = e; bk = k; bt = t; }
+        }
+      }
+      if (!be) continue;
+      const e = be, dx = e.x[bk + 1] - e.x[bk], dz = e.z[bk + 1] - e.z[bk], l = Math.hypot(dx, dz) || 1;
+      const px = e.x[bk] + dx * bt, pz = e.z[bk] + dz * bt, py = e.y[bk] + (e.y[bk + 1] - e.y[bk]) * bt, u = e.cum[bk] + (e.cum[bk + 1] - e.cum[bk]) * bt;
+      const lat = (-(s.x - px) * dz + (s.z - pz) * dx) / l;                       // > 0: à direita de quem anda de A para B
+      const dir = e.ow || (lat * side >= 0 ? 1 : -1);
+      if (!e.stops) e.stops = [];
+      if (e.stops.some((o) => o.dir === dir && Math.abs(o.u - u) < 20)) continue;   // o mesmo ponto mapeado duas vezes (poste e abrigo)
+      e.stops.push({ u, dir, x: s.x, z: s.z, px, py, pz }); this.nStops++;
+    }
+  }
+
+  rampBans() {
+    const D = 400, road = (en) => en.edge.cls <= BUSWAY && !en.edge.ramp;
+    const other = (en) => (en.end === 0 ? en.edge.enb : en.edge.ena), nodeOf = (en) => (en.end === 0 ? en.edge.na : en.edge.nb);
+    const straight = (n, from, ok) => { // braço de (n) que continua em frente o braço `from`
+      let best = null, bc = 0.7;
+      for (const o of n.e) if (o !== from && road(o) && ok(o)) { const c = -(from.dx * o.dx + from.dz * o.dz); if (c > bc) { bc = c; best = o; } }
+      return best;
+    };
+    this.nBan = 0;
+    for (const S of this.nodes) {
+      const outs = S.e.filter((en) => en.dep && en.edge.ramp && en.edge.cls <= BUSWAY); if (!outs.length) continue;
+      const ins = S.e.filter((en) => en.arr && road(en)); if (!ins.length) continue;
+      // onde a alça entrega: braços de saída (não alça) nos nós em que a cadeia de alças termina
+      const ends = [], seen = new Set(), st = outs.map((en) => [en, 0]);
+      while (st.length) {
+        const [en, d] = st.pop(); if (seen.has(en.edge) || d + en.edge.len > 800) continue;
+        seen.add(en.edge);
+        const fa = other(en), T = nodeOf(fa);
+        for (const o of T.e) { if (o === fa || !o.dep || o.edge.cls > BUSWAY) continue; if (o.edge.ramp) st.push([o, d + en.edge.len]); else ends.push(o); }
+      }
+      if (!ends.length) continue;
+      for (const a of ins) {
+        const X = new Map(); // nó adiante na via de origem → braço por onde se chega a ele
+        for (let cur = a, n = S, d = 0; ;) {
+          const o = straight(n, cur, (x) => x.dep); if (!o || (d += o.edge.len) > D) break;
+          cur = other(o); n = nodeOf(cur); if (X.has(n) || n === S) break;
+          X.set(n, cur);
+        }
+        if (!X.size) continue;
+        for (const e0 of ends) {
+          for (let o = e0, n = nodeOf(e0), d = 0; ;) {
+            const u = straight(n, o, (x) => x.arr); if (!u || (d += u.edge.len) > D) break;
+            o = other(u); n = nodeOf(o); if (n === nodeOf(e0)) break;
+            const me = X.get(n);
+            if (me) {
+              if (me.edge !== o.edge && -(me.dx * o.dx + me.dz * o.dz) <= 0.7 && !(me.ban && me.ban.includes(o))) { (me.ban || (me.ban = [])).push(o); this.nBan++; }
+              break;
+            }
+          }
+        }
+      }
+    }
+  }
+
   relink(side = 1) {
     this.ver++; this.linkRails(side);
     this.edges = []; this.nodes = []; this.ctls = [];
@@ -218,11 +386,22 @@ export class Net {
       this.nodes.push(n); const c = cell(x, z); let l = grid.get(c); if (!l) grid.set(c, (l = [])); l.push(n);
       return n;
     };
-    for (const rec of this.chunks.values()) for (const e of rec.edges) {
-      e.ena = e.enb = null;
+    // TRECHO MAIS CURTO QUE UMA FAIXA NÃO É VIA: suas duas pontas são o MESMO entroncamento. A alça que chega
+    // tangente à pista numa curva encosta no eixo dela por um ou dois metros antes da ponta; cada vértice colado
+    // virava um nó, com pedaços de 0,5–2 m entre eles — um deles um "resto de alça" que saía da pista principal e
+    // voltava com dê a preferência: o fluxo da preferencial freava e dava a vez dentro da própria pista.
+    const welded = this.weld(), root = (n) => { while (n.to) n = n.to; return n; };
+    for (const e of welded) {
       if (e.gx) { e.x.set(e.gx); e.z.set(e.gz); e.gx = e.gz = null; retan(e); }   // eixo como veio do mapa (ver "alças" abaixo)
       const L = e.n - 1;
       e.na = nodeAt(e.x[0], e.y[0], e.z[0]); e.nb = nodeAt(e.x[L], e.y[L], e.z[L]);
+      if (e.len < 3) { const a = root(e.na), b = root(e.nb); if (a !== b) b.to = a; }
+    }
+    this.nodes = this.nodes.filter((n) => !n.to); this.nodes.forEach((n, i) => { n.id = i; });
+    for (const e of welded) {
+      e.ena = e.enb = null;
+      const L = e.n - 1;
+      e.na = root(e.na); e.nb = root(e.nb);
       // pedaço de centímetros cujas duas pontas caem no MESMO nó (vértices colados de um canto arredondado): não é
       // via, é ruído — como braço, entrava e saía do próprio nó e travava o cruzamento
       if (e.na === e.nb) continue;
@@ -231,6 +410,27 @@ export class Net {
       e.ena = { edge: e, end: 0, dx: e.tx[0], dz: e.tz[0], arr: e.ow !== 1, dep: e.ow !== -1, ph: -2, stop: 0, axis: 0, sd: 2 };
       e.enb = { edge: e, end: 1, dx: -e.tx[L], dz: -e.tz[L], arr: e.ow !== -1, dep: e.ow !== 1, ph: -2, stop: 0, axis: 0, sd: 2 };
       e.na.e.push(e.ena); e.nb.e.push(e.enb);
+    }
+    this.rampBans();
+    this.linkStops(side);
+    // VIA SEM SAÍDA: entrar num trecho num sentido é entrar em via sem saída (`cul`, no braço por onde se ENTRA)
+    // quando, do outro lado, não há para onde seguir — não é a borda do mapa e toda continuação permitida (mão,
+    // conversões; o retorno não conta) é ela mesma sem saída. Repete até não mudar: pega o fundo da rua, a rua
+    // com travessas, a vila, e também a mão única que só desemboca numa delas. Sair de lá é sempre permitido.
+    {
+      const isOpen = (n) => n.e.length === 1 && (n.e[0].end === 0 ? n.e[0].edge.openA : n.e[0].edge.openB);
+      for (let pass = 0, ch = true; ch && pass < 60; pass++) {
+        ch = false;
+        for (const f of this.edges) {
+          if (f.cls > BUSWAY) continue;
+          for (let d = 1; d >= -1; d -= 2) {
+            const x = d > 0 ? f.ena : f.enb;
+            if (x.cul || !x.dep || isOpen(d > 0 ? f.nb : f.na)) continue;
+            let out = false; for (const m of movements(f, d, side)) if (!m.en.cul) { out = true; break; }
+            if (!out) { x.cul = true; ch = true; }
+          }
+        }
+      }
     }
     const sigNodes = [];
     for (const n of this.nodes) {
@@ -255,7 +455,9 @@ export class Net {
       n.r0 = r0; n.r1 = r1;
       if (!bad && arr0 && arr1 && ((r0 >= 3 && r1 >= 2) || (r0 >= 4 && r1 >= 1 && hash2(Math.round(n.x), Math.round(n.z)) < 0.4))) sigNodes.push(n);
       else {
-        for (const en of ve) if (en.axis && en.arr && en.edge.rank < r0) en.stop = en.edge.ramp ? 2 : 1; // 1 = PARE, 2 = dê a preferência
+        // PARE / preferência só existe onde há com quem cruzar: alguém CHEGA pela via principal. Numa saída (a via
+        // principal do nó é uma alça ou pista que só SAI dele) não há fluxo a esperar: ninguém para ali.
+        if (arr0) for (const en of ve) if (en.axis && en.arr && en.edge.rank < r0) en.stop = en.edge.ramp ? 2 : 1; // 1 = PARE, 2 = dê a preferência
         // CONFLUÊNCIA: a preferência é de quem já está na via principal. Dá a preferência a alça que entra numa
         // via que não é alça, e a pista de mão única com menos faixas que se junta (mesmo rumo) a uma maior da
         // mesma classe — mesmo quando as duas têm a mesma classe no mapa.
@@ -379,9 +581,14 @@ export class Net {
           const ov = (e.w + o.edge.w) / 4 / Math.max(0.035, Math.sqrt(Math.max(0, 1 - dt) / 2));
           (en.mg ||= []).push({ o, sn, z: Math.min(70, Math.max(5 / Math.max(0.07, sn), ov)) + en.sd });
         }
+        // recuos configuráveis: zb afasta a faixa de pedestres da via cruzada; sb afasta a retenção (e o semáforo)
+        // da faixa, só nos braços com semáforo. O trecho curto limita os dois, e a retenção nunca fica sobre a faixa.
+        const zb = +this.P.zebraBack || 0, sb = n.ctl && en.ph >= 0 ? +this.P.sigBack || 0 : 0;
         en.zebra = n.ve >= 3 && e.cls <= BUSWAY && !e.kind && !e.ramp && e.rank < 5 && e.len > 2 * en.sd + 16 && (n.ctl ? en.ph >= 0 : en.stop > 0 || n.r0 <= 2);
-        en.xd = Math.min(en.sd + 1.7, e.len / 2);            // eixo da faixa de pedestres
-        en.sl = Math.max(en.zebra ? en.sd + 4.4 : en.sd, en.yd || 0);   // linha de retenção: onde para a frente do carro
+        const zd = !en.zebra ? 0 : zb > 0 ? Math.min(zb, Math.max(0, e.len * 0.45 - en.sd - 4.4)) : Math.max(-1.5, zb);   // o que cabe do recuo pedido
+        en.xd = Math.min(en.sd + 1.7 + zd, e.len / 2);       // eixo da faixa de pedestres
+        const base = en.zebra ? en.xd + 2.7 : en.sd, lim = Math.max(base, e.len * 0.45);
+        en.sl = Math.max(Math.min(base + sb, lim), en.zebra ? en.xd + 1.9 : Math.min(en.sd, 2), en.yd || 0);   // linha de retenção: onde para a frente do carro
         // braço pelo qual se chega a este trecho vindo "em frente" (para enxergar quem vem mais atrás na mesma via)
         en.up = null;
         if (en.arr) { const fe = en.end === 0 ? e.enb : e.ena, fn = en.end === 0 ? e.nb : e.na; let bd = 0.7;
@@ -442,6 +649,7 @@ export function movements(e, dir, side, ms = V_REF) {
   for (const en of n.e) {
     const f = en.edge;
     if (f === e || !en.dep || f.cls > BUSWAY || f.dead) continue;
+    if (me.ban && me.ban.includes(en)) continue;   // há uma alça para essa conversão: é por ela (ver rampBans)
     const cs = -(me.dx * en.dx + me.dz * en.dz);
     if (cs < -0.8) continue;
     const ts = cs > 0.7 ? 0 : me.dz * en.dx - me.dx * en.dz > 0 ? 1 : -1;

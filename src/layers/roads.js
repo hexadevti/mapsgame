@@ -1,3 +1,4 @@
+import { trafficDebug } from '../life/life.js';
 // Camada "Ruas realistas": troca as ruas simples dos blocos próximos (z16) pelas do módulo engine/roads.js
 // (asfalto escuro com sinalização, pontes/viadutos com laje e pilares, rampas, túneis com trincheira).
 // Ligar/desligar refaz só os blocos próximos, aos poucos, sem apagar a tela.
@@ -8,6 +9,45 @@ export const roadsLayer = {
   enable: ({ world }) => world.setOption('realRoads', true),
   disable: ({ world }) => world.setOption('realRoads', false),
 };
+
+// Camada "Mapa das vias" (depuração): o dado de origem das ruas realistas (eixos do tile vetorial, como vêm)
+// desenhado por cima do 3D nos blocos próximos, para comparar o que o mapa diz com o que foi montado.
+// Como a depuração do trânsito (abaixo), fica fora da lista de camadas: o controle está no painel de trânsito.
+export const roadMapLayer = {
+  id: 'roadmap', hidden: true, group: 'Trânsito', name: 'Mapa das vias', short: 'eixos do mapa de origem por cima do 3D, na cor do tipo de via', default: false,
+  desc: 'eixos do mapa por cima do 3D: vermelho expressa, laranja primária, amarelo secundária, branco local, cinza serviço, verde alça, rosa ponte, azul túnel, roxo trilho; quadrado = vértice do dado, seta = mão única',
+  enable: ({ world }) => world.setOption('roadMap', true),
+  disable: ({ world }) => world.setOption('roadMap', false),
+};
+
+// Depuração do trânsito por cima do 3D. É uma camada como as outras (estado salvo, atualizada a cada quadro), mas
+// não aparece na lista de camadas: quem liga e desliga é o painel de controle de trânsito (life/traffic-panel.js).
+export const trafficDebugLayer = {
+  id: 'trafficdbg', hidden: true, group: 'Trânsito', name: 'Depuração do trânsito', short: 'semáforos ao vivo, PARE, preferência, retenções e nós, por cima do 3D', default: false,
+  desc: 'por cima do 3D: barra e disco na cor do semáforo agora (1 traço = tempo da via principal, 2 = da transversal), barra azul = trecho interno sempre livre, octógono = PARE, triângulo = dê a preferência, barra branca = linha de retenção, quadrado amarelo = ponto de ônibus do mapa (ligado à barra amarela onde o ônibus para), contorno magenta = faixa de pedestres, ponto do nó ciano/laranja/branco = semáforo/preferência/sem controle, linhas cianas = nós do mesmo semáforo',
+  enable: (ctx) => trafficDebug.enable(ctx),
+  disable: () => trafficDebug.disable(),
+  update: (ctx, dt) => trafficDebug.update(ctx, dt),
+};
+
+// Camadas "Tipos de via": uma por tipo de via do mapa. Desligada, as vias daquele tipo não são construídas (nem
+// pintadas, nem entram no trânsito): serve para isolar um tipo e ver como cada um é montado. Uma via tem um tipo
+// pela classe e pode ter outro pela estrutura (alça, ponte, túnel); basta um deles desligado para ela sair.
+export const roadTypeLayers = [
+  ['express', 'Expressas', 'vias expressas e rodovias (motorway, trunk)', '#e02020'],
+  ['primary', 'Primárias', 'avenidas principais (primary)', '#ff8c1a'],
+  ['secondary', 'Secundárias', 'avenidas e coletoras (secondary)', '#ffd21a'],
+  ['local', 'Locais', 'ruas de bairro (tertiary, minor)', '#ffffff'],
+  ['service', 'Serviço e caminhos', 'acessos, estacionamentos, trilhas e calçadões (service, track, path)', '#9a9a9a'],
+  ['ramp', 'Alças', 'alças e ramos de acesso, de qualquer classe', '#30d040'],
+  ['bridge', 'Pontes e viadutos', 'trechos em ponte ou viaduto, de qualquer classe', '#ff30d0'],
+  ['tunnel', 'Túneis', 'trechos em túnel, de qualquer classe', '#00c8ff'],
+  ['rail', 'Trilhos', 'trem e metrô (rail, transit)', '#7030c0'],
+].map(([cat, name, desc, color]) => ({
+  id: 'roadtype-' + cat, group: 'Mundo', parent: 'roads', color, name, desc, // color = a do tipo no "Mapa das vias"
+  enable: ({ world }) => world.setRoadType(cat, true),
+  disable: ({ world }) => world.setRoadType(cat, false),
+}));
 
 // Camada "Leito dos rios": o relevo afunda sob rios, canais e lagos (margem em rampa), então a água corre
 // abaixo do nível das ruas e as pontes passam por cima com vão livre de verdade. Refaz todos os blocos.

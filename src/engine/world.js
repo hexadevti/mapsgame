@@ -10,7 +10,8 @@ const C = 40075016.686;
 const DEG = Math.PI / 180;
 const MIN_Z = 12, MAX_Z = 16;
 const SPLIT = 1.25;          // divide o tile quando a câmera está a menos de SPLIT × (tamanho) dele
-const MAX_CACHED = 80;       // blocos guardados (visíveis ou não) antes de descartar os mais antigos
+const HOT_K = 3;             // um ponto de interesse (world.hot) pesa como a câmera HOT_K× mais longe: detalhe máximo até ~450 m dele
+const MAX_CACHED = 80;      // blocos guardados (visíveis ou não) antes de descartar os mais antigos
 const BUILD_BUDGET_MS = 6;   // tempo por quadro para transformar blocos recebidos em malhas
 
 const key = (z, x, y) => `${z}/${x}/${y}`;
@@ -22,6 +23,7 @@ export class World {
     this.chunks = new Map();     // key -> chunk
     this.arrived = [];           // respostas dos workers esperando virar malha
     this.visible = new Set();
+    this.hot = [];               // [{ x, z }] pontos além da câmera que também pedem blocos detalhados (life.js: caminho do veículo acompanhado)
     this.reqId = 0;
     this.pending = new Map();    // id -> { resolve, reject } (consultas de altura)
     this.generation = 0;
@@ -51,7 +53,9 @@ export class World {
     this.matWater.defines = { A_WATER: 1, A_WATER_FLAT: 1 };
     // pontes, pilares, muros e emboques (camada "Ruas realistas"): projetam sombra
     this.matStruct = new THREE.MeshLambertMaterial({ vertexColors: true });
-    this.opts = { realRoads: false, riverBeds: false, estHeights: false, overture: false, satVeg: false, satGround: false, life: false,
+    // camada "Mapa das vias" (depuração): eixos do dado de origem, sempre por cima do 3D
+    this.matDbg = new THREE.MeshBasicMaterial({ vertexColors: true, depthTest: false, depthWrite: false, fog: false, toneMapped: false, side: THREE.DoubleSide, transparent: true, opacity: 0.9 });
+    this.opts = { realRoads: false, riverBeds: false, estHeights: false, overture: false, satVeg: false, satGround: false, roadMap: false, roadSkip: '', life: false, lifeZ: 16,
       disk: typeof location === 'undefined' || !new URLSearchParams(location.search).has('nodisk') }; // blocos montados em disco (?nodisk desliga)
     // manta das copas (vegetação pela foto de satélite): facetada, cor por vértice
     this.matCanopy = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
@@ -67,11 +71,29 @@ export class World {
     this.matAO = makeContactMaterial();
   }
 
+  /** Liga/desliga a construção de um tipo de via (camadas "Tipos de via"); roadSkip = tipos desligados, em ordem */
+  setRoadType(cat, on) {
+    const off = new Set(this.opts.roadSkip ? this.opts.roadSkip.split(',') : []);
+    if (on) off.delete(cat); else off.add(cat);
+    this.setOption('roadSkip', [...off].sort().join(','));
+  }
   /** Muda uma opção dos blocos; os blocos z16 são refeitos aos poucos (os atuais ficam na tela até lá). */
   setOption(k, v) {
     if (this.opts[k] === v) return;
+    const old = this.opts;
     this.opts = { ...this.opts, [k]: v };
-    for (const c of this.chunks.values()) if (k === 'riverBeds' || k === 'estHeights' || k === 'overture' || k === 'satVeg' || k === 'satGround' || c.z === MAX_Z) c.stale = true; // leito dos rios muda o relevo, e a altura estimada os prédios, de todos os níveis
+    // rede do trânsito (life): só os blocos que ganham ou perdem a rede são refeitos
+    if (k === 'lifeZ') {
+      if (old.life) for (const c of this.chunks.values()) if (c.z >= Math.min(old.lifeZ, v) && c.z < Math.max(old.lifeZ, v)) c.stale = true;
+      return;
+    }
+    for (const c of this.chunks.values()) if (k === 'riverBeds' || k === 'estHeights' || k === 'overture' || k === 'satVeg' || k === 'satGround' || k === 'roadSkip' || c.z === MAX_Z || (k === 'life' && c.z >= this.opts.lifeZ)) c.stale = true; // leito dos rios muda o relevo, e a altura estimada os prédios, de todos os níveis
+  }
+  /** opções que valem para o bloco z (a rede do trânsito só até o zoom mínimo dela): o que vai para o worker e para a chave do disco */
+  optsFor(z) {
+    const { lifeZ, ...o } = this.opts;
+    if (o.life && z < lifeZ) o.life = false;
+    return o;
   }
 
   // ------------------------------------------------------------ projeção
@@ -151,7 +173,9 @@ export class World {
       touched.add(k);
       const b = self.tileBox(z, x, y);
       const dx = Math.max(b.x0 - cx, 0, cx - (b.x0 + b.S)), dz = Math.max(b.z0 - cz, 0, cz - (b.z0 + b.S));
-      const dist = Math.hypot(dx, dz, hy);
+      let dist = Math.hypot(dx, dz, hy);
+      // pontos de interesse fora da câmera (o caminho do veículo acompanhado): detalham um corredor estreito em volta
+      for (const h of self.hot) { const d = HOT_K * Math.hypot(Math.max(b.x0 - h.x, 0, h.x - (b.x0 + b.S)), Math.max(b.z0 - h.z, 0, h.z - (b.z0 + b.S))); if (d < dist) dist = d; }
       const c = self.chunks.get(k);
       if (z < MAX_Z && dist < SPLIT * b.S) {
         const parts = [visit(z + 1, 2 * x, 2 * y), visit(z + 1, 2 * x + 1, 2 * y), visit(z + 1, 2 * x, 2 * y + 1), visit(z + 1, 2 * x + 1, 2 * y + 1)];
@@ -224,7 +248,7 @@ export class World {
     (this.byId ??= new Map()).set(id, c);
     w.busy++;
     this.stats.requested++;
-    w.postMessage({ type: 'chunk', id, z: l.z, x: l.x, y: l.y, S: b.S, opts: this.opts });
+    w.postMessage({ type: 'chunk', id, z: l.z, x: l.x, y: l.y, S: b.S, opts: this.optsFor(l.z) });
   }
 
   // transforma respostas em malhas, com limite de tempo por quadro
@@ -282,6 +306,11 @@ export class World {
       const s = new THREE.Mesh(geo(msg.struct), this.matStruct);
       s.castShadow = true; s.receiveShadow = true;
       g.add(s);
+    }
+    if (msg.dbg) {
+      const dg = new THREE.Mesh(geo(msg.dbg), this.matDbg);
+      dg.renderOrder = 999;
+      g.add(dg);
     }
     if (msg.water) {
       const w = new THREE.Mesh(geo(msg.water), this.matWater);
@@ -371,7 +400,7 @@ export class World {
   }
   disposeObj(o) {
     if (o.geometry && o.geometry !== this.treeGeo && o.geometry !== this.shrubGeo && o.geometry !== this.aoGeo && o.geometry !== this.trunkGeo) o.geometry.dispose();
-    if (o.material && o.material !== this.matRoad && o.material !== this.matBld && o.material !== this.matTree && o.material !== this.matAO && o.material !== this.matStruct && o.material !== this.matWater && o.material !== this.matCanopy && o.material !== this.matTrunk) {
+    if (o.material && o.material !== this.matRoad && o.material !== this.matBld && o.material !== this.matTree && o.material !== this.matAO && o.material !== this.matStruct && o.material !== this.matDbg && o.material !== this.matWater && o.material !== this.matCanopy && o.material !== this.matTrunk) {
       o.material.map?.dispose(); o.material.dispose();
     }
     if (o.isInstancedMesh) o.dispose();
@@ -388,7 +417,7 @@ export class World {
     this.arrived = [];
     this.byId = new Map();
     for (const w of this.workers) w.busy = 0;
-    this.visible = new Set();
+    this.visible = new Set(); this.hot = [];
   }
 
   // ------------------------------------------------------------ consultas

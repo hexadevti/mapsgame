@@ -38,7 +38,7 @@ const COL = {
   residential: '#dedad0', commercial: '#e3dbd3', industrial: '#dad6d8', institutional: '#e2dcc8',
   cemetery: '#c3d2b0', park: '#b3d297', grass: '#bfd8a2', wood: '#93ba7f', farmland: '#dfe0b4',
   wetland: '#bcd4b8', sand: '#efe3bd', rock: '#d0cec8', ice: '#f2f6f8', pitch: '#a7cd8c',
-  water: '#93c0e3', sidewalk: '#e9e5dc', rail: '#a39e98', blockPaint: '#c9c3b6',
+  water: '#93c0e3', rail: '#a39e98', blockPaint: '#c9c3b6',
 };
 const ROAD = {
   motorway: { w: 11, rank: 6, col: '#8b8e93' },
@@ -173,6 +173,19 @@ function sinkUnderWater(H, N, water, f, ox, oy) {
 
 // ---------------------------------------------------------------- malhas
 // ---------------------------------------------------------------- montagem de um bloco
+// Camadas "Tipos de via": cada via do mapa cai num tipo pela classe e em outro pela estrutura (alça, ponte,
+// túnel). Com um dos tipos dela desligado (opts.roadSkip, lista separada por vírgula), a via sai do dado de
+// origem: não entra no modelo das ruas, na pintura do chão, no trânsito nem no mapa de depuração.
+const ROAD_CAT = { motorway: 'express', trunk: 'express', primary: 'primary', secondary: 'secondary', tertiary: 'local', minor: 'local', busway: 'local',
+  service: 'service', track: 'service', path: 'service', rail: 'rail', transit: 'rail' };
+function skipRoads(layers, skip) {
+  const t = layers?.transportation;
+  if (!skip || !t) return layers;
+  const off = new Set(skip.split(','));
+  const keep = (p) => !(off.has(ROAD_CAT[p.class]) || (p.ramp && off.has('ramp')) || (p.brunnel === 'bridge' && off.has('bridge')) || (p.brunnel === 'tunnel' && off.has('tunnel')));
+  return { ...layers, transportation: { ...t, features: t.features.filter((ft) => ft.type !== 2 || keep(ft.props)) } };
+}
+
 async function buildChunk({ z, x, y, S, opts }, disk = false) {
   const lod = LOD[Math.min(16, Math.max(12, z))];
   const N = lod.N, d = S / N;
@@ -180,7 +193,8 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
   const px = x >> (z - mz), py = y >> (z - mz);
   // camada "Prédios Overture": troca só a camada de prédios; se o Overture falhar, ficam os do tile
   const ovP = opts?.overture && lod.bld ? overtureBuildings(mz, px, py).catch(softFail(null)) : null;
-  const [H, base, ov] = await Promise.all([heightGrid(z, x, y, N), mvt(mz, px, py).catch(softFail({})), ovP]);
+  const skip = opts?.roadSkip || '';
+  const [H, base, ov] = await Promise.all([heightGrid(z, x, y, N), mvt(mz, px, py).then((l) => skipRoads(l, skip)).catch(softFail({})), ovP]);
   const layers = ov ? { ...base, building: ov } : base;
   const E = 4096;
   // unidades do tile vetorial -> unidades do bloco [0, E]
@@ -211,23 +225,26 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
   // ---- ruas realistas (camada): perfil por tile vetorial. Vem antes de tudo que mede o chão: a via larga
   // terraplena o relevo (plataforma plana; o relevo oscilando embaixo dela é erro do relevo)
   let model = null;
-  if (opts?.realRoads && lod.roads === 'mesh' && layers.transportation) {
+  // bloco grosso (z13–15) com a camada "Vida" ligada nele: o modelo das vias só para a rede do trânsito (o mesmo
+  // modelo do z16: a chave do cache é a mesma) — sem terraplenar o relevo nem trocar a pintura das ruas
+  const netOnly = lod.roads !== 'mesh' && !!opts?.life;
+  if (opts?.realRoads && (lod.roads === 'mesh' || netOnly) && layers.transportation) {
     const ext = layers.transportation.extent, mRaw = (S * f) / ext;
     const getTiles = () => {
       const n = 2 ** mz, jobs = [];
       for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
         const ty = py + dy;
         if (ty < 0 || ty >= n) continue;
-        jobs.push((dx || dy ? mvt(mz, (((px + dx) % n) + n) % n, ty).catch(softFail({})) : Promise.resolve(layers)).then((l) => ({ dx, dy, layers: l })));
+        jobs.push((dx || dy ? mvt(mz, (((px + dx) % n) + n) % n, ty).then((l) => skipRoads(l, skip)).catch(softFail({})) : Promise.resolve(layers)).then((l) => ({ dx, dy, layers: l })));
       }
       return Promise.all(jobs);
     };
-    model = await roadModel(`${mz}/${px}/${py}/${Math.round(mRaw * 1e4)}`, getTiles, mRaw, async () => {
+    model = await roadModel(`${mz}/${px}/${py}/${Math.round(mRaw * 1e4)}${skip && '/-' + skip}`, getTiles, mRaw, async () => {
       const dz = Math.min(mz, DEM_MAX), s = (2 ** dz * 256) / 2 ** mz, B = 1.1;
       const sample = await demSampler(dz, (px - B) * s - 0.5, (py - B) * s - 0.5, (px + 1 + B) * s - 0.5, (py + 1 + B) * s - 0.5);
       return (u, v) => sample((px + u / ext) * s - 0.5, (py + v / ext) * s - 0.5);
     });
-    if (model.grade) {
+    if (model.grade && !netOnly) {
       // folga de 1,5 célula: todo vértice de célula tocada pela pista fica na cota da plataforma
       const W = N + 1, pad = d * 1.5;
       for (let j = 0; j <= N; j++) for (let i = 0; i <= N; i++) {
@@ -266,12 +283,15 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
   }
 
   // ---- ruas realistas (camada): perfil por tile vetorial + malhas deste bloco
-  let real = null, rmReal = null, smReal = null;
-  if (model) {
+  let real = null, rmReal = null, smReal = null, netArr = null;
+  if (model && netOnly) {
+    // só os eixos: as malhas são descartadas (a pista desses blocos continua pintada na textura)
+    netArr = buildRoads(model, { toChunk, E, m, gh, gh0, gn, L, net: true }, new Mesh(true), new Mesh(true)).net;
+  } else if (model) {
     rmReal = new Mesh(true); smReal = new Mesh(true);
     // área ocupada (prédio ou água): ali o aterro não cabe e a via elevada fica com muro de arrimo
     const occT = occupancy([...bldF, ...feats('water')], E / 8);
-    real = buildRoads(model, { toChunk, E, m, gh, gh0, gn, L, net: !!opts?.life, occ: (xm, zm) => occT(xm / m, zm / m) }, rmReal, smReal);
+    real = buildRoads(model, { toChunk, E, m, gh, gh0, gn, L, net: !!opts?.life, shoulder: COL.base, occ: (xm, zm) => occT(xm / m, zm / m) }, rmReal, smReal);
     // F1 (validação de fluxo): estrutura dentro do gabarito de uma pista é erro de projeto; avisa onde
     if (real.blocks.length) {
       console.warn(`[ruas] fluxo: ${real.blocks.length} bloqueio(s) no bloco ${z}/${x}/${y}`);
@@ -369,23 +389,8 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
   // vias
   const sorted = roadsList.filter((r) => !r.rail).sort((a, b) => a.st.rank - b.st.rank);
   const flatBridges = (!!opts?.riverBeds || !!water) && lod.roads !== 'mesh';
-  if (lod.roads === 'mesh') {
-    // só a calçada/acostamento: o asfalto é malha 3D
-    if (real) {
-      // só onde a via está no nível do chão (nada pintado embaixo de viaduto)
-      ctx.strokeStyle = COL.sidewalk;
-      for (const r of real.paint) { ctx.lineWidth = wU(r.w + 4.5); path([r.pts]); ctx.stroke(); }
-    } else for (const r of sorted) {
-      if (r.key === 'track' || r.key === 'pedestrian' || r.key === 'service') continue;
-      ctx.strokeStyle = COL.sidewalk; ctx.lineWidth = wU(r.w + 4.5); path(r.geom); ctx.stroke();
-    }
-  } else {
+  if (lod.roads !== 'mesh') { // com malha 3D nada é pintado: o chão fica como está sob o asfalto
     const major = lod.roads === 'major';
-    for (const r of sorted) {
-      if (major && !MAJOR.has(r.key)) continue;
-      if (flatBridges && r.p.brunnel === 'bridge') continue;
-      if (!major && r.key !== 'track' && r.key !== 'pedestrian') { ctx.strokeStyle = COL.sidewalk; ctx.lineWidth = wU(r.w + 4.5); path(r.geom); ctx.stroke(); }
-    }
     for (const r of sorted) {
       if (major && !MAJOR.has(r.key)) continue;
       if (flatBridges && r.p.brunnel === 'bridge') continue; // vira faixa reta (abaixo), não afunda no leito
@@ -688,6 +693,54 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     result.roads = bm.out(transfer);
   }
 
+  // ---- camada "Mapa das vias" (depuração): o dado de origem das ruas realistas — os eixos da camada
+  // transportation do tile vetorial, como vêm — desenhado por cima do 3D. Fita na cor do tipo, quadrado escuro em
+  // cada vértice do dado e seta a cada 15 m nas vias de mão única (no sentido do fluxo).
+  if (opts?.roadMap && lod.roads === 'mesh') {
+    const dm = new Mesh(true), HW = 0.35, UPY = 0.6, cV = L('#101010');
+    const DC = { motorway: '#e02020', trunk: '#e02020', primary: '#ff8c1a', secondary: '#ffd21a', tertiary: '#ffffff', minor: '#ffffff', service: '#9a9a9a', track: '#9a7a50', path: '#9a7a50' };
+    const P = (x, z) => [x, gh(x, z) + UPY, z];
+    const poly = (pts, c) => { const i = dm.v(...P(pts[0][0], pts[0][1]), 0, 1, 0, c); for (let k = 1; k < pts.length; k++) dm.v(...P(pts[k][0], pts[k][1]), 0, 1, 0, c); for (let k = 1; k < pts.length - 1; k++) dm.tri(i, i + k, i + k + 1, 0, 1, 0); };
+    const marks = [];
+    for (const ft of trans) {
+      if (ft.type !== 2) continue;
+      const p = ft.props, rail = p.class === 'rail' || p.class === 'transit';
+      const c = L(p.brunnel === 'tunnel' ? '#00c8ff' : p.brunnel === 'bridge' ? '#ff30d0' : rail ? '#7030c0' : p.ramp ? '#30d040' : DC[p.class] || '#606060');
+      const ow = p.oneway === 1 || p.oneway === -1 ? p.oneway : 0;
+      for (const r of ft.geom) {
+        let acc = 0;
+        for (let i = 0; i < r.length; i++) {
+          const ax = r[i][0] * m, az = r[i][1] * m;
+          if (ax >= 0 && ax <= S && az >= 0 && az <= S) marks.push([ax, az, i === 0 || i === r.length - 1 ? 0.9 : 0.5]);
+          if (i === r.length - 1) break;
+          const dx = r[i + 1][0] * m - ax, dz = r[i + 1][1] * m - az, len = Math.hypot(dx, dz);
+          if (len < 1e-3) continue;
+          // recorte do trecho no bloco (Liang–Barsky)
+          let t0 = 0, t1 = 1;
+          for (const [pp, qq] of [[-dx, ax], [dx, S - ax], [-dz, az], [dz, S - az]]) {
+            if (pp === 0) { if (qq < 0) t0 = 2; continue; }
+            const t = qq / pp; if (pp < 0) t0 = Math.max(t0, t); else t1 = Math.min(t1, t);
+          }
+          if (t0 < t1) {
+            const ux = dx / len, uz = dz / len, nx = -uz * HW, nz = ux * HW, ns = Math.max(1, Math.ceil(((t1 - t0) * len) / 10));
+            for (let s = 0; s < ns; s++) {
+              const a = t0 + ((t1 - t0) * s) / ns, b = t0 + ((t1 - t0) * (s + 1)) / ns, x0 = ax + dx * a, z0 = az + dz * a, x1 = ax + dx * b, z1 = az + dz * b;
+              poly([[x0 + nx, z0 + nz], [x1 + nx, z1 + nz], [x1 - nx, z1 - nz], [x0 - nx, z0 - nz]], c);
+            }
+            if (ow) for (let d = 15 - (acc % 15); d < len; d += 15) {
+              const t = d / len; if (t < t0 || t > t1) continue;
+              const x = ax + dx * t, z = az + dz * t, fx = ux * ow, fz = uz * ow;
+              poly([[x + fx * 1.6, z + fz * 1.6], [x - fx * 1.2 - fz * 1.3, z - fz * 1.2 + fx * 1.3], [x - fx * 1.2 + fz * 1.3, z - fz * 1.2 - fx * 1.3]], c);
+            }
+          }
+          acc += len;
+        }
+      }
+    }
+    for (const [x, z, h] of marks) poly([[x - h, z - h], [x + h, z - h], [x + h, z + h], [x - h, z + h]], cV); // vértices por cima das fitas
+    if (dm.i.length) result.dbg = dm.out(transfer);
+  }
+
   // ---- água: superfície plana no nível da margem
   if (water) {
     const wm = new Mesh(true), col = L(COL.water), ext = water.ext;
@@ -902,7 +955,19 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     ctx.restore();
     result.holes = true;
   }
-  if (real?.net) { result.net = real.net; transfer.push(result.net.buffer); } // camada "Vida": eixos das vias
+  if (real?.net) netArr = real.net;
+  if (netArr) {
+    // PONTOS DE ÔNIBUS do mapa (poi bus/bus_stop) que caem NESTE bloco (o tile repete na margem os dos vizinhos):
+    // vão no fim da rede como pedaços de 1 vértice, classe 20 — o trânsito prende cada um à via e ao sentido
+    const st = [];
+    for (const p of feats('poi')) {
+      if (p.type !== 1 || p.props.class !== 'bus' || p.props.subclass !== 'bus_stop') continue;
+      const q = p.geom[0][0];
+      if (q[0] >= 0 && q[0] < E && q[1] >= 0 && q[1] < E) st.push(1, 20, 0, 0, 0, 0, 0, 0, q[0] * m, 0, q[1] * m, 1);
+    }
+    if (st.length) { const a = new Float32Array(netArr.length + st.length); a.set(netArr); a.set(st, netArr.length); netArr = a; }
+  }
+  if (netArr) { result.net = netArr; transfer.push(result.net.buffer); } // camada "Vida": eixos das vias
   let texBlob = null; // pixels da textura do chão, para guardar o bloco em disco (crus: codificar PNG leva ~1 s)
   if (disk) try { texBlob = ctx.getImageData(0, 0, cv.width, cv.height); } catch { /* sem leitura: não guarda */ }
   result.tex = cv.transferToImageBitmap();

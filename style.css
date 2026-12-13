@@ -47,6 +47,7 @@ kbd { background: #24365e; border-radius: 4px; padding: 1px 6px; font-family: in
 #time-ctl input[type=range] { width: 170px; accent-color: #ffb648; cursor: pointer; }
 #time-label { min-width: 68px; font-variant-numeric: tabular-nums; white-space: nowrap; }
 #viewer-hint { position: absolute; left: 50%; bottom: calc(100% + 10px); transform: translateX(-50%); z-index: 6; font-size: 12px; color: #e8f0ff; background: rgba(10, 14, 22, 0.6); padding: 4px 12px; border-radius: 8px; pointer-events: none; white-space: nowrap; }
+#veh-hint { position: absolute; left: 50%; bottom: calc(100% + 44px); transform: translateX(-50%); z-index: 6; font-size: 13px; color: #fff; background: rgba(20, 44, 92, 0.88); border: 1px solid rgba(140, 180, 255, 0.5); padding: 5px 14px; border-radius: 8px; pointer-events: none; white-space: nowrap; }
 #loading-more { position: absolute; top: 14px; right: 14px; z-index: 6; font-size: 13px; background: rgba(14, 24, 44, 0.85); padding: 6px 12px; border-radius: 8px; }
 
 /* progresso da montagem */
@@ -56,15 +57,29 @@ kbd { background: #24365e; border-radius: 4px; padding: 1px 6px; font-family: in
 #progress-pct { margin-top: 6px; text-align: right; font-size: 13px; color: #9fb3d8; font-variant-numeric: tabular-nums; }
 
 /* ---------- Painéis laterais: camadas (direita) e trânsito (esquerda) ---------- */
-.side-panel { position: absolute; bottom: 80px; z-index: 7; width: 300px; max-height: calc(100vh - 120px); overflow: auto; background: rgba(14, 24, 44, 0.94); border: 1px solid rgba(140, 180, 255, 0.3); border-radius: 12px; padding: 10px 14px 12px; box-shadow: 0 8px 30px rgba(0,0,0,.45); font-size: 13px; }
+.side-panel { position: absolute; bottom: 80px; z-index: 7; width: 300px; max-height: calc(100vh - 120px); overflow: auto; scrollbar-width: thin; scrollbar-color: rgba(140, 180, 255, 0.35) transparent; background: rgba(14, 24, 44, 0.94); border: 1px solid rgba(140, 180, 255, 0.3); border-radius: 12px; padding: 10px 14px 12px; box-shadow: 0 8px 30px rgba(0,0,0,.45); font-size: 13px; }
 #layers-panel { right: 14px; }
-#traffic-panel { left: 14px; width: 330px; }
+#traffic-panel { left: 14px; width: min(640px, calc(100vw - 28px)); display: flex; flex-direction: column; overflow: hidden; padding-right: 6px; }
+#traffic-panel > .lp-head, #traffic-panel > .tp-stats, #traffic-panel > .tp-actions { flex: none; margin-right: 8px; }
+#traffic-panel .tp-stats { grid-template-columns: repeat(4, 1fr); }
+/* só os parâmetros rolam; duas colunas, cada grupo inteiro numa coluna */
+#traffic-panel .tp-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; columns: 2; column-gap: 18px; padding-right: 8px;
+  border-top: 1px solid rgba(140, 180, 255, 0.15); border-bottom: 1px solid rgba(140, 180, 255, 0.15); scrollbar-width: thin; scrollbar-color: rgba(140, 180, 255, 0.35) transparent; }
+#traffic-panel .tp-sec { break-inside: avoid; padding-bottom: 6px; }
+#traffic-panel .tp-sec label small { display: block; line-height: 1.3; }
+.side-panel::-webkit-scrollbar, .side-panel ::-webkit-scrollbar { width: 8px; }
+.side-panel::-webkit-scrollbar-track, .side-panel ::-webkit-scrollbar-track { background: transparent; }
+.side-panel::-webkit-scrollbar-thumb, .side-panel ::-webkit-scrollbar-thumb { background: rgba(140, 180, 255, 0.3); border-radius: 4px; }
+.side-panel::-webkit-scrollbar-thumb:hover, .side-panel ::-webkit-scrollbar-thumb:hover { background: rgba(140, 180, 255, 0.5); }
+@media (max-width: 700px) { #traffic-panel .tp-body { columns: 1; } #traffic-panel .tp-stats { grid-template-columns: 1fr 1fr; } }
 .side-panel .lp-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
 .side-panel .lp-head button { padding: 2px 8px; font-size: 13px; background: transparent; color: #9fb3d8; }
 .side-panel .lp-head button:hover { background: #24365e; color: #e8f0ff; }
 .side-panel .lp-group { margin: 10px 0 4px; font-size: 11px; text-transform: uppercase; letter-spacing: .06em; color: #8ea6d6; }
 .side-panel label { display: flex; align-items: center; gap: 7px; padding: 3px 0; cursor: pointer; }
 .side-panel label small { color: #8ea6d6; }
+.side-panel label.lp-child { margin-left: 22px; padding: 2px 0; }
+.side-panel .lp-swatch { flex: none; width: 12px; height: 12px; border-radius: 3px; border: 1px solid rgba(255, 255, 255, 0.35); }
 .side-panel input[type=checkbox] { accent-color: #4a84ff; margin: 0; }
 .side-panel .tp-row { display: grid; grid-template-columns: 1fr auto; gap: 0 8px; padding: 4px 0 2px; }
 .side-panel .tp-row output { font-variant-numeric: tabular-nums; color: #9fb3d8; }
@@ -115,3 +130,8 @@ body[data-cam="look"] #scene3d { cursor: move; }
 #attrib3d { position: absolute; right: 6px; bottom: 4px; z-index: 5; font: 11px system-ui, sans-serif; color: #333; background: rgba(255,255,255,.7); padding: 2px 6px; border-radius: 4px; }
 #attrib3d a { color: inherit; }
 #stats3d { position: absolute; left: 8px; bottom: 8px; z-index: 7; font: 12px monospace; color: #fff; background: rgba(0,0,0,.55); padding: 4px 8px; border-radius: 4px; pointer-events: none; }
+
+/* legenda da depuração no painel de trânsito */
+.tp-legend .tp-leg { display: flex; align-items: center; gap: 8px; padding: 2px 0; font-size: 12px; color: #c9d6ee; }
+.tp-legend .tp-sym { flex: none; display: inline-flex; gap: 2px; min-width: 20px; }
+.tp-legend .tp-sym svg { display: block; filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.8)); }
