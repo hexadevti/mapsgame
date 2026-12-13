@@ -26,11 +26,15 @@
       <span id="time-label">☀️ 10:00</span>
     </div>
     <button id="layers-btn" type="button" title="Liga e desliga as melhorias visuais">🗂️ Camadas (L)</button>
+    <button id="traffic-btn" type="button" title="Painel de controle do trânsito: volume, frota, motoristas, semáforos">🚦 Trânsito (T)</button>
+    <button id="cache-btn" type="button" title="O que está guardado em disco neste navegador: ver, exportar, importar, limpar">💾 Cache</button>
     <button id="copy-pos" type="button" title="Copia um link que reabre esta mesma vista (posição, altura e direção da câmera)">📍 Coordenadas</button>
     <button id="menu-btn" type="button">☰ Menu</button>
   </div>
   <!-- Painel de camadas (preenchido por src/layers/manager.js) -->
-  <div id="layers-panel" class="hidden"></div>
+  <div id="layers-panel" class="side-panel hidden"></div>
+  <!-- Painel de controle do trânsito (preenchido por src/life/traffic-panel.js) -->
+  <div id="traffic-panel" class="side-panel hidden"></div>
   <div id="loading-more" class="hidden"><span id="loading-more-text"></span></div>
 
   <!-- Menu -->
@@ -56,6 +60,7 @@
           <tr><td><kbd>Shift</kbd></td><td>Mais rápido</td></tr>
           <tr><td colspan="2"><strong>Geral</strong></td></tr>
           <tr><td><kbd>L</kbd></td><td>Camadas de melhoria</td></tr>
+          <tr><td><kbd>T</kbd></td><td>Controle de trânsito</td></tr>
           <tr><td><kbd>Esc</kbd></td><td>Menu</td></tr>
         </table>
       </details>

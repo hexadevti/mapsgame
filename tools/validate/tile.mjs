@@ -98,10 +98,10 @@ export async function buildChunk(t, i, j) {
   const occT = occupancy([...feats('building'), ...feats('water')], E / 8);
   const rm = new Rec(), sm = new Rec();
   // "Leito dos rios" desligado (gh0 = gh): o rebaixamento usa canvas 2D, que o Node não tem
-  const real = buildRoads(model, { toChunk, E, m, gh, gh0: gh, gn, L, occ: (xm, zm) => occT(xm / m, zm / m) }, rm, sm);
+  const real = buildRoads(model, { toChunk, E, m, gh, gh0: gh, gn, L, net: true, occ: (xm, zm) => occT(xm / m, zm / m) }, rm, sm);
   const ox = i * S, oz = j * S;
   return {
-    rm, sm, ox, oz,
+    rm, sm, ox, oz, net: real.net, // net: eixos das vias para o trânsito (life/net.js), em metros do BLOCO
     gh: (x, z) => gh(x - ox, z - oz),
     holes: real.holes.map((h) => ({ hw: h.hw * m, pts: h.pts.map((q) => [q[0] * m + ox, q[1] * m + oz]) })),
     blocks: real.blocks.map((b) => ({ ...b, x: b.x + ox, z: b.z + oz })),

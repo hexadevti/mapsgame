@@ -1,4 +1,4 @@
-// Vida (grupo de camadas "Vida"): trânsito, pedestres, sinalização e pássaros sobre a rede de vias do motor.
+// Vida (grupo de camadas "Vida"): trânsito e sinalização sobre a rede de vias do motor.
 //
 // Tudo sai de UMA rede: os eixos das vias de cada bloco próximo (z16), que o worker manda junto com as malhas
 // quando a opção `life` do mundo está ligada (engine/roads.js → packNet: eixo, cota final da pista, faixas, mão,
@@ -6,59 +6,88 @@
 //   - veículos: carros (hatch, sedã, SUV, picape), vans, ônibus, caminhões, carretas e motos; andam na faixa e
 //     na mão do país, seguem o da frente (distância segura), param no vermelho e no PARE, dão a vez nos
 //     cruzamentos, trocam de faixa quando travados; moto anda no corredor; ônibus para no ponto;
-//   - pedestres: andam pelas calçadas (ao lado da pista, no chão), atravessam nas esquinas, param um pouco;
 //   - sinalização: semáforos nos cruzamentos de vias importantes (dois tempos, onda por cruzamento), placas de
-//     PARE / dê a preferência nas vias menores e de velocidade máxima nas maiores;
-//   - pássaros: bandos em círculos sobre a cidade e planadores no alto.
-// Hora: a quantidade de carros, ônibus, caminhões e gente segue a curva do dia (picos da manhã e da tarde,
-// madrugada vazia, fim de semana mais calmo, caminhão de madrugada); faróis acendem ao anoitecer; pássaros
-// só de dia, mais ao amanhecer e ao entardecer. Lugar: mão inglesa onde se dirige pela esquerda, limites e
+//     PARE / dê a preferência nas vias menores e de velocidade máxima nas maiores.
+// Hora: a quantidade de carros, ônibus e caminhões segue a curva do dia (picos da manhã e da tarde,
+// madrugada vazia, fim de semana mais calmo, caminhão de madrugada); faróis acendem ao anoitecer. Lugar: mão inglesa onde se dirige pela esquerda, limites e
 // placas do país (km/h ou mph, PARE / ALTO / STOP), muita moto onde há muita moto, cor de táxi e de ônibus.
 //
 // Para tirar do projeto: apagar esta pasta e as linhas marcadas com "life" em app.js, engine/world.js,
 // engine/worker.js e engine/roads.js. Desligadas, as camadas não custam nada.
+//
+// Os números que dá para mexer com a simulação rodando estão em TP (tabela TP_DEFS, logo abaixo); quem mostra e
+// muda é o painel de trânsito (life/traffic-panel.js).
 
 import * as THREE from 'three';
+import { BUSWAY, hash2, sample, Net, laneOffset, junctionCurve, movements, exitLane } from './net.js';
 
 // ------------------------------------------------------------------------------------------------ tabelas
-const RANK = [6, 5, 4, 3, 2, 1, 1, 0, 0, 0]; // motorway, trunk, primary, secondary, tertiary, minor, busway, service, track, pedestrian
-const BUSWAY = 6, SERVICE = 7, PEDWAY = 9;
-const R_VEH = 650, R_PED = 330, MAXV = 520, MAXP = 420, MAXB = 400;
-// veículos por km de faixa no pico, por classe; pedestres por km de via (as duas calçadas) no pico
+const MAXV = 3000; // capacidade das malhas instanciadas (teto do painel)
+// veículos por km de faixa no pico, por classe
 const V_DENS = [20, 20, 22, 19, 12, 4.5, 1.5];
-const P_DENS = [0, 0, 60, 55, 40, 16, 20, 6, 0, 80];
 // peso de cada classe na escolha do caminho num cruzamento
 const ROUTE_W = [6, 5, 4, 3, 2, 0.8, 0];
 // curva do dia (0–23 h): fração do pico
 const DAY_V = [0.10, 0.06, 0.05, 0.05, 0.08, 0.22, 0.55, 0.90, 1.0, 0.80, 0.70, 0.72, 0.78, 0.74, 0.72, 0.76, 0.86, 1.0, 0.98, 0.80, 0.58, 0.42, 0.30, 0.18];
 const END_V = [0.16, 0.12, 0.08, 0.06, 0.05, 0.07, 0.12, 0.22, 0.36, 0.50, 0.62, 0.70, 0.72, 0.68, 0.64, 0.64, 0.66, 0.68, 0.66, 0.60, 0.52, 0.44, 0.34, 0.24];
-const DAY_P = [0.04, 0.02, 0.01, 0.01, 0.02, 0.10, 0.35, 0.75, 0.90, 0.70, 0.65, 0.80, 1.0, 0.95, 0.70, 0.65, 0.70, 0.90, 1.0, 0.75, 0.50, 0.32, 0.18, 0.08];
-const END_P = [0.08, 0.05, 0.03, 0.02, 0.02, 0.04, 0.10, 0.20, 0.35, 0.55, 0.75, 0.90, 0.95, 0.85, 0.80, 0.85, 0.90, 0.90, 0.80, 0.65, 0.50, 0.38, 0.25, 0.14];
 const BUS_F = [0.15, 0.05, 0.03, 0.03, 0.2, 0.7, 1.0, 1.0, 1.0, 0.8, 0.7, 0.7, 0.7, 0.7, 0.7, 0.8, 0.9, 1.0, 1.0, 0.9, 0.7, 0.6, 0.45, 0.3];
 const TRUCK_F = [2.6, 2.8, 2.8, 2.6, 2.2, 1.4, 0.8, 0.5, 0.6, 0.9, 1.0, 1.0, 0.9, 1.0, 1.0, 0.9, 0.6, 0.4, 0.5, 0.8, 1.2, 1.8, 2.2, 2.5];
-const BIRD_F = [0, 0, 0, 0, 0, 0.5, 1.0, 1.0, 0.85, 0.7, 0.55, 0.5, 0.45, 0.45, 0.5, 0.6, 0.8, 1.0, 0.9, 0.3, 0, 0, 0, 0];
+// parâmetros do painel de trânsito: { id, grupo, nome, descrição, faixa, padrão }. `sig` = muda o plano dos
+// semáforos; `pool` = muda quantos veículos cabem (refaz a conta na hora)
+const TP_DEFS = [
+  { id: 'density', group: 'Volume', name: 'Volume de trânsito', desc: 'multiplica a quantidade de veículos que a hora e as vias pedem', min: 0, max: 10, step: 0.05, def: 1, unit: '×', pool: 1 },
+  { id: 'useHour', group: 'Volume', name: 'Seguir a hora do dia', desc: 'desligado, é sempre horário de pico', type: 'bool', def: true, pool: 1 },
+  { id: 'maxVeh', group: 'Volume', name: 'Máximo de veículos', desc: 'teto de veículos simulados ao mesmo tempo', min: 20, max: MAXV, step: 10, def: 520, unit: '', pool: 1 },
+  { id: 'radius', group: 'Volume', name: 'Raio da área viva', desc: 'distância da câmera até onde há trânsito (limitado aos blocos com rede de vias)', min: 200, max: 2500, step: 50, def: 650, unit: ' m', pool: 1 },
+  { id: 'mixCars', group: 'Frota', name: 'Carros', desc: 'peso dos carros e vans no sorteio de cada veículo novo', min: 0, max: 3, step: 0.05, def: 1, unit: '×' },
+  { id: 'mixMotos', group: 'Frota', name: 'Motos', desc: 'peso das motos (sobre a proporção do país)', min: 0, max: 3, step: 0.05, def: 1, unit: '×' },
+  { id: 'mixBus', group: 'Frota', name: 'Ônibus', desc: 'peso dos ônibus', min: 0, max: 3, step: 0.05, def: 1, unit: '×' },
+  { id: 'mixTrucks', group: 'Frota', name: 'Caminhões', desc: 'peso dos caminhões e carretas', min: 0, max: 3, step: 0.05, def: 1, unit: '×' },
+  { id: 'speed', group: 'Motoristas', name: 'Velocidade', desc: 'sobre a velocidade máxima de cada via', min: 0.3, max: 4, step: 0.05, def: 1, unit: '×' },
+  { id: 'accel', group: 'Motoristas', name: 'Aceleração', desc: 'sobre a aceleração de cada tipo de veículo', min: 0.4, max: 2.5, step: 0.05, def: 1, unit: '×' },
+  { id: 'gap', group: 'Motoristas', name: 'Distância do veículo da frente', desc: 'maior = mais espaço parado e freada mais cedo', min: 0.5, max: 3, step: 0.05, def: 1, unit: '×' },
+  { id: 'yieldGap', group: 'Motoristas', name: 'Cautela nos cruzamentos', desc: 'folga de tempo exigida de quem vem na preferencial antes de entrar', min: 0.4, max: 2.5, step: 0.05, def: 1, unit: '×' },
+  { id: 'laneChange', group: 'Motoristas', name: 'Troca de faixa', desc: 'travado ou lento, tenta a faixa do lado (a troca para virar continua valendo)', type: 'bool', def: true },
+  { id: 'react', group: 'Motoristas', name: 'Tempo de reação', desc: 'tempo preso no trânsito até o motorista reconsiderar: trocar de faixa, buscar outra saída, aceitar brecha menor', min: 1, max: 30, step: 1, def: 4, unit: ' s' },
+  { id: 'patience', group: 'Motoristas', name: 'Paciência', desc: 'tempo parado (fora do sinal) até o veículo ser retirado da rua', min: 20, max: 300, step: 5, def: 90, unit: ' s' },
+  { id: 'busStops', group: 'Motoristas', name: 'Paradas de ônibus', desc: 'ônibus param no ponto a cada poucas quadras', type: 'bool', def: true },
+  { id: 'green', group: 'Semáforos', name: 'Tempo de verde', desc: 'sobre o verde de cada cruzamento (que depende das vias)', min: 0.3, max: 3, step: 0.05, def: 1, unit: '×', sig: 1 },
+  { id: 'yellow', group: 'Semáforos', name: 'Amarelo', desc: 'duração do amarelo', min: 2, max: 8, step: 0.5, def: 4, unit: ' s', sig: 1 },
+  { id: 'allRed', group: 'Semáforos', name: 'Vermelho geral', desc: 'todos fechados entre um tempo e outro, para esvaziar o cruzamento', min: 0, max: 6, step: 0.5, def: 2, unit: ' s', sig: 1 },
+  { id: 'trainHeadway', group: 'Trens e metrôs', name: 'Intervalo entre trens', desc: 'tempo entre uma composição e a próxima em cada via', min: 20, max: 300, step: 5, def: 90, unit: ' s' },
+  { id: 'trainSpeed', group: 'Trens e metrôs', name: 'Velocidade dos trens', desc: 'sobre 72 km/h (trem), 61 km/h (metrô) e 32 km/h (bonde/VLT)', min: 0.3, max: 2, step: 0.05, def: 1, unit: '×' },
+  { id: 'timeScale', group: 'Simulação', name: 'Ritmo da simulação', desc: '0 = parada; 1 = tempo real', min: 0, max: 30, step: 0.25, def: 1, unit: '×' },
+];
+const TP_STORE = 'mapsgame.traffic.v1';
+const TP = Object.fromEntries(TP_DEFS.map((d) => [d.id, d.def]));
+try {
+  const sv = JSON.parse(globalThis.localStorage?.getItem(TP_STORE) || '{}');
+  for (const d of TP_DEFS) if (typeof sv[d.id] === typeof d.def) TP[d.id] = d.type === 'bool' ? sv[d.id] : Math.min(d.max, Math.max(d.min, sv[d.id]));
+} catch { /* sem armazenamento */ }
+const MIX = { cars: 'mixCars', motos: 'mixMotos', bus: 'mixBus', trucks: 'mixTrucks' };
+// plano de um semáforo: verdes próprios do cruzamento (b0, b1) × o ajuste do painel
+function tuneCtl(c) { c.g0 = c.b0 * TP.green; c.g1 = c.b1 * TP.green; c.Y = TP.yellow; c.AR = TP.allRed; c.cyc = c.g0 + c.g1 + 2 * (c.Y + c.AR); c.code = -1; }
 const tab = (T, h) => { h = ((h % 24) + 24) % 24; const i = Math.floor(h), f = h - i; return T[i] + (T[(i + 1) % 24] - T[i]) * f; };
 const WEEKEND = [0, 6].includes(new Date().getDay());
 const rnd = Math.random;
-const hash2 = (x, z) => { const s = Math.sin(x * 12.9898 + z * 78.233) * 43758.5453; return s - Math.floor(s); };
 const pickW = (items, wOf) => { let t = 0; for (const it of items) t += wOf(it); let r = rnd() * t; for (const it of items) { r -= wOf(it); if (r <= 0) return it; } return items[items.length - 1]; };
 const hex = (h) => { const c = new THREE.Color(h); return [c.r, c.g, c.b]; }; // linear
 
 // país pelo ponto do cenário (caixas aproximadas): mão, unidade, placas, frota
 function regionOf(lat, lng) {
   const B = (a, b, c, d) => lat >= a && lat <= b && lng >= c && lng <= d;
-  const R = { id: 'eu', left: false, mph: false, rect: false, stop: 'STOP', limits: [110, 90, 50, 50, 50, 30, 50], moto: 0.05, taxi: '#e8c21a', bus: ['#c9cdd2', '#2c5fa8', '#d8d8d8'], soar: 0.5 };
-  if (B(-34, 5.3, -74, -34.7)) Object.assign(R, { id: 'br', stop: 'PARE', limits: [90, 70, 50, 50, 40, 30, 50], moto: 0.2, taxi: '#f2f2f0', bus: ['#1d62b3', '#1f8a4c', '#c8102e', '#e8b40f', '#ef7d1a', '#6a2c8c', '#8a8d91'], soar: 1 });
-  else if (B(14, 32.7, -118, -86)) Object.assign(R, { id: 'mx', stop: 'ALTO', limits: [110, 80, 60, 50, 40, 30, 50], moto: 0.12, taxi: '#e83c8c', soar: 1 });
-  else if (B(-56, 14, -92, -34)) Object.assign(R, { id: 'la', stop: 'PARE', limits: [100, 80, 60, 50, 40, 30, 50], moto: 0.18, taxi: '#f0c419', soar: 1 });
+  const R = { id: 'eu', left: false, mph: false, rect: false, stop: 'STOP', limits: [110, 90, 50, 50, 50, 30, 50], moto: 0.05, taxi: '#e8c21a', bus: ['#c9cdd2', '#2c5fa8', '#d8d8d8'] };
+  if (B(-34, 5.3, -74, -34.7)) Object.assign(R, { id: 'br', stop: 'PARE', limits: [90, 70, 50, 50, 40, 30, 50], moto: 0.2, taxi: '#f2f2f0', bus: ['#1d62b3', '#1f8a4c', '#c8102e', '#e8b40f', '#ef7d1a', '#6a2c8c', '#8a8d91'] });
+  else if (B(14, 32.7, -118, -86)) Object.assign(R, { id: 'mx', stop: 'ALTO', limits: [110, 80, 60, 50, 40, 30, 50], moto: 0.12, taxi: '#e83c8c' });
+  else if (B(-56, 14, -92, -34)) Object.assign(R, { id: 'la', stop: 'PARE', limits: [100, 80, 60, 50, 40, 30, 50], moto: 0.18, taxi: '#f0c419' });
   else if (B(24.5, 49.5, -125, -66)) Object.assign(R, { id: 'us', mph: true, rect: true, limits: [65, 55, 40, 35, 30, 25, 30], moto: 0.02, taxi: '#f7c81e', bus: ['#e9e9e6', '#2a62ac', '#d9dadc'] });
   else if (B(41.5, 72, -141, -52)) Object.assign(R, { id: 'ca', rect: true, limits: [100, 80, 60, 50, 50, 40, 50], moto: 0.02 });
   else if (B(49.8, 61, -10.8, 1.9)) Object.assign(R, { id: 'uk', left: true, mph: true, limits: [70, 60, 40, 30, 30, 20, 30], moto: 0.03, taxi: '#141414', bus: ['#d11f2a'] });
   else if (B(24, 46, 123, 146)) Object.assign(R, { id: 'jp', left: true, limits: [100, 60, 60, 50, 40, 30, 40], moto: 0.08, taxi: '#1b1b1b', bus: ['#e7e3d6', '#2f8f5b', '#c7d6e8'] });
   else if (B(-48, -9, 112, 180)) Object.assign(R, { id: 'au', left: true, limits: [110, 80, 60, 60, 50, 40, 50], moto: 0.03, taxi: '#f2f2f2' });
-  else if (B(5, 37, 60.5, 97.5)) Object.assign(R, { id: 'in', left: true, limits: [100, 80, 60, 50, 40, 30, 40], moto: 0.38, taxi: '#f2c318', soar: 1 });
-  else if (B(-11, 20.5, 95, 141) && !B(8.5, 20.5, 105.7, 141)) Object.assign(R, { id: 'sea', left: true, limits: [110, 90, 60, 50, 40, 30, 40], moto: 0.4, taxi: '#3aa0e0', soar: 1 });
-  else if (B(-35, -8, 11, 41) || B(-12, 5, 29, 42)) Object.assign(R, { id: 'af', left: true, limits: [120, 100, 60, 60, 50, 40, 50], moto: 0.1, taxi: '#f1f1ef', soar: 1 });
+  else if (B(5, 37, 60.5, 97.5)) Object.assign(R, { id: 'in', left: true, limits: [100, 80, 60, 50, 40, 30, 40], moto: 0.38, taxi: '#f2c318' });
+  else if (B(-11, 20.5, 95, 141) && !B(8.5, 20.5, 105.7, 141)) Object.assign(R, { id: 'sea', left: true, limits: [110, 90, 60, 50, 40, 30, 40], moto: 0.4, taxi: '#3aa0e0' });
+  else if (B(-35, -8, 11, 41) || B(-12, 5, 29, 42)) Object.assign(R, { id: 'af', left: true, limits: [120, 100, 60, 60, 50, 40, 50], moto: 0.1, taxi: '#f1f1ef' });
   else if (B(22.1, 22.6, 113.8, 114.5)) Object.assign(R, { id: 'hk', left: true, limits: [110, 80, 50, 50, 50, 30, 50], taxi: '#c8102e', bus: ['#d11f2a', '#e8c21a'] });
   R.ms = R.limits.map((v) => (v * (R.mph ? 1.609 : 1)) / 3.6);
   R.side = R.left ? -1 : 1;
@@ -225,9 +254,6 @@ function motoGeo(bag) {
 const CAR_COL = [['#e9e9e6', 30], ['#b9bcc0', 21], ['#101113', 17], ['#5b5f64', 14], ['#a3141a', 6], ['#1d3f7a', 5], ['#3b2416', 1.5], ['#c9b48a', 1.5], ['#2f5a3c', 1.2], ['#d4611c', 0.9], ['#e0b81c', 0.9], ['#7a1f3d', 1]];
 const TRUCK_COL = [['#ececea', 50], ['#b9bcc0', 10], ['#a3141a', 12], ['#1d3f7a', 12], ['#e0a41c', 6], ['#2f6a3c', 6], ['#e86a1c', 4]];
 const MOTO_COL = [['#101113', 30], ['#a3141a', 25], ['#1d3f7a', 14], ['#e9e9e6', 14], ['#d4611c', 8], ['#2f8a3c', 5], ['#e0b81c', 4]];
-const SHIRT = ['#e8e6e0', '#1f2a44', '#8a1c22', '#2f5f8f', '#3c3c3e', '#d9b23a', '#4d7a4a', '#c05a2e', '#7e4a8a', '#9aa5ad', '#111214', '#e39ab0', '#2aa39a', '#f1efe9', '#5a3b28'];
-const PANTS = ['#1c2333', '#2b2b2d', '#3d4a66', '#5a4a3a', '#101012', '#6b6f75', '#2e3b2c', '#8a7a62'];
-const SKIN = ['#f0c8a8', '#d9a47c', '#b97f55', '#8d5a3a', '#5c3a26', '#e6b592'];
 
 // tipos de veículo: medidas, aceleração (m/s²), fator sobre a velocidade da via
 const KIND = { hatch: 'cars', sedan: 'cars', suv: 'cars', pickup: 'cars', van: 'cars', bus: 'bus', truck: 'trucks', semi: 'trucks', moto: 'motos', motobox: 'motos' };
@@ -252,184 +278,6 @@ function radialTex(stops) {
   const t = new THREE.CanvasTexture(cv); t.colorSpace = THREE.SRGBColorSpace; return t;
 }
 
-// ------------------------------------------------------------------------------------------------ rede
-// amostra de um trecho na distância sA (a partir da ponta a): posição, tangente a→b suavizada e rampa
-const SMP = { x: 0, y: 0, z: 0, tx: 0, tz: 1, g: 0 };
-function sample(e, sA, ag) {
-  const cum = e.cum, n = e.n; let k = ag.k;
-  if (k > n - 2) k = n - 2; if (k < 0) k = 0;
-  while (k < n - 2 && cum[k + 1] < sA) k++;
-  while (k > 0 && cum[k] > sA) k--;
-  ag.k = k;
-  const l = cum[k + 1] - cum[k] || 1e-6, t = Math.min(1, Math.max(0, (sA - cum[k]) / l)), u = 1 - t;
-  SMP.x = e.x[k] * u + e.x[k + 1] * t; SMP.y = e.y[k] * u + e.y[k + 1] * t; SMP.z = e.z[k] * u + e.z[k + 1] * t;
-  let tx = e.tx[k] * u + e.tx[k + 1] * t, tz = e.tz[k] * u + e.tz[k + 1] * t; const tl = Math.hypot(tx, tz) || 1;
-  SMP.tx = tx / tl; SMP.tz = tz / tl; SMP.g = (e.y[k + 1] - e.y[k]) / l;
-  return SMP;
-}
-
-class Net {
-  constructor() { this.chunks = new Map(); this.edges = []; this.nodes = []; this.ctls = []; this.ver = 0; this.eid = 0; }
-
-  /** Acompanha os blocos z16 visíveis com rede; devolve true se o grafo mudou. */
-  sync(world, side) {
-    const want = new Map();
-    for (const c of world.visible) if (c.z === 16 && c.net && c.net.length) want.set(c.key, c);
-    let changed = false;
-    for (const [k, rec] of this.chunks) if (want.get(k)?.net !== rec.net) { for (const e of rec.edges) e.dead = true; this.chunks.delete(k); changed = true; }
-    for (const [k, c] of want) if (!this.chunks.has(k)) { this.chunks.set(k, { net: c.net, edges: this.parse(c) }); changed = true; }
-    if (changed) this.relink(side);
-    return changed;
-  }
-
-  parse(c) {
-    const A = c.net, ox = c.box.x0, oz = c.box.z0, S = c.box.S, pieces = [];
-    for (let i = 0; i < A.length;) {
-      const n = A[i]; pieces.push({ n, cls: A[i + 1], lanes: A[i + 2], lw: A[i + 3], w: A[i + 4], ow: A[i + 5], kind: A[i + 6], ramp: A[i + 7], o: i + 8 });
-      i += 8 + n * 3;
-    }
-    // nó = ponta de pedaço ou vértice em comum com outro pedaço (as vias que se cruzam em nível dividem o vértice)
-    const grid = new Map(), cell = (x, z) => Math.floor(x * 2) * 73856 + Math.floor(z * 2);
-    pieces.forEach((p, pi) => { for (let k = 0; k < p.n; k++) { const c2 = cell(A[p.o + k * 3], A[p.o + k * 3 + 2]); let l = grid.get(c2); if (!l) grid.set(c2, (l = [])); l.push(pi, k); } });
-    const edges = [];
-    pieces.forEach((p, pi) => {
-      const cuts = [0];
-      for (let k = 1; k < p.n - 1; k++) {
-        const x = A[p.o + k * 3], y = A[p.o + k * 3 + 1], z = A[p.o + k * 3 + 2]; let hit = false;
-        for (let dx = -0.5; dx <= 0.5 && !hit; dx += 0.5) for (let dz = -0.5; dz <= 0.5 && !hit; dz += 0.5) {
-          const l = grid.get(cell(x + dx, z + dz)); if (!l) continue;
-          for (let j = 0; j < l.length; j += 2) {
-            if (l[j] === pi) continue;
-            const q = pieces[l[j]], o = q.o + l[j + 1] * 3;
-            if (Math.abs(A[o] - x) < 0.35 && Math.abs(A[o + 2] - z) < 0.35 && Math.abs(A[o + 1] - y) < 1.5) { hit = true; break; }
-          }
-        }
-        if (hit) cuts.push(k);
-      }
-      cuts.push(p.n - 1);
-      for (let ci = 0; ci < cuts.length - 1; ci++) {
-        const k0 = cuts[ci], n = cuts[ci + 1] - k0 + 1;
-        const e = { id: this.eid++, cls: p.cls, rank: RANK[p.cls] ?? 0, lanes: Math.max(1, Math.round(p.lanes)), lw: p.lw, w: p.w, ow: p.ow, kind: p.kind, ramp: p.ramp, n,
-          x: new Float32Array(n), y: new Float32Array(n), z: new Float32Array(n), tx: new Float32Array(n), tz: new Float32Array(n), cum: new Float32Array(n), len: 0,
-          na: null, nb: null, ena: null, enb: null, q: [[], []], dead: false };
-        for (let k = 0; k < n; k++) {
-          const o = p.o + (k0 + k) * 3; e.x[k] = A[o] + ox; e.y[k] = A[o + 1]; e.z[k] = A[o + 2] + oz;
-          if (k) e.cum[k] = e.cum[k - 1] + Math.hypot(e.x[k] - e.x[k - 1], e.z[k] - e.z[k - 1]);
-        }
-        e.len = e.cum[n - 1];
-        if (e.len < 0.05) continue;
-        for (let k = 0; k < n; k++) {
-          const a = Math.max(0, k - 1), b = Math.min(n - 1, k + 1), l = Math.hypot(e.x[b] - e.x[a], e.z[b] - e.z[a]) || 1;
-          e.tx[k] = (e.x[b] - e.x[a]) / l; e.tz[k] = (e.z[b] - e.z[a]) / l;
-        }
-        // ponta na divisa do bloco: a via continua no bloco vizinho (se ele não está carregado, é borda da área viva)
-        const edgeOf = (k) => { const lx = e.x[k] - ox, lz = e.z[k] - oz; return lx < 0.4 || lz < 0.4 || lx > S - 0.4 || lz > S - 0.4; };
-        e.openA = edgeOf(0); e.openB = edgeOf(n - 1);
-        e.nd = e.ow ? e.lanes : Math.max(1, e.lanes >> 1);                // faixas por sentido
-        e.lwd = e.ow ? e.lw : Math.min(e.lw, e.w / 2 / e.nd);
-        e.mx = (e.x[0] + e.x[n - 1]) / 2; e.mz = (e.z[0] + e.z[n - 1]) / 2;
-        edges.push(e);
-      }
-    });
-    return edges;
-  }
-
-  relink(side = 1) {
-    this.ver++;
-    this.edges = []; this.nodes = []; this.ctls = [];
-    const grid = new Map(), cell = (x, z) => Math.floor(x * 2) * 73856 + Math.floor(z * 2);
-    const nodeAt = (x, y, z) => {
-      for (let dx = -0.5; dx <= 0.5; dx += 0.5) for (let dz = -0.5; dz <= 0.5; dz += 0.5) {
-        const l = grid.get(cell(x + dx, z + dz)); if (!l) continue;
-        for (const n of l) if (Math.abs(n.x - x) < 0.4 && Math.abs(n.z - z) < 0.4 && Math.abs(n.y - y) < 1.5) return n;
-      }
-      const n = { id: this.nodes.length, x, y, z, e: [], ve: 0, ctl: null, box: [], open: false };
-      this.nodes.push(n); const c = cell(x, z); let l = grid.get(c); if (!l) grid.set(c, (l = [])); l.push(n);
-      return n;
-    };
-    for (const rec of this.chunks.values()) for (const e of rec.edges) {
-      this.edges.push(e);
-      const L = e.n - 1;
-      e.na = nodeAt(e.x[0], e.y[0], e.z[0]); e.nb = nodeAt(e.x[L], e.y[L], e.z[L]);
-      // braço: direção para fora do nó; `arr` = dá para chegar ao nó por aqui; `dep` = dá para sair
-      e.ena = { edge: e, end: 0, dx: e.tx[0], dz: e.tz[0], arr: e.ow !== 1, dep: e.ow !== -1, ph: -2, stop: 0, axis: 0, sd: 2, ped: 0, pw: 0 };
-      e.enb = { edge: e, end: 1, dx: -e.tx[L], dz: -e.tz[L], arr: e.ow !== -1, dep: e.ow !== 1, ph: -2, stop: 0, axis: 0, sd: 2, ped: 0, pw: 0 };
-      e.na.e.push(e.ena); e.nb.e.push(e.enb);
-    }
-    const sigNodes = [];
-    for (const n of this.nodes) {
-      const ve = n.e.filter((en) => en.edge.cls <= BUSWAY);
-      n.ve = ve.length;
-      n.open = n.e.length === 1 && (n.e[0].end === 0 ? n.e[0].edge.openA : n.e[0].edge.openB);
-      if (ve.length < 3) continue;
-      // eixo principal = o do braço de maior classe; quem está alinhado com ele é o tempo 0 (e a via preferencial)
-      ve.sort((a, b) => b.edge.rank - a.edge.rank || b.edge.w - a.edge.w);
-      const m = ve[0]; let r1 = -1, arr0 = false, arr1 = false, bad = false;
-      for (const en of ve) {
-        const cs = Math.abs(en.dx * m.dx + en.dz * m.dz);
-        en.axis = cs > 0.77 ? 0 : 1;
-        if (en.axis) { r1 = Math.max(r1, en.edge.rank); arr1 ||= en.arr; } else arr0 ||= en.arr;
-        if (en.edge.kind || en.edge.ramp || en.edge.rank >= 5) bad = true;
-        // linha de retenção: antes da borda da via cruzada
-        let sd = 2;
-        for (const o of ve) if (o !== en && Math.abs(o.dx * en.dx + o.dz * en.dz) < 0.8) sd = Math.max(sd, o.edge.w / 2 + 1.2);
-        en.sd = Math.min(sd, en.edge.len * 0.45);
-      }
-      const r0 = m.edge.rank;
-      n.r0 = r0; n.r1 = r1;
-      if (!bad && arr0 && arr1 && ((r0 >= 3 && r1 >= 2) || (r0 >= 4 && r1 >= 1 && hash2(Math.round(n.x), Math.round(n.z)) < 0.4))) sigNodes.push(n);
-      else for (const en of ve) if (en.axis && en.arr && en.edge.rank < r0) en.stop = en.edge.ramp ? 2 : 1; // 1 = PARE, 2 = dê a preferência
-    }
-    // semáforos: nós a menos de 32 m (as pistas de uma avenida dupla) formam UM cruzamento, com um plano só
-    const used = new Set();
-    for (const n of sigNodes) {
-      if (used.has(n)) continue;
-      const grp = [n]; used.add(n);
-      for (let i = 0; i < grp.length; i++) for (const o of sigNodes) if (!used.has(o) && Math.hypot(o.x - grp[i].x, o.z - grp[i].z) < 32) { used.add(o); grp.push(o); }
-      const best = grp.reduce((a, b) => (b.r0 > a.r0 ? b : a));
-      const m = best.e.filter((en) => en.edge.cls <= BUSWAY).sort((a, b) => b.edge.rank - a.edge.rank || b.edge.w - a.edge.w)[0];
-      const r0 = Math.max(...grp.map((g) => g.r0)), r1 = Math.max(...grp.map((g) => g.r1));
-      const g0 = 26 + r0 * 5, g1 = 18 + r1 * 4, Y = 4, AR = 2;
-      const ctl = { g0, g1, Y, AR, cyc: g0 + g1 + 2 * (Y + AR), off: hash2(Math.round(best.x / 8), Math.round(best.z / 8)) * 120, code: -1, heads: [] };
-      for (const g of grp) {
-        g.ctl = ctl;
-        for (const en of g.e) {
-          if (en.edge.cls > BUSWAY) continue;
-          en.ph = Math.abs(en.dx * m.dx + en.dz * m.dz) > 0.77 ? 0 : 1;
-          en.stop = 0;
-        }
-      }
-      for (const g of grp) for (const en of g.e) { // trecho dentro do cruzamento (entre as duas pistas): sempre livre
-        const o = en.end === 0 ? en.edge.nb : en.edge.na;
-        if (o.ctl === ctl && en.edge.len < 45) en.ph = -1;
-      }
-      this.ctls.push(ctl);
-    }
-    // braços em volta de cada nó (para as esquinas dos pedestres); faixa de pedestres e linha de retenção;
-    // pontos de entrada e de saída de cada braço na área do cruzamento (conflito entre movimentos)
-    for (const n of this.nodes) {
-      for (const en of n.e) en.ang = Math.atan2(en.dz, en.dx);
-      n.e.sort((a, b) => a.ang - b.ang);
-      n.e.forEach((en, i) => {
-        const e = en.edge; en.idx = i;
-        // pistas que chegam quase paralelas (junção em ângulo fechado): as duas se sobrepõem antes do nó, numa zona de entrelaçamento
-        en.mg = null;
-        if (en.arr && e.cls <= BUSWAY) for (const o of n.e) {
-          if (o === en || !o.arr || o.edge.cls > BUSWAY) continue;
-          const dt = en.dx * o.dx + en.dz * o.dz; if (dt < 0.88) continue;
-          const sn = Math.sqrt(Math.max(0, 1 - dt * dt));
-          (en.mg ||= []).push({ o, sn, z: Math.min(70, 5 / Math.max(0.07, sn)) + en.sd });
-        }
-        en.zebra = n.ve >= 3 && e.cls <= BUSWAY && !e.kind && !e.ramp && e.rank < 5 && e.len > 2 * en.sd + 16 && (n.ctl ? en.ph >= 0 : en.stop > 0 || n.r0 <= 2);
-        en.xd = Math.min(en.sd + 1.7, e.len / 2);            // eixo da faixa de pedestres (ou do canto da calçada)
-        en.sl = en.zebra ? en.sd + 4.4 : en.sd;              // linha de retenção: onde para a frente do carro
-        const off = e.ow ? 0 : e.w / 4, rx = en.dz * side, rz = -en.dx * side; // direita de quem chega ao nó
-        en.inX = n.x + en.dx * en.sd + rx * off; en.inZ = n.z + en.dz * en.sd + rz * off;
-        en.outX = n.x + en.dx * en.sd - rx * off; en.outZ = n.z + en.dz * en.sd - rz * off;
-      });
-    }
-  }
-}
 // estado de um tempo do semáforo: 0 verde, 1 amarelo, 2 vermelho
 function sigState(ctl, ph, t) {
   if (ph < 0) return 0;
@@ -442,7 +290,6 @@ function sigState(ctl, ph, t) {
 // saída de outro; dois movimentos conflitam se os segmentos se cruzam ou chegam ao mesmo braço. Só entra na
 // área do cruzamento quem não conflita com quem já está nela, e dá a vez a quem tem preferência e vem chegando
 // (via preferencial sobre PARE; quem segue reto sobre quem cruza a contramão para virar).
-const SC = { k: 0 };
 function segX(ax, az, bx, bz, cx, cz, dx, dz) {
   const d1 = (bx - ax) * (cz - az) - (bz - az) * (cx - ax), d2 = (bx - ax) * (dz - az) - (bz - az) * (dx - ax);
   const d3 = (dx - cx) * (az - cz) - (dz - cz) * (ax - cx), d4 = (dx - cx) * (bz - cz) - (dz - cz) * (bx - cx);
@@ -522,10 +369,11 @@ class Vehicles {
   // sorteia o tipo conforme a via, a hora e o lugar
   pickType(e, h) {
     const K = this.L.kinds;
-    if (e.cls === BUSWAY) return K.has('bus') ? this.T.bus : null;
+    if (e.cls === BUSWAY) return K.has('bus') && TP.mixBus > 0 ? this.T.bus : null;
     const R = this.L.region, big = e.rank >= 5 ? 2.5 : e.rank <= 1 ? 0.3 : 1, tf = tab(TRUCK_F, h), mt = R.moto * 100;
     const W = [['hatch', 30], ['sedan', 26], ['suv', 18], ['pickup', 6], ['van', 5 + tf], ['bus', e.rank >= 2 && e.rank <= 4 ? 4.5 * tab(BUS_F, h) : e.rank === 1 ? 0.6 * tab(BUS_F, h) : 0.8],
       ['truck', 3 * tf * big], ['semi', e.rank >= 4 ? 1.1 * tf * big : 0], ['moto', mt * (R.moto > 0.1 ? 0.55 : 1)], ['motobox', R.moto > 0.1 ? mt * 0.45 : 0]];
+    for (const w of W) w[1] *= TP[MIX[KIND[w[0]]]];
     const ok = W.filter((w) => w[1] > 0 && K.has(KIND[w[0]]));
     return ok.length ? this.T[pickW(ok, (w) => w[1])[0]] : null;
   }
@@ -540,13 +388,7 @@ class Vehicles {
     return [c[0] * j, c[1] * j, c[2] * j];
   }
   // distância do eixo até o meio da faixa (positivo = à direita de quem anda); faixa 0 = a de dentro (junto ao eixo)
-  laneOff(e, lane, cor, a) {
-    const nd = e.nd;
-    let o = e.ow ? (lane - (nd - 1) / 2) * e.lw : (lane + 0.5) * e.lwd;
-    if (cor) o = e.ow ? (0.5 - (nd - 1) / 2) * e.lw : e.lwd;       // moto no corredor, entre as duas faixas
-    else o += a.mo;
-    return o * this.L.region.side;
-  }
+  laneOff(e, lane, cor, a) { return laneOffset(e, lane, cor, a.mo, this.L.region.side); }
   conflict(a, b) {
     if (a.cor !== b.cor) { const c = a.cor ? b : a; return c.laneOld >= 0 && c.lane + c.laneOld === 1; }  // carro cruzando o corredor das motos
     if (a.cor) return true;
@@ -565,7 +407,7 @@ class Vehicles {
     if (hi < lo) return false;
     const s = lo + rnd() * (hi - lo), heavy = T.id === 'bus' || T.id === 'truck' || T.id === 'semi';
     const a = { T, edge: e, dir, di, s, k: 0, lane: 0, laneOld: -1, cor: false, mo: T.moto ? 0.5 * (rnd() - 0.5) : 0, heavy, v: 0, alive: true, sc: 0, dying: false, hold: null,
-      route: [], rEnd: false, cv: null, sig: false, blk: 0, replan: false, stopped: false, wt: 0, slowT: 0, off: 0, yaw: 0, g: 0, x: 0, y: 0, z: 0, has: false,
+      route: [], rEnd: false, cv: null, sig: false, blk: 0, replan: false, stopped: false, wt: 0, slowT: 0, off: 0, ol: 0, yaw: 0, g: 0, x: 0, y: 0, z: 0, has: false,
       bus: T.id === 'bus' ? 150 + rnd() * 350 : 0, dwell: 0, L: T.L, col: null, qi: 0, hx: 0, hz: 0, lcT: rnd() * 1.5 };
     a.fac = (0.84 + rnd() * 0.24) * T.vf;
     a.lane = heavy ? e.nd - 1 : (rnd() * e.nd) | 0;
@@ -580,7 +422,7 @@ class Vehicles {
       const r = (rnd() - 0.5) * 2.1, cr = Math.cos(r), sr = Math.sin(r), tx = p.tx * dir, tz = p.tz * dir;
       a.hx = tx * cr - tz * sr; a.hz = tx * sr + tz * cr;
     }
-    a.v = this.L.region.ms[e.cls] * a.fac * 0.6;
+    a.v = this.L.region.ms[e.cls] * a.fac * TP.speed * 0.6;
     a.off = this.laneOff(e, a.lane, a.cor, a);
     a.col = this.pickColor(T);
     a.slot = T.list.length; T.list.push(a); a.gi = this.list.length; this.list.push(a);
@@ -592,17 +434,15 @@ class Vehicles {
   // próximo trecho depois de (e, dir) para quem está na faixa `lane`. Conversão só da faixa certa: para o lado
   // de dentro (esquerda na mão direita) pela faixa de dentro, para o lado de fora pela faixa de fora. Com
   // `strict` (não há mais espaço para trocar de faixa) só valem os movimentos permitidos da faixa atual.
-  pick(a, e, dir, lane, strict) {
-    const n = dir > 0 ? e.nb : e.na, me = dir > 0 ? e.enb : e.ena, side = this.L.region.side, c = [];
+  // `re` = saída que ele tinha escolhido e está parada: reconsidera, pesando contra ela e contra as saídas com fila
+  pick(a, e, dir, lane, strict, re = null) {
+    const c = [];
     let anyLegal = false;
-    for (const en of n.e) {
+    for (const m of movements(e, dir, this.L.region.side, this.L.region.ms)) {
+      const { en, cs, ts, inner } = m;
       const f = en.edge;
-      if (f === e || !en.dep || f.cls > BUSWAY || f.dead) continue;
       if (f.cls === BUSWAY && a.T.id !== 'bus') continue;
-      const cs = -(me.dx * en.dx + me.dz * en.dz);                          // 1 = em frente
-      if (cs < -0.8) continue;
-      const ts = cs > 0.7 ? 0 : me.dz * en.dx - me.dx * en.dz > 0 ? 1 : -1; // 1 = vira à direita, -1 = à esquerda
-      const inner = ts * side < 0, legal = e.nd === 1 || ts === 0 || (inner ? lane === 0 : lane === e.nd - 1);
+      const legal = m.need < 0 || lane === m.need;
       let w = ROUTE_W[f.cls] * (cs > 0.7 ? 1 : cs > -0.3 ? 0.3 : 0.08) * (f.cls === e.cls ? 2 : 1);
       if (f.cls === BUSWAY) w = 20;
       if (a.heavy && a.T.id !== 'bus' && f.rank <= 1) w *= 0.15;
@@ -612,13 +452,18 @@ class Vehicles {
         const fn = en.end === 0 ? f.nb : f.na;
         if (fn.e.length === 1 && !fn.open) w *= 0.03;                        // não entra em rua sem saída
       }
-      c.push({ en, w, cs, ts, inner, legal }); anyLegal ||= legal;
+      if (re) {
+        let jam = 0; const q = f.q[en.end === 0 ? 0 : 1];
+        for (const b of q) if (b.s < 90 && b.v < 1) jam++;
+        w = (w + 0.3) / (1 + 1.5 * jam) * (f === re ? 0.05 : 1);              // a parada quase nunca; as outras, quanto mais livres melhor
+      }
+      c.push({ en, w, cs, ts, inner, legal, m }); anyLegal ||= legal;
     }
     if (!c.length) return null;
     const p = pickW(strict && anyLegal ? c.filter((x) => x.legal) : c, (x) => x.w), f = p.en.edge;
     return { edge: f, dir: p.en.end === 0 ? 1 : -1, en: p.en, turn: Math.acos(Math.min(1, Math.max(-1, p.cs))), inner: p.ts !== 0 && p.inner, st: p.ts === 0,
-      lane: p.ts === 0 ? Math.min(lane, f.nd - 1) : p.inner ? 0 : f.nd - 1,     // entra na faixa mais próxima
-      need: p.ts === 0 || e.nd === 1 ? -1 : p.inner ? 0 : e.nd - 1 };            // faixa em que tem de estar antes
+      lane: exitLane(e, p.m.need >= 0 ? p.m.need : lane, p.m, this.L.region.side),   // em frente: segue na faixa que está à sua frente
+      need: p.m.need, ra: p.m.ra, rb: p.m.rb, vc: p.m.vc, m: p.m };                                    // faixa em que tem de estar antes; transição da alça
   }
   plan(a) {
     const r = a.route;
@@ -631,7 +476,7 @@ class Vehicles {
   }
 
   // tem de parar na linha de retenção do nó da frente? 0 = segue, 1 = dá a vez, 2 = sinal fechado
-  mustStop(a, n, en, nx, dist, now) {
+  mustStop(a, n, en, nx, dist, now, far = -1, peek = false) {   // peek: só consulta (o nó seguinte de um trecho curto), sem reservar nem parar no PARE   // far >= 0: linha de espera `far` m antes do trecho que chega ao nó (alça que já anda na faixa da pista)
     const out = nx.en, ctl = n.ctl && en.ph >= 0 ? n.ctl : null, inner = nx.inner;
     if (ctl) {
       const st = sigState(ctl, en.ph, now);
@@ -639,32 +484,49 @@ class Vehicles {
       if (st === 2 && !(inner && a.wt > 2 && sigClear(ctl, en.ph, now))) return 2;
     }
     if (n.ve < 3) return 0;
+    if (en.fz && far < 0 && !ctl) return 0;                                    // já deu a preferência lá atrás: aqui é só mais um na faixa
     if (dist > (a.v * a.v) / 5 + 10) return 0;                                 // ainda longe: decide quando chegar perto
-    if (en.ped > 0 || out.ped > 0) return 1;                                   // gente na faixa de pedestres
-    if (!ctl && a.wt < 10 && ((en.pw > 0 && en.zebra) || (out.pw > 0 && out.zebra)) && dist > (a.v * a.v) / 7) return 1; // alguém esperando para atravessar: para e dá passagem
-    if (en.stop === 1 && !a.stopped) { if (a.v < 0.7 && dist < 2.6) a.stopped = true; else return 1; }
+    if (en.stop === 1 && !a.stopped && !peek) { if (a.v < 0.7 && dist < 2.6) a.stopped = true; else return 1; }
     const box = n.box;
     for (let i = box.length - 1; i >= 0; i--) {
       const b = box[i];
       if (!boxLive(b, now)) { box.splice(i, 1); continue; }
+      if (b.a === a) continue;
+      // IMPASSE: ele reservou o cruzamento mas está parado porque EU (ou a fila que eu puxo) estou fisicamente no
+      // caminho dele — esperar a reserva dele seria esperar para sempre. Quem está na frente sai primeiro.
+      const g = b.a.gl; if (g && b.a.v < 0.3 && (g === a || (g.edge === a.edge && g.dir === a.dir && g.s <= a.s))) continue;
+      // CONFLUÊNCIA em zíper: entre as duas pistas que se juntam quem decide a vez é o zíper (o mais perto do nó), não a reserva
+      if (en.mg && b.to === out && en.mg.some((m) => m.o === b.from)) continue;
+      if ((b.from.end === 0 ? b.from.edge.na : b.from.edge.nb) !== n) { if (b.a.edge === a.edge && b.a.dir === a.dir) continue; return 1; }   // cruzamento composto: alguém atravessando o nó colado neste (se vai à minha frente, é só o veículo da frente)
+      if (!ctl && !en.stop && b.from.stop && b.to === out) continue;            // tenho a preferência e ele entra na MINHA via: não paro (se estiver à frente, é só o veículo da frente)
       if (movX(en, out, b.from, b.to)) return 1;
     }
     // quem tem preferência e vem chegando
-    const gapT = a.wt > 20 ? 2.5 : 4.5;
+    const gapT = (a.wt > 3 * TP.react ? 2.5 : 4.5) * TP.yieldGap;
     for (const o of n.e) {
       if (o === en || !o.arr || o.edge.cls > BUSWAY) continue;
       if (ctl && o.ph >= 0 && sigState(n.ctl, o.ph, now) === 2) continue;
       const prio = !ctl && (en.stop ? 1 : 0) !== (o.stop ? 1 : 0) ? !!en.stop : 0;   // true: eu dou a vez; false: ele; 0: empate
       if (prio === false) continue;
-      const q = o.edge.q[o.end === 0 ? 1 : 0];
-      for (let j = 0; j < q.length && j < 2; j++) {
-        const b = q[j], bn = b.route[0];
-        if (!bn || b.hold === n || b.v < 1.5) continue;
-        if (prio === 0 && !(inner && !bn.inner)) continue;                     // empate: só quem cruza a contramão dá a vez
-        const db = o.edge.len - o.sl - b.s;
-        if (db < b.v * gapT + 4 && movX(en, out, o, bn.en)) return 1;
+      // quem vem por esse braço — e, se o trecho é curto, quem vem mais atrás na mesma via (até ~150 m)
+      const off = far < 0 ? 0 : far + en.edge.len;                             // quanto antes do nó eu entro na pista dele
+      for (let u = o, base = -o.sl, h = 0; u && h < 4 && base < 150 + off; base += u.edge.len, u = u.up, h++) {
+        const q = u.edge.q[u.end === 0 ? 1 : 0];
+        for (let j = 0; j < q.length && (j < 2 || far >= 0); j++) {
+          const b = q[j], bn = b.route[h];
+          const db = base + u.edge.len - b.s - off;
+          if (far >= 0) {                                                        // entro na faixa da ponta, antes do nó
+            if (db < -6 || (b.lane !== nx.lane && !(h === 0 && bn && bn.lane === nx.lane))) continue;   // já passou do meu ponto de entrada, ou vem em outra faixa
+            if (b.v < 1.5) { if (db < 8) return 1; continue; }                     // parado bem onde eu entraria
+          }
+          if (b.hold === n || b.v < 1.5 || (!bn && h === 0)) continue;
+          if (prio === 0 && !(bn && inner && !bn.inner)) continue;               // empate: só quem cruza a contramão dá a vez
+
+          if (db < b.v * gapT + 4 && (!bn || movX(en, out, o, bn.en))) return 1;
+        }
       }
     }
+    if (far >= 0 || peek) return 0;
     if (a.zipT === now) return 1;                                              // atrás de alguém no zíper: a vez é dele
     box.push({ a, from: en, to: out, t: now }); a.hold = n;
     return 0;
@@ -672,15 +534,9 @@ class Vehicles {
 
   // curva dentro do cruzamento: da faixa em que está (no fim do trecho) até a faixa de destino (no começo do próximo)
   curve(a, e, dir, en, nx) {
-    const f = nx.edge, ra = Math.min(en.sd, e.len * 0.45), rb = Math.min(nx.en.sd, f.len * 0.45);
-    SC.k = dir > 0 ? e.n - 2 : 0;
-    let p = sample(e, dir > 0 ? e.len - ra : ra, SC);
-    const t0x = p.tx * dir, t0z = p.tz * dir, x0 = p.x - t0z * a.off, z0 = p.z + t0x * a.off, y0 = p.y;
-    SC.k = nx.dir > 0 ? 0 : f.n - 2;
-    p = sample(f, nx.dir > 0 ? rb : f.len - rb, SC);
-    const t3x = p.tx * nx.dir, t3z = p.tz * nx.dir, o3 = this.laneOff(f, nx.lane, a.T.moto && f.nd >= 2, a), x3 = p.x - t3z * o3, z3 = p.z + t3x * o3;
-    const k = 0.38 * Math.hypot(x3 - x0, z3 - z0);
-    a.cv = { x0, z0, x1: x0 + t0x * k, z1: z0 + t0z * k, x2: x3 - t3x * k, z2: z3 - t3z * k, x3, z3, y0, y3: p.y, ra, tot: ra + rb, from: e, to: f };
+    const f = nx.edge;
+    a.cv = junctionCurve(e, dir, en, f, nx.dir, nx.en, a.off, a.ol, this.laneOff(f, nx.lane, a.T.moto && f.nd >= 2, a), nx.ra, nx.rb);
+    a.cv.vc = nx.vc;
   }
 
   update(dt, h, frustum, cam, focus, night) {
@@ -689,16 +545,16 @@ class Vehicles {
     // ---- população: quanto cabe agora (hora × vias em volta) e onde nascer
     if ((this.spawnT -= dt) <= 0) {
       this.spawnT = 1.5;
-      const f = tab(WEEKEND ? END_V : DAY_V, h);
+      const f = (TP.useHour ? tab(WEEKEND ? END_V : DAY_V, h) : 1) * TP.density, fb = (TP.useHour ? tab(BUS_F, h) : 1) * TP.density;
       this.pool = []; this.poolW = 0;
       for (const e of net.edges) {
         if (e.cls > BUSWAY || e.len < 30) continue;
         const d = Math.hypot(e.mx - focus.x, e.mz - focus.z);
-        if (d > R_VEH) continue;
-        const w = (e.len / 1000) * e.lanes * V_DENS[e.cls] * (e.cls === BUSWAY ? tab(BUS_F, h) : f);
+        if (d > TP.radius) continue;
+        const w = (e.len / 1000) * (e.ow ? e.eff : e.lanes) * V_DENS[e.cls] * (e.cls === BUSWAY ? fb : f);
         this.pool.push({ e, w }); this.poolW += w;
       }
-      this.target = Math.min(MAXV, Math.round(this.poolW));
+      this.target = Math.min(MAXV, TP.maxVeh, Math.round(this.poolW));
     }
     for (let i = this.fill > 0 ? 60 : 4; i > 0 && this.list.length < this.target; i--) this.spawn(h, frustum, cam);
     let extra = this.list.length - this.target - 8;
@@ -715,18 +571,26 @@ class Vehicles {
     // ---- grade de posições: rede de segurança contra qualquer veículo de outro trecho no caminho
     const GR = this.grid;
     if (GR.size > 3000) GR.clear(); else for (const c of GR.values()) c.length = 0;
-    for (const a of this.list) { if (!a.has) continue; const key = Math.floor(a.x / 16) * 8192 + Math.floor(a.z / 16); let c = GR.get(key); if (!c) GR.set(key, (c = [])); c.push(a); }
-
-    const PX = L.ped ? L.ped.list.filter((p) => p.xing) : [];        // pedestres atravessando agora
+    for (const l of [this.list, L.trains ? L.trains.agents : null]) if (l) for (const a of l) { if (!a.has) continue; const key = Math.floor(a.x / 16) * 8192 + Math.floor(a.z / 16); let c = GR.get(key); if (!c) GR.set(key, (c = [])); c.push(a); }
 
     // ---- cada veículo
     for (let i = this.list.length - 1; i >= 0; i--) {
       const a = this.list[i]; let e = a.edge;
+      // TRÂNSITO PARADO HÁ TEMPO: o motorista muda de ideia. Se o cruzamento à frente tem outra saída, escolhe de
+      // novo, fugindo da que não anda (e das que também têm fila); a troca de faixa para a nova saída vem depois,
+      // pela regra normal. Sem alternativa (via sem saídas), continua na fila.
+      if (a.jam > TP.react && !a.cv && !a.dying && a.route.length && now >= (a.reT || 0)) {
+        a.reT = now + TP.react * (0.6 + 0.6 * rnd());
+        const old = a.route[0], h = this.pick(a, e, a.dir, a.lane, e.len - a.s < 50, old.edge);
+        if (h && h.edge !== old.edge) { this.release(a); a.route.length = 0; a.route.push(h); a.rEnd = false; a.replan = false; a.jam = 0; }
+      }
       if (a.route.length < 3 && !a.rEnd) this.plan(a);
-      const nx = a.route[0], n = a.dir > 0 ? e.nb : e.na, en = a.dir > 0 ? e.enb : e.ena, rem = e.len - a.s, zr = Math.min(en.sd, e.len * 0.45);
-      if (nx && nx.st) nx.lane = Math.min(a.lane, nx.edge.nd - 1);     // em frente: segue na mesma faixa
-      let vmax = R.ms[e.cls] * a.fac;
+      const nx = a.route[0], n = a.dir > 0 ? e.nb : e.na, en = a.dir > 0 ? e.enb : e.ena, rem = e.len - a.s, zr = Math.min(nx ? nx.ra : en.sd, e.len * 0.45);
+      if (nx && nx.st && nx.m.need < 0) nx.lane = exitLane(e, a.lane, nx.m, R.side);   // em frente: segue na faixa que está à sua frente
+      let vmax = R.ms[e.cls] * a.fac * TP.speed;
       if (e.ramp) vmax = Math.min(vmax, 12.5);
+      if (a.vl < vmax) vmax = a.vl;                                         // curva do próprio eixo
+      if (a.cv && a.cv.vc < vmax) vmax = a.cv.vc * TP.speed;                // dentro da curva do nó: a velocidade que o raio permite
       // ---- o que há à frente: veículo na mesma faixa (neste trecho ou nos próximos do caminho), retenção, sinal
       let gap = Infinity, vl = 0, why = 0; const q = e.q[a.di]; let lead = null; a.blk = 0;
       for (let j = a.qi - 1; j >= 0 && j >= a.qi - 6; j--) { const b = q[j];
@@ -738,7 +602,7 @@ class Vehicles {
       if (en.mg && a.has) {
         const fx = Math.sin(a.yaw), fz = Math.cos(a.yaw);
         for (const m of en.mg) {
-          if (rem > m.z + 12) continue;
+          if (rem > m.z + 12 || (m.o.stop && !en.stop)) continue;               // a preferência é minha: quem entra é que espera
           const o = m.o, f = o.edge, q2 = f.q[o.end === 0 ? 1 : 0];
           for (let j = 0; j < q2.length && j < 5; j++) {
             const b = q2[j], rb = f.len - b.s; if (rb > m.z + 12) break;
@@ -772,11 +636,27 @@ class Vehicles {
           d += f.len;
         }
         const dist = e.len - en.sl - a.L / 2 - a.s;
+        // NÃO PARAR SOBRE O CRUZAMENTO: se o próximo trecho é curto demais para o veículo caber antes da retenção do
+        // nó seguinte (ilha, canteiro, cruzamentos colados), os dois nós são UM cruzamento só — só entra quem consegue
+        // sair do outro lado: sem fila parada depois dele e sem ter de dar a vez (ou sinal fechado) no segundo nó.
+        if (nx && n.ve >= 3 && dist < 40 && a.hold !== n) for (let r = 0; r < 2 && !full; r++) {
+          const hp = a.route[r], h2 = a.route[r + 1]; if (!h2) break;
+          const f = hp.edge, n2 = hp.dir > 0 ? f.nb : f.na, e2 = hp.dir > 0 ? f.enb : f.ena;
+          if (n2.ve < 3 || f.len - e2.sl - 0.5 * hp.en.sd >= a.L + 1) break;
+          const q3 = h2.edge.q[h2.dir > 0 ? 0 : 1], b = q3[q3.length - 1];
+          if (b && b.v < 1.5 && b.s - b.L / 2 < a.L + 3 && (h2.edge.nd === 1 || b.lane === h2.lane)) full = true;
+          else if (this.mustStop(a, n2, e2, h2, 0, now, -1, true)) full = true;
+        }
         if (nx && dist > -1 && dist < 110 && a.hold !== n) {
           const st = full && n.ve >= 3 ? 1 : this.mustStop(a, n, en, nx, dist, now);
           if (st) { why = st; if (dist + 1.2 < gap) { gap = dist + 1.2; vl = 0; a.blk = full ? 5 : 3 + st * 3; } }
         }
-        if (nx && nx.turn > 0.5) { const vt = 3.2 + 4.5 * (1 - Math.min(1, nx.turn / 1.6)); vmax = Math.min(vmax, Math.sqrt(vt * vt + 3.2 * Math.max(0, rem - en.sd))); }
+        if (en.fy && dist > -1 && dist < 110) {                                 // alça: dá a preferência antes de entrar na faixa da pista, trechos antes do nó
+          const fy = en.fy, hp = a.route[fy.k], pv = a.route[fy.k - 1];
+          if (hp && pv && pv.edge === fy.en.edge && this.mustStop(a, fy.n, fy.en, hp, dist, now, fy.d - fy.en.edge.len) && dist + 1.2 < gap) { why = 1; gap = dist + 1.2; vl = 0; a.blk = 6; }
+        }
+        if (nx && nx.vc * TP.speed < vmax) { const vt = nx.vc * TP.speed; vmax = Math.min(vmax, Math.sqrt(vt * vt + 3.2 * Math.max(0, rem - zr))); }   // chega à curva do nó na velocidade dela
+        if (nx) { let vn = R.ms[nx.edge.cls] * a.fac * TP.speed; if (nx.edge.ramp) vn = Math.min(vn, 12.5); if (vn < vmax) vmax = Math.min(vmax, Math.sqrt(vn * vn + 4 * rem)); } // próximo trecho mais lento: freia antes
         if (!nx && !n.open && n.e.length === 1) vmax = Math.min(vmax, Math.sqrt(9 + 3 * Math.max(0, rem - 4)));
       }
       // qualquer outro veículo (de outro trecho ou sentido) dentro do corredor logo à frente: trata como o da frente
@@ -795,33 +675,35 @@ class Vehicles {
             // os dois se veem à frente (caminhos que se juntam): segue quem está mais adiantado
             const bf = -(dx * bx + dz * bz);
             if (bf > 0 && Math.abs(dx * bz - dz * bx) < b.T.W / 2 + as * a.L / 2 + ac * a.T.W / 2 + 0.25 && (fw < bf || (fw === bf && a.gi < b.gi))) continue;
+            // RODA TRAVADA: A parado por B, B por C, … e alguém por A (ilha apertada, todos de bico uns nos outros) —
+            // ninguém sairia nunca. Um só (o de menor número) fura a roda, devagar; os outros continuam esperando.
+            if (a.wt > 3 && b.v < 0.3 && g2 < gap) {
+              let c = b, low = true, loop = false;
+              for (let k = 0; k < 6 && c && c.v < 0.3; k++, c = c.gl) { if (c === a) { loop = true; break; } if (c.gi < a.gi) low = false; }
+              if (loop && low) { a.slowT = Math.max(a.slowT, 2); continue; }
+            }
             if (g2 < gap) { gap = g2; vl = Math.max(0, b.v * co); a.blk = 4; lead = b; }
           }
-        }
-        // pedestre atravessando logo à frente: para antes dele, sempre
-        for (const p of PX) {
-          const dx = p.x - a.x, dz = p.z - a.z, fw = dx * fx + dz * fz;
-          if (fw <= 0 || fw > a.L / 2 + 4 + a.v * 0.9 || Math.abs(dx * fz - dz * fx) > a.T.W / 2 + 0.9 || Math.abs(p.y - a.y) > 2.5) continue;
-          const g2 = fw - a.L / 2 - 0.4;
-          if (g2 < gap) { gap = g2; vl = 0; a.blk = 6; lead = null; }
         }
       }
       if (a.slowT > 0) { a.slowT -= dt; vmax = Math.min(vmax, 6); }
       // ônibus: para no ponto (faixa de fora) a cada poucas quadras
       if (a.bus) {
         if (a.dwell > 0) { a.dwell -= dt; vmax = 0; if (a.dwell <= 0) a.bus = 250 + rnd() * 350; }
-        else if (a.bus < 40 && e.rank <= 4 && !e.kind && rem > en.sl + 25) { vmax = Math.min(vmax, Math.sqrt(2.4 * Math.max(0, a.bus))); if (a.bus < 0.6 && a.v < 0.5) a.dwell = 9 + rnd() * 9; }
+        else if (TP.busStops && a.bus < 40 && e.rank <= 4 && !e.kind && rem > en.sl + 25) { vmax = Math.min(vmax, Math.sqrt(2.4 * Math.max(0, a.bus))); if (a.bus < 0.6 && a.v < 0.5) a.dwell = 9 + rnd() * 9; }
       }
       // ---- velocidade: distância segura do que está à frente; nunca avança mais do que o espaço livre
       let vt = vmax;
-      if (gap < Infinity) { const g = gap - 1.6 - (a.T.moto ? 0 : 0.6); vt = Math.min(vt, g <= 0 ? 0 : Math.sqrt(vl * vl * 0.9 + 5.2 * g)); }
-      a.v = Math.max(0, a.v + Math.min(a.T.acc * dt, Math.max(-9 * dt, vt - a.v)));
+      if (gap < Infinity) { const g = gap - (1.6 + (a.T.moto ? 0 : 0.6)) * TP.gap; vt = Math.min(vt, g <= 0 ? 0 : Math.sqrt(vl * vl * 0.9 + (5.2 / TP.gap) * g)); }
+      a.v = Math.max(0, a.v + Math.min(a.T.acc * TP.accel * dt, Math.max(-9 * dt, vt - a.v)));
       let ds = a.v * dt;
       if (gap < Infinity) { const lim = Math.max(0, gap - 0.6); if (ds > lim) { ds = lim; a.v = ds / dt; } }
       a.s += ds; if (a.bus > 0 && a.dwell <= 0) a.bus -= ds;
+      a.gl = lead;                                                            // quem me segura (ver IMPASSE em mustStop e a roda travada na grade de segurança)
       a.sig = why === 2 && a.blk !== 4 ? true : !!(lead && lead.sig && lead.v < 0.4);   // parado por sinal fechado (ou na fila de quem está)
       if (a.v < 0.4 && !a.sig && a.dwell <= 0) a.wt += dt; else if (a.v > 2) a.wt = 0;
-      if (a.wt > 90 && !a.dying) a.dying = true;
+      if (a.wt > TP.patience && !a.dying) a.dying = true;
+      if (a.v < 2 && !a.sig && a.dwell <= 0) a.jam = (a.jam || 0) + dt; else if (a.v > 5) a.jam = 0;   // parado ou se arrastando (fora do sinal)
 
       // ---- faixa: vai para a faixa da próxima conversão (caminhão e ônibus, para a de fora); travado, tenta a do lado
       const to = this.laneOff(e, a.lane, a.cor, a);
@@ -831,9 +713,9 @@ class Vehicles {
         if (rem > en.sl + 10) {
           let nl = -1;
           if (want >= 0) { if (want !== a.lane) nl = a.lane + Math.sign(want - a.lane); }
-          else if (a.dwell <= 0 && (a.lcT -= dt) <= 0 && (a.wt > 2.5 || (vt < vmax * 0.7 && gap < 45))) {
+          else if (TP.laneChange && a.dwell <= 0 && (a.lcT -= dt) <= 0 && (a.wt > Math.min(2.5, TP.react * 0.3) || (vt < vmax * 0.7 && gap < 45))) {
             a.lcT = 1.2 + rnd();
-            let best = Math.min(gap, 200) + 12;                                             // só vale se a outra faixa tiver bem mais espaço
+            let best = Math.min(gap, 200) + 20;                                             // só vale se a outra faixa tiver bem mais espaço
             for (let c = a.lane - 1; c <= a.lane + 1; c += 2) {
               if (c < 0 || c >= e.nd) continue;
               let fd = Math.min(200, rem - en.sl);
@@ -844,7 +726,7 @@ class Vehicles {
           if (nl >= 0 && gap > 12) {                                                       // precisa de espaço à frente para fazer a manobra
             let free = true;
             for (const b of q) if (b !== a && (b.cor ? nl + a.lane === 1 : b.lane === nl || b.laneOld === nl) && b.s - a.s > -(8 + b.v * 1.2) - b.L / 2 && b.s - a.s < 8 + a.v * 1.2 + b.L / 2) { free = false; break; }
-            if (free) { a.laneOld = a.lane; a.lane = nl; a.wt = 0; }
+            if (free) { a.laneOld = a.lane; a.lane = nl; a.wt = 0; if (want < 0) a.lcT = 6 + 4 * rnd(); }   // trocou por vontade: fica um tempo na faixa nova, sem zigue-zague
           }
         } else if (need >= 0 && need !== a.lane && rem > zr && !a.replan) {
           // chegou ao cruzamento na faixa errada: não vira dali; refaz o caminho com o que essa faixa permite
@@ -856,8 +738,8 @@ class Vehicles {
         if (!nx || nx.edge.dead) {
           if (!nx && !n.open && e.ow === 0 && n.e.length === 1 && a.has) { // rua sem saída: retorno
             this.unq(a); a.dir = -a.dir; a.di = 1 - a.di; a.s = 0.01; a.k = a.dir > 0 ? 0 : e.n - 2; e.q[a.di].push(a); a.qi = e.q[a.di].length - 1;
-            a.route.length = 0; a.rEnd = false; a.slowT = 3; a.laneOld = -1; a.off = this.laneOff(e, a.lane, a.cor, a);
-            const rb = Math.min(7, e.len * 0.4), p = sample(e, a.dir > 0 ? rb : e.len - rb, a), tx = p.tx * a.dir, tz = p.tz * a.dir, x3 = p.x - tz * a.off, z3 = p.z + tx * a.off;
+            a.route.length = 0; a.rEnd = false; a.slowT = 3; a.laneOld = -1; a.off = this.laneOff(e, a.lane, a.cor, a); a.ol = 0;
+            const rb = Math.min(7, e.len * 0.4), p = sample(e, a.dir > 0 ? rb : e.len - rb, a), tx = p.tx * a.dir, tz = p.tz * a.dir, x3 = p.x - tz * a.off * p.sc, z3 = p.z + tx * a.off * p.sc;
             const k = Math.max(4.5, 0.38 * Math.hypot(x3 - a.x, z3 - a.z)), sy = Math.sin(a.yaw), cy = Math.cos(a.yaw);
             a.cv = { x0: a.x, z0: a.z, x1: a.x + sy * k, z1: a.z + cy * k, x2: x3 - tx * k, z2: z3 - tz * k, x3, z3, y0: a.y, y3: p.y, ra: 0, tot: rb, from: null, to: e };
           } else { this.remove(a); continue; }
@@ -865,7 +747,7 @@ class Vehicles {
           if (!a.cv || a.cv.to !== nx.edge || a.cv.from !== e) this.curve(a, e, a.dir, en, nx);
           this.unq(a); a.route.shift();
           a.s -= e.len; a.edge = e = nx.edge; a.dir = nx.dir; a.di = nx.dir > 0 ? 0 : 1; a.lane = nx.lane; a.laneOld = -1; a.k = nx.dir > 0 ? 0 : e.n - 2;
-          a.cor = !!a.T.moto && e.nd >= 2; a.stopped = false; a.replan = false; a.off = this.laneOff(e, a.lane, a.cor, a); if (nx.turn > 0.5) a.slowT = 1.2;
+          a.cor = !!a.T.moto && e.nd >= 2; a.stopped = false; a.replan = false; a.off = this.laneOff(e, a.lane, a.cor, a); a.ol = 0; if (nx.turn > 0.5) a.slowT = 1.2;
           if (a.s > e.len - 0.1) a.s = e.len - 0.1;
           e.q[a.di].push(a); a.qi = e.q[a.di].length - 1; this.busy.add(e);
         }
@@ -873,6 +755,7 @@ class Vehicles {
 
       // ---- posição: na faixa, ou na curva do cruzamento
       const p = sample(e, a.dir > 0 ? a.s : e.len - a.s, a), cv = a.cv;
+      a.vl = p.vl;
       let X, Z, Y = p.y, G = p.g * a.dir, u = -1;
       if (cv) {
         if (e === cv.from) u = Math.max(0, (cv.ra - (e.len - a.s)) / cv.tot); else if (e === cv.to) u = (cv.ra + a.s) / cv.tot;
@@ -883,18 +766,27 @@ class Vehicles {
         X = b0 * cv.x0 + b1 * cv.x1 + b2 * cv.x2 + b3 * cv.x3; Z = b0 * cv.z0 + b1 * cv.z1 + b2 * cv.z2 + b3 * cv.z3;
         Y = cv.y0 + (cv.y3 - cv.y0) * u; G = (cv.y3 - cv.y0) / cv.tot;
       } else {
-        const tx = p.tx * a.dir, tz = p.tz * a.dir, md = 0.3 * ds;                      // só desloca de lado andando para a frente
-        a.off += Math.min(md, Math.max(-md, to - a.off));
-        X = p.x - tz * a.off; Z = p.z + tx * a.off;
+        const tx = p.tx * a.dir, tz = p.tz * a.dir;
+        // troca de faixa em S: a inclinação lateral (a.ol, metros de lado por metro andado) cresce e diminui aos poucos,
+        // como o volante — uns 3 a 4 s de manobra. Só desloca de lado andando para a frente.
+        const er = to - a.off, mx = Math.min(0.35, Math.max(0.08, 1.5 / Math.max(1, a.v))), cr = mx / Math.max(4, a.v * 1.2);
+        if (Math.abs(er) < 0.01 && Math.abs(a.ol) < 0.01) { a.off = to; a.ol = 0; }
+        else {
+          const sd = Math.sign(er) * Math.min(mx, Math.sqrt(1.6 * cr * Math.abs(er))), dm = cr * ds;
+          a.ol += Math.min(dm, Math.max(-dm, sd - a.ol));
+          a.off += a.ol * ds;
+          if ((to - a.off) * er < 0) { a.off = to; a.ol = 0; }                           // não passa do meio da faixa
+        }
+        X = p.x - tz * a.off * p.sc; Z = p.z + tx * a.off * p.sc;      // a faixa tem a largura que a pista tem ali
       }
       if (!a.has) { a.has = true; a.yaw = Math.atan2(p.tx * a.dir, p.tz * a.dir); a.x = X; a.z = Z; }
       const mdx = X - a.x, mdz = Z - a.z;
-      if (mdx * mdx + mdz * mdz > 1e-6) { let dy = Math.atan2(mdx, mdz) - a.yaw; dy -= Math.round(dy / (2 * Math.PI)) * 2 * Math.PI; a.yaw += dy * Math.min(1, dt * 12); }
+      if (mdx * mdx + mdz * mdz > 1e-6) { let dy = Math.atan2(mdx, mdz) - a.yaw; dy -= Math.round(dy / (2 * Math.PI)) * 2 * Math.PI; a.yaw += dy * Math.min(1, dt * 10, Math.hypot(mdx, mdz) * 1.5); }
       a.x = X; a.z = Z; a.y = Y; a.g += (G - a.g) * Math.min(1, dt * 4);
 
       // ---- saída de cena (longe da área viva, ou sobrando para a hora) e entrada/saída suaves
       const dfx = a.x - focus.x, dfz = a.z - focus.z;
-      if (!a.dying && (dfx * dfx + dfz * dfz > (R_VEH + 140) ** 2 || (extra > 0 && (i & 7) === 0)) && !frustum.containsPoint(V3.set(a.x, a.y + 1, a.z))) { if (extra > 0) extra--; this.remove(a); continue; }
+      if (!a.dying && (dfx * dfx + dfz * dfz > (TP.radius + 140) ** 2 || (extra > 0 && (i & 7) === 0)) && !frustum.containsPoint(V3.set(a.x, a.y + 1, a.z))) { if (extra > 0) extra--; this.remove(a); continue; }
       if (a.dying) { a.sc -= dt * 2; if (a.sc <= 0) { this.remove(a); continue; } } else if (a.sc < 1) a.sc = Math.min(1, a.sc + dt * 2);
     }
 
@@ -939,178 +831,153 @@ class Vehicles {
     this.shadow.visible = si > 0 && night < 0.9;
   }
 }
-const V3 = new THREE.Vector3(), SPH = new THREE.Sphere(), LOD_NEAR = 170, P_NEAR = 110, P_FAR = 300;
+const V3 = new THREE.Vector3(), SPH = new THREE.Sphere(), LOD_NEAR = 170;
 
-// ------------------------------------------------------------------------------------------------ pedestres
-// Andam pela calçada de um lado da via. Na esquina (canto entre dois braços do cruzamento) seguem pela calçada
-// do braço vizinho ou atravessam um dos dois braços — só na faixa de pedestres, e só quando é seguro: sinal
-// fechado para os carros daquele braço (ou, sem sinal, nenhum carro chegando) e ninguém já dentro do cruzamento
-// indo para lá. Com gente na faixa, os carros esperam na linha de retenção (Vehicles.mustStop).
-class Peds {
+// ------------------------------------------------------------------------------------------------ trens e metrôs
+// Trilho de superfície ou elevado (o subterrâneo não chega aqui: não é desenhado). Cada linha do mapa é uma via
+// férrea; em via dupla, cada trem anda na via da mão (a outra fica do lado de dentro). A composição nasce, vagão
+// por vagão, onde o trilho começa (emboque de túnel ou borda da área viva) e some do mesmo jeito onde ele acaba.
+const MAXT = 14, MAXC = 120;
+const RAILT = {
+  10: { id: 'train', cars: 8, L: 21.5, W: 2.95, H: 3.8, fl: 1.05, v: 20, pal: ['#c9ccd0', '#b8232c', '#1d4f9c', '#d8d5cc', '#2e6b4a'] },
+  11: { id: 'metro', cars: 6, L: 21, W: 2.8, H: 3.55, fl: 1.0, v: 17, pal: ['#c4c8cc', '#d7dade', '#1f5fae', '#c23a2b', '#e0b020'] },
+  12: { id: 'tram', cars: 3, L: 11, W: 2.5, H: 3.3, fl: 0.4, v: 9, pal: ['#e8e6df', '#d9a514', '#2f7d4f', '#c0392b', '#2a6fb0'] },
+};
+function railCarGeo({ L, W, H, fl }) {
+  const p = new GB(), d = new GB(), hw = W / 2, hl = L / 2, ym = (fl + H) / 2, hy = (H - fl) / 2;
+  p.box(0, ym, 0, hw, hy, hl - 0.25, WHITE);                                               // caixa
+  p.box(0, H + 0.08, 0, hw - 0.35, 0.09, hl - 0.6, [0.78, 0.78, 0.78]);                     // teto
+  d.box(0, fl - 0.22, 0, hw - 0.12, 0.2, hl - 0.5, DARK);                                   // estrado
+  d.box(0, H + 0.3, 0, 0.75, 0.14, Math.min(3.2, hl * 0.4), [0.5, 0.5, 0.52]);              // ar-condicionado
+  d.box(0, fl + 0.2, 0, 0.5, 0.25, hl, DARK);                                               // engate / sanfona
+  const wy = fl + (H - fl) * 0.6, wh = (H - fl) * 0.2, nd = L > 14 ? 4 : 2, sp = (L - 1.2) / nd;
+  for (const sx of [-1, 1]) {
+    d.box(sx * (hw + 0.012), wy, 0, 0.012, wh, hl - 0.9, GLASS);                            // faixa de janelas
+    for (let k = 0; k < nd; k++) {                                                          // portas
+      const z = -hl + 0.6 + sp * (k + 0.5);
+      d.box(sx * (hw + 0.022), fl + (H - fl) * 0.47, z, 0.012, (H - fl) * 0.42, 0.68, [0.62, 0.64, 0.66]);
+      d.box(sx * (hw + 0.03), wy + 0.05, z, 0.012, wh, 0.5, GLASS);
+    }
+    for (const z of [hl * 0.64, -hl * 0.64]) {                                              // truques
+      if (fl > 0.6) d.box(sx * (hw - 0.45), 0.45, z, 0.12, 0.2, 1.5, DARK);
+      for (const dz of [-0.95, 0.95]) d.wheel(sx * 0.72, 0.43, z + dz, 0.43, 0.07, [0.16, 0.16, 0.17]);
+    }
+  }
+  for (const sz of [-1, 1]) {                                                               // testeiras: para-brisa e faróis
+    d.box(0, wy + 0.05, sz * (hl - 0.25 + 0.012), hw - 0.3, wh + 0.12, 0.012, GLASS);
+    for (const sx of [-1, 1]) d.box(sx * (hw - 0.45), fl + 0.42, sz * (hl - 0.25 + 0.014), 0.13, 0.08, 0.012, LAMP_F);
+  }
+  return [p.build(), d.build()];
+}
+const RAG = { k: 0 }, RP = { x: 0, y: 0, z: 0, tx: 0, tz: 0 };
+
+class Trains {
   constructor(L) {
-    this.L = L; this.list = []; this.spawnT = 0; this.fill = 2; this.pool = []; this.poolW = 0; this.target = 0; this.nCross = 0; this.nDone = 0; this.dn = []; this.df = []; this.nDraw = 0;
+    this.L = L; this.list = []; this.agents = []; this.ver = -1; this.nCars = 0;
     this.group = new THREE.Group(); L.ctx.scene.add(this.group);
     this.mat = new THREE.MeshLambertMaterial({ vertexColors: true });
-    const torso = new GB(), head = new GB(), leg = new GB();
-    torso.box(0, 1.1, 0, 0.19, 0.29, 0.11, WHITE);
-    for (const sx of [-1, 1]) torso.box(sx * 0.245, 1.08, 0, 0.05, 0.28, 0.06, [0.9, 0.9, 0.9]);
-    head.box(0, 1.545, 0.005, 0.095, 0.115, 0.1, WHITE); head.box(0, 1.665, -0.012, 0.1, 0.035, 0.108, [0.12, 0.09, 0.07]);
-    head.box(0, 1.56, -0.1, 0.1, 0.09, 0.02, [0.12, 0.09, 0.07]); head.box(0, 1.41, 0, 0.05, 0.03, 0.05, WHITE);
-    leg.box(0, -0.4, 0, 0.075, 0.4, 0.08, WHITE); leg.box(0, -0.79, 0.035, 0.078, 0.03, 0.115, [0.12, 0.12, 0.12]);
-    const mk = (g) => { const m = new THREE.InstancedMesh(g.build(), this.mat, MAXP); m.count = 0; m.frustumCulled = false; m.receiveShadow = true; m.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(MAXP * 3), 3); this.group.add(m); return m; };
-    this.torso = mk(torso); this.head = mk(head); this.legL = mk(leg); this.legR = mk(leg);
-    this.parts = [this.torso, this.head, this.legL, this.legR];
-  }
-  dispose() { for (const p of this.list) { this.unwait(p); if (p.xing) p.xing.ped--; } this.L.ctx.scene.remove(this.group); for (const m of this.parts) { m.geometry.dispose(); m.dispose(); } this.mat.dispose(); }
-  onRelink() { for (let i = this.list.length - 1; i >= 0; i--) { const p = this.list[i]; p.xing = null; p.xw = null; if (p.edge.dead) this.remove(i); } this.spawnT = 0; if (this.list.length < 5) this.fill = 2; }
-  remove(i) { const p = this.list[i]; this.unwait(p); if (p.xing) { p.xing.ped--; p.xing = null; } const l = this.list.pop(); if (i < this.list.length) { this.list[i] = l; this.paint(i, l); } }
-  paint() {} // as cores vão por quadro, junto com as matrizes dos que são desenhados
-  unwait(p) { if (p.xw && p.xw.w) { p.xw.w = 0; p.xw.x.pw--; } }
-  walkable(e) { return !e.dead && !e.kind && e.rank < 5 && P_DENS[e.cls] > 0; }
-  place(p) { // ponto na calçada: ao lado da pista (ou no meio do calçadão)
-    const e = p.edge, s = sample(e, p.s, p), lat = e.cls === PEDWAY ? p.lat - 1.4 : e.w / 2 + p.lat;
-    p.tx = s.x - s.tz * lat * p.side; p.tz = s.z + s.tx * lat * p.side;
-  }
-  // passa para a calçada de outro braço (ou do mesmo), na ponta junto ao nó; vai andando até lá
-  hop(p, arm, side) {
-    const e = arm.edge; p.edge = e; p.side = side; p.dir = arm.end === 0 ? 1 : -1;
-    p.s = arm.end === 0 ? Math.min(arm.xd, e.len / 2) : Math.max(e.len - arm.xd, e.len / 2); p.k = arm.end === 0 ? 0 : e.n - 2;
-    this.place(p); p.ex = p.x - p.tx; p.ez = p.z - p.tz;
-  }
-  // dá para atravessar o braço x agora?
-  safe(x, n, waited) {
-    const e = x.edge;
-    if (e.cls > BUSWAY) return true;                                           // via sem trânsito simulado
-    for (const b of n.box) if (boxLive(b, this.L.t) && (b.to === x || b.from === x)) return false;
-    const qin = e.q[x.end === 0 ? 1 : 0], qout = e.q[x.end === 0 ? 0 : 1];
-    if (n.ctl && x.ph >= 0) { if (sigState(n.ctl, x.ph, this.L.t) !== 2) return false; }
-    const gap = waited > 15 ? 2 : 3.5;
-    for (let j = 0; j < qin.length && j < 2; j++) { const b = qin[j], db = e.len - x.sl - b.s - b.L / 2; if (db < -0.5 || (b.v > 0.6 && db < b.v * gap + 3)) return false; }
-    for (let j = qout.length - 1; j >= 0 && j >= qout.length - 2; j--) { const b = qout[j]; if (b.s - b.L / 2 < x.sl) return false; }
-    return true;
-  }
-  // lado da via que tem calçada: em pista de mão única de avenida (pista dupla) só o de fora — o outro é o canteiro
-  kerb(e, side) { return !(e.ow && e.rank >= 3) || side === e.ow * this.L.region.side; }
-  // está na esquina do braço `en` (chegou pela calçada dele ou acabou de atravessá-lo: `crossed`): escolhe por onde
-  // segue — calçada do braço vizinho, ou atravessa um dos dois braços da esquina na faixa. Falso = saiu da área viva.
-  arrive(p, n, en, crossed) {
-    const m = n.e.length, cw = en.end === 0 ? p.side : -p.side, k = cw > 0 ? en.idx : (en.idx - 1 + m) % m, opts = [];
-    const sideAt = (o) => { const ocw = o === n.e[k] ? 1 : -1; return o.end === 0 ? ocw : -ocw; };      // lado do braço `o` que dá nesta esquina
-    if (m > 1) for (const o of [n.e[k], n.e[(k + 1) % m]]) {
-      if (!this.walkable(o.edge) || (o === en && !crossed)) continue;
-      const side = o === en ? p.side : sideAt(o);
-      const al = o.dx * p.hx + o.dz * p.hz;                                    // esse braço leva para onde ele quer ir?
-      opts.push({ o, side, x: null, w: P_DENS[o.edge.cls] * (this.kerb(o.edge, side) ? 1 : 0.03) * (0.15 + 1.85 * Math.max(0, al) ** 2) });
+    this.M = {};
+    for (const k in RAILT) {
+      const T = RAILT[k], geo = railCarGeo(T);
+      const mk = (g) => { const m = new THREE.InstancedMesh(g, this.mat, MAXC); m.count = 0; m.frustumCulled = false; m.receiveShadow = true; this.group.add(m); return m; };
+      const paint = mk(geo[0]), detail = mk(geo[1]);
+      paint.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(MAXC * 3), 3); detail.instanceMatrix = paint.instanceMatrix;
+      this.M[k] = { T, geo, paint, detail, n: 0 };
     }
-    if (m >= 3) for (const x of [n.e[(k + 1) % m], n.e[k]]) if (x !== crossed && (x.edge.cls > BUSWAY ? !x.edge.kind : x.zebra)) {
-      const al = -sideAt(x) * (x.end === 0 ? 1 : -1) * (-x.dz * p.hx + x.dx * p.hz);   // atravessar vai no rumo dele?
-      opts.push({ o: null, x, w: P_DENS[en.edge.cls] * (0.06 + 1.1 * Math.max(0, al) ** 2) });
-    }
-    if (!opts.length) { if (n.open && !crossed) return false; p.dir = en.end === 0 ? 1 : -1; p.hx = -p.hx; p.hz = -p.hz; return true; }
-    const c = pickW(opts, (o) => o.w);
-    if (c.x) { if (c.x !== en) this.hop(p, c.x, sideAt(c.x)); p.xw = { x: c.x, n, t: 0 }; this.nCross++; }
-    else if (c.o === en) p.dir = en.end === 0 ? 1 : -1;
-    else this.hop(p, c.o, c.side);
-    return true;
   }
-  spawn(frustum, cam) {
-    if (!this.poolW || this.list.length >= MAXP) return;
-    let r = rnd() * this.poolW, e = null;
-    for (const it of this.pool) { r -= it.w; if (r <= 0) { e = it.e; break; } }
-    if (!e || e.dead) return;
-    const kid = rnd() < 0.06, jog = !kid && rnd() < 0.04, lo = Math.min(e.ena.xd, e.len / 2), hi = Math.max(e.len - e.enb.xd, e.len / 2);
-    const p = { edge: e, s: lo + rnd() * (hi - lo), k: 0, dir: rnd() < 0.5 ? 1 : -1, side: rnd() < 0.5 ? 1 : -1, lat: 0.9 + rnd() * 1.5, v0: jog ? 2.9 + rnd() * 0.6 : 1.05 + rnd() * 0.55, idle: rnd() < 0.12 ? 4 + rnd() * 25 : 0,
-      sc: kid ? 0.62 + rnd() * 0.12 : 0.9 + rnd() * 0.17, ph: rnd() * 6.28, ex: 0, ez: 0, x: 0, y: 0, z: 0, yaw: rnd() * 6.28, yT: 0, ty: null, grow: 0, tx: 0, tz: 0, xw: null, xing: null, hx: 0, hz: 0, mv: 0, sw: 0, bob: 0,
-      c0: hex(SHIRT[(rnd() * SHIRT.length) | 0]), c1: hex(SKIN[(rnd() * SKIN.length) | 0]), c2: hex(PANTS[(rnd() * PANTS.length) | 0]) };
-    if (!this.kerb(e, p.side)) p.side = -p.side;
-    { const r = rnd() * 6.2832; p.hx = Math.sin(r); p.hz = Math.cos(r); const al = (e.tx[0] * p.hx + e.tz[0] * p.hz) * p.dir; if (al < 0) p.dir = -p.dir; } // tem um rumo e começa andando para ele
-    this.place(p);
-    if (this.fill <= 0) { const dx = p.tx - cam.x, dz = p.tz - cam.z; if (dx * dx + dz * dz < 200 * 200 && frustum.containsPoint(V3.set(p.tx, SMP.y + 1, p.tz))) return; }
-    p.x = p.tx; p.z = p.tz; p.y = SMP.y - 0.2;
-    this.paint(this.list.length, p); this.list.push(p);
+  dispose() {
+    this.L.ctx.scene.remove(this.group);
+    for (const k in this.M) { const m = this.M[k]; for (const g of m.geo) g.dispose(); m.paint.dispose(); m.detail.dispose(); }
+    this.mat.dispose(); this.list.length = 0; this.agents.length = 0;
   }
-  update(dt, h, frustum, cam, focus) {
-    const L = this.L, net = L.net, world = L.ctx.world, c = L.ctx.focus ? focus : cam;
-    if (this.fill > 0) this.fill -= dt;
-    if ((this.spawnT -= dt) <= 0) {
-      this.spawnT = 1.5;
-      const f = tab(WEEKEND ? END_P : DAY_P, h);
-      this.pool = []; this.poolW = 0;
-      for (const e of net.edges) {
-        if (!this.walkable(e) || e.len < 14 || Math.hypot(e.mx - c.x, e.mz - c.z) > R_PED) continue;
-        const w = (e.len / 1000) * P_DENS[e.cls] * f; this.pool.push({ e, w }); this.poolW += w;
-      }
-      this.target = Math.min(MAXP, Math.round(this.poolW));
+  clear() { this.list.length = 0; for (const e of this.L.net.rails) e.rT = undefined; }
+
+  // próximo trecho de trilho, no sentido da via; no desvio, quase sempre o mais reto
+  next(e, dir) {
+    const end = dir > 0 ? 1 : 0, n = end ? e.rb : e.ra, k = end ? e.n - 1 : 0, ox = e.tx[k] * dir, oz = e.tz[k] * dir, c = [];
+    for (const o of n.e) {
+      const f = o.e; if (f === e || f.dead) continue;
+      const fd = o.end === 0 ? 1 : -1; if (f.rdir !== fd) continue;
+      const j = o.end === 0 ? 0 : f.n - 1, dot = ox * f.tx[j] * fd + oz * f.tz[j] * fd;
+      if (dot > 0.5) c.push({ e: f, dir: fd, dot });
     }
-    for (let i = this.fill > 0 ? 50 : 3; i > 0 && this.list.length < this.target; i--) this.spawn(frustum, cam);
-    let extra = this.list.length - this.target - 6;
-    const MT = this.torso.instanceMatrix.array, MH = this.head.instanceMatrix.array, ML = this.legL.instanceMatrix.array, MR = this.legR.instanceMatrix.array;
-    for (let i = this.list.length - 1; i >= 0; i--) {
-      const p = this.list[i]; let e = p.edge, v = p.v0;
-      if (p.xw) v = 0;
-      else if (p.idle > 0) { p.idle -= dt; v = 0; } else if (rnd() < dt * 0.012) p.idle = 3 + rnd() * 14;
-      if (v > 0) {
-        p.s += v * dt * p.dir;
-        const lo = Math.min(e.ena.xd, e.len / 2), hi = Math.max(e.len - e.enb.xd, e.len / 2);
-        if (p.dir > 0 ? p.s >= hi : p.s <= lo) {
-          p.s = p.dir > 0 ? hi : lo;
-          if (!this.arrive(p, p.dir > 0 ? e.nb : e.na, p.dir > 0 ? e.enb : e.ena)) { this.remove(i); continue; }
-          e = p.edge;
-        }
-      }
-      this.place(p);
-      let el = Math.hypot(p.ex, p.ez);
-      if (el > 1e-3) { const x = p.xing, hurry = x && p.xw.n.ctl && x.ph >= 0 && sigState(p.xw.n.ctl, x.ph, L.t) !== 2;   // o sinal abriu para os carros: aperta o passo
-        const k = Math.max(0, el - (x ? (hurry ? 2.9 : 1.45) : Math.max(p.v0, 1.2)) * dt) / el; p.ex *= k; p.ez *= k; el *= k; }
-      if (p.xw && el < 0.25) {
-        const w = p.xw;
-        if (p.xing) {                                                          // chegou do outro lado
-          p.xing.ped--; p.xing = null; p.xw = null; this.nDone++;
-          this.arrive(p, w.n, w.x, w.x);
-        } else if ((w.w || (w.w = 1, w.x.pw++), (w.t += dt) > 0.7) && this.safe(w.x, w.n, w.t)) { // pisa na faixa
-          this.unwait(p); w.x.ped++; p.xing = w.x;
-          const ox = p.tx, oz = p.tz; p.side = -p.side; this.place(p); p.ex += ox - p.tx; p.ez += oz - p.tz;
-        }
-      }
-      const nx = p.tx + p.ex, nz = p.tz + p.ez, mdx = nx - p.x, mdz = nz - p.z, mv = Math.hypot(mdx, mdz);
-      if (mv > 1e-4) { let dy = Math.atan2(mdx, mdz) - p.yaw; dy -= Math.round(dy / (2 * Math.PI)) * 2 * Math.PI; p.yaw += dy * Math.min(1, dt * 6); p.ph += mv * 4.3 / p.sc; }
-      p.x = nx; p.z = nz;
-      if ((p.yT -= dt) <= 0) { p.yT = 0.22 + rnd() * 0.1; p.ty = world.heightAt(p.x, p.z); if (p.ty == null) p.ty = SMP.y - 0.25; }
-      p.y += (p.ty - p.y) * Math.min(1, dt * 9);
-      const dcx = p.x - c.x, dcz = p.z - c.z, far = dcx * dcx + dcz * dcz > (R_PED + 50) ** 2;
-      if (!p.xing && (far || (extra > 0 && (i & 3) === 0)) && (far || !frustum.containsPoint(V3.set(p.x, p.y + 1, p.z)))) { if (extra > 0) extra--; this.remove(i); continue; }
-      if (p.grow < 1) p.grow = Math.min(1, p.grow + dt * 2);
-      // ---- o que desenhar: fora do quadro ou longe demais, nada; a meia distância, sem as pernas
-      p.mv = mv; p.sw = mv > 1e-4 ? Math.sin(p.ph) * Math.min(0.62, 0.3 + (mv / dt) * 0.16) : 0;
-      const ddx = p.x - cam.x, ddy = p.y - cam.y, ddz = p.z - cam.z, d2 = ddx * ddx + ddy * ddy + ddz * ddz;
-      if (d2 > P_FAR * P_FAR) continue;
-      SPH.center.set(p.x, p.y + 0.9, p.z); SPH.radius = 1.4;
-      if (!frustum.intersectsSphere(SPH)) continue;
-      (d2 < P_NEAR * P_NEAR ? this.dn : this.df).push(p);
+    if (!c.length) return null;
+    c.sort((a, b) => b.dot - a.dot);
+    return c.length > 1 && c[1].dot > 0.9 && rnd() < 0.3 ? c[1] : c[0];
+  }
+  // põe uma composição no trilho que sai de `s`, com a frente a `pos` metros do começo — se não houver outra por perto
+  launch(s, pos, clear) {
+    const T = RAILT[s.e.cls] || RAILT[10], pitch = T.L + 0.5, n = T.cars, segs = [{ e: s.e, dir: s.dir }]; let total = s.e.len;
+    while (pos > total) { const l = segs[segs.length - 1], nx = this.next(l.e, l.dir); if (!nx) return; segs.push({ e: nx.e, dir: nx.dir }); total += nx.e.len; }
+    const p = this.at({ base: 0, segs }, pos), x = p.x, y = p.y, z = p.z, d = n * pitch + clear;
+    for (const t of this.list) if (t.has && Math.abs(t.hy - y) < 4 && (Math.hypot(t.hx - x, t.hz - z) < d || Math.hypot(t.tx - x, t.tz - z) < d)) return;
+    this.list.push({ has: true, hx: x, hy: y, hz: z, tx: x, ty: y, tz: z, fx: p.tx, fz: p.tz, segs, total, T, cls: RAILT[s.e.cls] ? s.e.cls : 10, src: s.e, base: 0, pos, v: T.v * TP.trainSpeed, n, pitch, len: n * pitch,
+      col: hex(T.pal[(rnd() * T.pal.length) | 0]), ag: [] });
+  }
+  // ponto do caminho na distância c (desde o começo do primeiro trecho que o trem pisou)
+  at(t, c) {
+    let o = t.base, sg = t.segs[0];
+    for (let i = 0; i < t.segs.length; i++) { sg = t.segs[i]; if (c <= o + sg.e.len || i === t.segs.length - 1) break; o += sg.e.len; }
+    const s = Math.min(sg.e.len, Math.max(0, c - o)), p = sample(sg.e, sg.dir > 0 ? s : sg.e.len - s, RAG);
+    RP.x = p.x; RP.y = p.y; RP.z = p.z; RP.tx = p.tx * sg.dir; RP.tz = p.tz * sg.dir;
+    return RP;
+  }
+
+  update(dt, frustum) {
+    const net = this.L.net, list = this.list;
+    if (this.ver !== net.ver) { this.ver = net.ver; for (let i = list.length - 1; i >= 0; i--) if (list[i].segs.some((s) => s.e.dead)) list.splice(i, 1); }
+    // ---- partidas: uma composição a cada intervalo em cada começo de trilho (a primeira já vem no meio do caminho)
+    for (const s of net.rsrc) {
+      const e = s.e;
+      if (e.rT === undefined) { e.rT = rnd() * TP.trainHeadway; if (s.len > 500 && list.length < MAXT) this.launch(s, 200 + rnd() * (Math.min(s.len, 1600) - 350), 650); }
+      else if ((e.rT -= dt) <= 0) { e.rT = TP.trainHeadway * (0.8 + 0.4 * rnd()); if (list.length < MAXT) this.launch(s, 0, 150); }
     }
-    // ---- matrizes: tronco e cabeça juntos; cada perna gira no quadril. Os de perto primeiro (só eles têm pernas)
-    const dn = this.dn, df = this.df, nN = dn.length, nA = nN + df.length;
-    const CT = this.torso.instanceColor.array, CH = this.head.instanceColor.array, CL = this.legL.instanceColor.array, CR = this.legR.instanceColor.array;
-    for (let i = 0; i < nA; i++) {
-      const p = i < nN ? dn[i] : df[i - nN], o = i * 16, c = i * 3;
-      const s = p.sc * p.grow, sy = Math.sin(p.yaw), cy = Math.cos(p.yaw), sw = p.sw, bob = Math.abs(Math.cos(p.ph)) * 0.025 * s;
-      CT[c] = p.c0[0]; CT[c + 1] = p.c0[1]; CT[c + 2] = p.c0[2]; CH[c] = p.c1[0]; CH[c + 1] = p.c1[1]; CH[c + 2] = p.c1[2];
-      for (const M of [MT, MH]) {
-        M[o] = cy * s; M[o + 1] = 0; M[o + 2] = -sy * s; M[o + 3] = 0; M[o + 4] = 0; M[o + 5] = s; M[o + 6] = 0; M[o + 7] = 0;
-        M[o + 8] = sy * s; M[o + 9] = 0; M[o + 10] = cy * s; M[o + 11] = 0; M[o + 12] = p.x; M[o + 13] = p.y + bob; M[o + 14] = p.z; M[o + 15] = 1;
+    // ---- cada composição
+    for (let i = list.length - 1; i >= 0; i--) {
+      const t = list[i]; let vmax = t.T.v * TP.trainSpeed;
+      if (t.has) for (const o of list) {                                    // outra composição na mesma via, logo à frente
+        if (o === t || !o.has || Math.abs(o.ty - t.hy) > 3) continue;
+        const dx = o.tx - t.hx, dz = o.tz - t.hz, fw = dx * t.fx + dz * t.fz;
+        if (fw > 0 && fw < 160 && Math.abs(dx * t.fz - dz * t.fx) < 2.2 + fw * 0.06) vmax = Math.min(vmax, Math.sqrt(1.6 * Math.max(0, fw - 25)));
       }
-      if (i >= nN) continue;
-      CL[c] = CR[c] = p.c2[0]; CL[c + 1] = CR[c + 1] = p.c2[1]; CL[c + 2] = CR[c + 2] = p.c2[2];
-      for (let g = 0; g < 2; g++) {
-        const M = g ? MR : ML, a = g ? -sw : sw, ca = Math.cos(a), sa = Math.sin(a), hx = (g ? -0.095 : 0.095) * s;
-        M[o] = cy * s; M[o + 1] = 0; M[o + 2] = -sy * s; M[o + 3] = 0;
-        M[o + 4] = sy * sa * s; M[o + 5] = ca * s; M[o + 6] = cy * sa * s; M[o + 7] = 0;
-        M[o + 8] = sy * ca * s; M[o + 9] = -sa * s; M[o + 10] = cy * ca * s; M[o + 11] = 0;
-        M[o + 12] = p.x + cy * hx; M[o + 13] = p.y + 0.82 * s + bob; M[o + 14] = p.z - sy * hx; M[o + 15] = 1;
+      t.v = Math.max(0, t.v + Math.min(0.8 * dt, Math.max(-1.1 * dt, vmax - t.v)));
+      t.pos += t.v * dt;
+      while (t.pos > t.base + t.total) { const l = t.segs[t.segs.length - 1], nx = this.next(l.e, l.dir); if (!nx) break; t.segs.push({ e: nx.e, dir: nx.dir }); t.total += nx.e.len; }
+      while (t.segs.length > 1 && t.base + t.segs[0].e.len < t.pos - t.len - 30) { const l = t.segs.shift().e.len; t.base += l; t.total -= l; }
+      if (t.pos - t.len > t.base + t.total) { list.splice(i, 1); continue; }   // o último vagão passou do fim do trilho
+      const hc = Math.min(t.pos, t.base + t.total), tc = Math.max(t.base, t.pos - t.len);
+      let p = this.at(t, hc); t.hx = p.x; t.hy = p.y; t.hz = p.z; t.fx = p.tx; t.fz = p.tz;
+      p = this.at(t, tc); t.tx = p.x; t.ty = p.y; t.tz = p.z; t.has = true;
+    }
+    // ---- vagões: cada um apoiado nos dois truques
+    const AG = this.agents; let na = 0;
+    for (const k in this.M) this.M[k].n = 0;
+    for (const t of list) {
+      const m = this.M[t.cls], T = t.T, M = m.paint.instanceMatrix.array, C = m.paint.instanceColor.array, bo = T.L * 0.32, end = t.base + t.total;
+      for (let c = 0; c < t.n; c++) {
+        const mid = t.pos - (c + 0.5) * t.pitch;
+        if (mid + bo > end || mid - bo < t.base) continue;                    // ainda não saiu do túnel / já entrou
+        let p = this.at(t, mid + bo); const ax = p.x, ay = p.y, az = p.z;
+        p = this.at(t, mid - bo);
+        const x = (ax + p.x) / 2, y = (ay + p.y) / 2 + 0.14, z = (az + p.z) / 2;
+        let fx = ax - p.x, fy = ay - p.y, fz = az - p.z; const fl = Math.hypot(fx, fy, fz) || 1; fx /= fl; fy /= fl; fz /= fl;
+        let a = t.ag[c]; if (!a) a = t.ag[c] = { alive: true, has: true, edge: null, dir: 0, cv: true, L: T.L, T: { W: T.W }, v: 0, x: 0, y: 0, z: 0, yaw: 0 };
+        a.x = x; a.y = y - 0.14; a.z = z; a.yaw = Math.atan2(fx, fz); a.v = t.v; AG[na++] = a;   // os carros enxergam o vagão na passagem em nível
+        SPH.center.set(x, y + 2, z); SPH.radius = T.L * 0.6 + 2;
+        if (m.n >= MAXC || !frustum.intersectsSphere(SPH)) continue;
+        const o = m.n * 16, hl = Math.hypot(fx, fz) || 1, xx = fz / hl, xz = -fx / hl, yx = fy * xz, yy = fz * xx - fx * xz, yz = -fy * xx;
+        C[m.n * 3] = t.col[0]; C[m.n * 3 + 1] = t.col[1]; C[m.n * 3 + 2] = t.col[2]; m.n++;
+        M[o] = xx; M[o + 1] = 0; M[o + 2] = xz; M[o + 3] = 0;
+        M[o + 4] = yx; M[o + 5] = yy; M[o + 6] = yz; M[o + 7] = 0;
+        M[o + 8] = fx; M[o + 9] = fy; M[o + 10] = fz; M[o + 11] = 0;
+        M[o + 12] = x; M[o + 13] = y; M[o + 14] = z; M[o + 15] = 1;
       }
     }
-    dn.length = 0; df.length = 0; this.nDraw = nA;
-    for (const m of this.parts) { const leg = m === this.legL || m === this.legR; m.count = leg ? nN : nA; m.visible = m.count > 0; if (m.count) { m.instanceMatrix.needsUpdate = true; m.instanceColor.needsUpdate = true; } }
+    AG.length = na; this.nCars = 0;
+    for (const k in this.M) {
+      const m = this.M[k]; m.paint.count = m.detail.count = m.n; m.paint.visible = m.detail.visible = m.n > 0; this.nCars += m.n;
+      if (m.n) { m.paint.instanceMatrix.needsUpdate = true; m.paint.instanceColor.needsUpdate = true; }
+    }
   }
 }
 
@@ -1279,97 +1146,18 @@ class Furniture {
   }
 }
 
-// ------------------------------------------------------------------------------------------------ pássaros
-// Cada pássaro voa em círculo em volta do centro do seu bando (tudo no shader: o processador não faz nada por
-// quadro). Bandos nascem por célula de 350 m em volta da câmera; planadores (urubus, gaviões) giram no alto.
-class Birds {
-  constructor(L) {
-    this.L = L; this.cell = null;
-    const N = MAXB, pos = new Float32Array(N * 9 * 3), wing = new Float32Array(N * 9), b1 = new Float32Array(N * 9 * 4), b2 = new Float32Array(N * 9 * 4), b3 = new Float32Array(N * 9 * 4);
-    // corpo (triângulo comprido) + duas asas; x = envergadura, z = frente
-    const SH = [[0, 0, 0.55], [-0.12, 0, -0.45], [0.12, 0, -0.45], [0.05, 0, 0.3], [0.05, 0, -0.25], [1, 0, -0.1], [-0.05, 0, 0.3], [-1, 0, -0.1], [-0.05, 0, -0.25]];
-    for (let i = 0; i < N; i++) for (let v = 0; v < 9; v++) { pos.set(SH[v], (i * 9 + v) * 3); wing[i * 9 + v] = Math.abs(SH[v][0]) > 0.5 ? 1 : 0; }
-    const g = new THREE.BufferGeometry();
-    g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('aWing', new THREE.BufferAttribute(wing, 1));
-    g.setAttribute('aB1', new THREE.BufferAttribute(b1, 4)); g.setAttribute('aB2', new THREE.BufferAttribute(b2, 4)); g.setAttribute('aB3', new THREE.BufferAttribute(b3, 4));
-    this.b = [b1, b2, b3]; this.geo = g;
-    this.mat = new THREE.ShaderMaterial({
-      uniforms: { uTime: { value: 0 }, uAct: { value: 1 }, uLight: { value: 1 }, uCam: { value: new THREE.Vector3() } },
-      side: THREE.DoubleSide,
-      vertexShader: /* glsl */ `
-        attribute float aWing; attribute vec4 aB1, aB2, aB3;
-        uniform float uTime, uAct; uniform vec3 uCam;
-        varying float vShade;
-        void main() {
-          float a = aB2.x + uTime * aB2.y, r = aB1.w, soar = aB3.w, size = aB2.w;
-          vec3 c = aB1.xyz + vec3(cos(a) * r, sin(uTime * 0.21 + aB2.x * 3.0) * aB3.x, sin(a) * r);
-          vec2 d = vec2(-sin(a), cos(a)) * sign(aB2.y);
-          // bate as asas em rajadas (planador: asas abertas, levemente em V)
-          float burst = smoothstep(0.25, 0.4, fract(uTime * 0.19 + aB2.x * 1.7));
-          float flap = mix(sin(uTime * aB2.z + aB2.x * 11.0) * 0.65 * burst + 0.08, 0.16, soar);
-          float act = step(aB3.y, uAct) * step(soar, 0.5 + uAct) * (1.0 - smoothstep(650.0, 800.0, distance(c, uCam)));
-          vec3 p = c + (vec3(d.y, 0.0, -d.x) * position.x + vec3(d.x, 0.0, d.y) * position.z + vec3(0.0, aWing * flap, 0.0)) * size * act;
-          vShade = 0.75 + 0.5 * aWing * flap;
-          gl_Position = projectionMatrix * viewMatrix * vec4(p, 1.0);
-        }`,
-      fragmentShader: /* glsl */ `
-        uniform float uLight; varying float vShade;
-        void main() {
-          gl_FragColor = vec4(vec3(0.085, 0.08, 0.078) * vShade * uLight, 1.0);
-          #include <tonemapping_fragment>
-          #include <colorspace_fragment>
-        }`,
-    });
-    this.mesh = new THREE.Mesh(g, this.mat); this.mesh.frustumCulled = false; L.ctx.scene.add(this.mesh);
-  }
-  dispose() { this.L.ctx.scene.remove(this.mesh); this.geo.dispose(); this.mat.dispose(); }
-  fill(cx, cz, groundY) {
-    const [b1, b2, b3] = this.b, world = this.L.ctx.world, CS = 350, soarK = this.L.region.soar; let n = 0;
-    const put = (x, y, z, r, ph, w, flap, size, bob, hide, soar) => {
-      if (n >= MAXB) return;
-      for (let v = 0; v < 9; v++) { const o = (n * 9 + v) * 4; b1[o] = x; b1[o + 1] = y; b1[o + 2] = z; b1[o + 3] = r; b2[o] = ph; b2[o + 1] = w; b2[o + 2] = flap; b2[o + 3] = size; b3[o] = bob; b3[o + 1] = hide; b3[o + 2] = 0; b3[o + 3] = soar; }
-      n++;
-    };
-    for (let i = -2; i <= 2; i++) for (let j = -2; j <= 2; j++) {
-      const gx = cx + i, gz = cz + j, h = (k) => hash2(gx * 1.37 + k * 17.1, gz * 2.11 - k * 5.3);
-      const x = (gx + 0.2 + 0.6 * h(1)) * CS, z = (gz + 0.2 + 0.6 * h(2)) * CS, gy = world.heightAt(x, z) ?? groundY;
-      if (h(3) < 0.62) { // bando (pombos, andorinhas, maritacas)
-        const cnt = 4 + Math.floor(h(4) * 11), r = 28 + h(5) * 45, alt = 45 + h(6) * 70, sp = 9 + h(7) * 4, dirS = h(8) < 0.5 ? 1 : -1, hide = h(9) * 0.9;
-        for (let b = 0; b < cnt; b++) { const q = (k) => hash2(gx * 3.1 + b * 7.7 + k, gz * 1.3 - b * 2.9 + k * 3.3);
-          put(x + (q(1) - 0.5) * 9, gy + alt + (q(2) - 0.5) * 7, z + (q(3) - 0.5) * 9, r + (q(4) - 0.5) * 8, h(10) * 6.28 + (q(5) - 0.5) * 0.5, (sp / r) * dirS, 13 + q(6) * 5, 0.42 + q(7) * 0.16, 2 + q(8) * 4, hide, 0); }
-      }
-      if (h(11) < 0.3 * soarK) { // planadores em térmica
-        const cnt = 1 + Math.floor(h(12) * 3.4), dirS = h(13) < 0.5 ? 1 : -1;
-        for (let b = 0; b < cnt; b++) { const q = (k) => hash2(gx * 5.3 + b * 3.1 + k, gz * 4.7 + b * 9.1 - k);
-          put(x + 90, gy + 160 + q(1) * 150, z - 60, 45 + q(2) * 70, q(3) * 6.28, (7.5 / (45 + q(2) * 70)) * dirS, 0, 1.15 + q(4) * 0.5, 6, 0.3 + q(5) * 0.5, 1); }
-      }
-    }
-    for (let k = n * 36; k < b2.length; k++) b2[k] = 0; // sobras: tamanho zero
-    for (const a of ['aB1', 'aB2', 'aB3']) this.geo.attributes[a].needsUpdate = true;
-    this.count = n;
-  }
-  update(dt, h, cam, groundY, sunY) {
-    const cx = Math.floor(cam.x / 350), cz = Math.floor(cam.z / 350), key = cx + ',' + cz + ',' + this.L.originKey;
-    if (key !== this.cell || (this.retry -= dt) <= 0) { this.cell = key; this.retry = 6; this.fill(cx, cz, groundY); }
-    const u = this.mat.uniforms;
-    u.uTime.value += dt; u.uAct.value = tab(BIRD_F, h); u.uCam.value.copy(cam);
-    u.uLight.value = 0.25 + 0.75 * Math.min(1, Math.max(0, sunY * 4 + 0.2));
-    this.mesh.visible = u.uAct.value > 0.01;
-  }
-}
-
 // ------------------------------------------------------------------------------------------------ conjunto
-const life = { parts: new Set(), kinds: new Set(), ctx: null, net: null, region: null, originKey: '', t: 0, syncT: 0, veh: null, ped: null, furn: null, birds: null, frustum: new THREE.Frustum(), pm: new THREE.Matrix4() };
-const ORDER = ['veh', 'ped', 'furn', 'birds'];
+const life = { parts: new Set(), kinds: new Set(), ctx: null, net: null, region: null, originKey: '', t: 0, syncT: 0, veh: null, furn: null, trains: null, frustum: new THREE.Frustum(), pm: new THREE.Matrix4() };
+const ORDER = ['veh', 'furn', 'trains'];
 // cada item liga e desliga sozinho; a parte (simulação) existe enquanto houver algum item dela ligado
-const PART = { cars: 'veh', motos: 'veh', bus: 'veh', trucks: 'veh', ped: 'ped', sig: 'furn', signs: 'furn', marks: 'furn', birds: 'birds' };
+const PART = { cars: 'veh', motos: 'veh', bus: 'veh', trucks: 'veh', sig: 'furn', signs: 'furn', marks: 'furn', rail: 'trains' };
 const KINDS = Object.keys(PART);
 
 function enable(kind, ctx) {
   const part = PART[kind];
   life.ctx = ctx; life.kinds.add(kind); life.parts.add(part);
   if (part === 'furn' && life.furn) life.furn.rebuild();
-  if (part !== 'birds') ctx.world.setOption('life', true); // os blocos próximos passam a trazer a rede de vias
+  ctx.world.setOption('life', true); // os blocos próximos passam a trazer a rede de vias
 }
 function disable(kind) {
   const part = PART[kind];
@@ -1388,26 +1176,25 @@ function tick(kind, ctx, dt) {
   if (world.K == null) return;
   const ok = world.lng0 + ',' + world.lat0;
   if (ok !== life.originKey) { // cenário novo: outra cidade, outras regras
-    life.originKey = ok; life.region = regionOf(world.lat0, world.lng0); life.net = new Net();
+    life.originKey = ok; life.region = regionOf(world.lat0, world.lng0); life.net = new Net(tuneCtl);
     for (const p of ORDER) if (life[p]) { life[p].dispose(); life[p] = null; }
   }
   const on = (p) => life.parts.has(p);
   if (on('veh') && !life.veh) life.veh = new Vehicles(life);
-  if (on('ped') && !life.ped) life.ped = new Peds(life);
   if (on('furn') && !life.furn) { life.furn = new Furniture(life); life.furn.rebuild(); }
-  if (on('birds') && !life.birds) life.birds = new Birds(life);
-  life.t += dt;
-  if ((life.syncT -= dt) <= 0) {
+  if (on('trains') && !life.trains) life.trains = new Trains(life);
+  if ((life.syncT -= dt) <= 0) { // no tempo real: a rede acompanha a câmera mesmo com a simulação parada
     life.syncT = 0.4;
-    if (life.net.sync(world, life.region.side)) { life.veh?.onRelink(); life.ped?.onRelink(); life.furn?.rebuild(); }
+    if (life.net.sync(world, life.region.side)) { life.veh?.onRelink(); life.furn?.rebuild(); }
   }
   const h = ctx.hour ? ctx.hour() : 12, cam = ctx.camera.position, focus = ctx.focus ? ctx.focus() : cam, sunY = ctx.sunDir ? ctx.sunDir.y : 1;
   const night = Math.min(1, Math.max(0, (0.06 - sunY) / 0.14));
   life.frustum.setFromProjectionMatrix(life.pm.multiplyMatrices(ctx.camera.projectionMatrix, ctx.camera.matrixWorldInverse));
-  life.veh?.update(dt, h, life.frustum, cam, focus, night);
-  life.ped?.update(dt, h, life.frustum, cam, focus);
+  // ritmo da simulação: parada, os veículos ficam onde estão (mas continuam desenhados); acelerada, anda em
+  // passos de no máximo 0,1 s para as regras de distância continuarem valendo
+  const sdt = dt * TP.timeScale, steps = Math.max(1, Math.ceil(sdt / 0.1)), step = Math.max(1e-5, sdt / steps);
+  for (let i = 0; i < steps; i++) { life.t += step; life.veh?.update(step, h, life.frustum, cam, focus, night); life.trains?.update(step, life.frustum); }
   life.furn?.update(night);
-  life.birds?.update(dt, h, cam, world.heightAt(cam.x, cam.z) ?? 0, sunY);
 }
 // estado inicial de um item novo: o da camada antiga que ele substitui, se o navegador tiver guardado
 let old = {};
@@ -1419,10 +1206,37 @@ export const lifeLayers = [
   mk('motos', 'life-veh', 'Motos', 'motos e motoboys, no corredor onde é costume'),
   mk('bus', 'life-veh', 'Ônibus', 'ônibus nas avenidas e nos corredores exclusivos'),
   mk('trucks', 'life-veh', 'Caminhões', 'caminhões e carretas, mais fora do horário de pico'),
-  mk('ped', 'life-ped', 'Pedestres', 'gente andando pelas calçadas e atravessando na faixa, mais nos horários de movimento'),
+  mk('rail', 'life-rail', 'Trens e metrôs', 'trens, metrôs e bondes andando nos trilhos de superfície e elevados (o trecho subterrâneo não aparece)'),
   mk('sig', 'life-furn', 'Semáforos', 'semáforos funcionando nos cruzamentos importantes (desligado, os carros continuam obedecendo o sinal)'),
   mk('signs', 'life-furn', 'Placas', 'placas de PARE, de preferência e de velocidade do país'),
-  mk('marks', 'life-furn', 'Faixas de pedestres', 'faixas de pedestres e linhas de retenção pintadas no asfalto (desligado, a regra continua valendo)'),
-  mk('birds', 'life-birds', 'Pássaros', 'bandos em círculos sobre a cidade e planadores no alto, só de dia'),
+  mk('marks', 'life-furn', 'Faixas de pedestres', 'faixas de pedestres e linhas de retenção pintadas no asfalto'),
 ];
+
+// ------------------------------------------------------------------------------------------------ painel de controle
+// O que o painel de trânsito (life/traffic-panel.js) lê e muda. Os valores ficam em TP (guardados no navegador).
+export const trafficDefs = TP_DEFS;
+export const trafficParams = TP;
+export function setTraffic(id, v) {
+  const d = TP_DEFS.find((x) => x.id === id); if (!d) return;
+  TP[id] = d.type === 'bool' ? !!v : Math.min(d.max, Math.max(d.min, +v));
+  try { localStorage.setItem(TP_STORE, JSON.stringify(TP)); } catch { /* sem armazenamento */ }
+  if (d.sig && life.net) { for (const c of life.net.ctls) tuneCtl(c); }
+  if (d.pool && life.veh) life.veh.spawnT = 0; // refaz já a conta de quantos cabem
+}
+export function resetTraffic() { for (const d of TP_DEFS) setTraffic(d.id, d.def); }
+/** tira todos os veículos da rua; a rua enche de novo com as regras de agora */
+export function respawnTraffic() {
+  const v = life.veh; if (!v) { life.trains?.clear(); return; }
+  for (let i = v.list.length - 1; i >= 0; i--) v.remove(v.list[i]);
+  v.fill = 2; v.spawnT = 0;
+  life.trains?.clear();
+}
+export function trafficStats() {
+  const v = life.veh, n = life.net, by = { cars: 0, motos: 0, bus: 0, trucks: 0 };
+  let sum = 0, stopped = 0, atSig = 0;
+  if (v) for (const a of v.list) { sum += a.v; by[KIND[a.T.id]]++; if (a.v < 0.4) { stopped++; if (a.sig) atSig++; } }
+  const count = v ? v.list.length : 0;
+  return { on: !!v, count, target: v ? v.target : 0, drawn: v ? v.nDraw : 0, kmh: count ? (sum / count) * 3.6 : 0, stopped, atSig, by,
+    trains: life.trains ? life.trains.list.length : 0, rails: n ? n.rails.length : 0, edges: n ? n.edges.length : 0, nodes: n ? n.nodes.length : 0, signals: n ? n.ctls.length : 0, region: life.region?.id || '', mph: !!life.region?.mph };
+}
 if (typeof window !== 'undefined') window.life = life; // depuração no console

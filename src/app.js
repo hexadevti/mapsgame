@@ -12,6 +12,7 @@ import { LayerManager } from './layers/manager.js';
 import { roadsLayer, riverBedLayer, vegLayer, satGroundLayer } from './layers/roads.js';
 import { heightsLayer, overtureLayer } from './layers/buildings.js';
 import { lifeLayers } from './life/life.js';
+import { initTrafficPanel } from './life/traffic-panel.js';
 
 const $ = (id) => document.getElementById(id);
 const DEG = Math.PI / 180;
@@ -408,9 +409,13 @@ const layers = new LayerManager({
   active: () => state === 'exploring', hour: () => timeH,
 }, layersPanel).add(roadsLayer, riverBedLayer, vegLayer, satGroundLayer, heightsLayer, overtureLayer, skyLayer, fogLayer, cloudShadowLayer, reflectLayer, windowsLayer, toneLayer, vignetteLayer, flareLayer, ...lifeLayers);
 const toggleLayers = () => layersPanel.classList.toggle('hidden');
+const trafficPanel = initTrafficPanel($('traffic-panel'));
 $('layers-btn').addEventListener('click', (e) => { e.currentTarget.blur(); toggleLayers(); });
+$('traffic-btn').addEventListener('click', (e) => { e.currentTarget.blur(); trafficPanel.toggle(); });
 window.addEventListener('keydown', (e) => {
-  if (e.code === 'KeyL' && state === 'exploring' && !(e.target instanceof HTMLInputElement) && !e.ctrlKey && !e.metaKey && !e.altKey) toggleLayers();
+  if (state !== 'exploring' || e.target instanceof HTMLInputElement || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.code === 'KeyL') toggleLayers();
+  else if (e.code === 'KeyT') trafficPanel.toggle();
 });
 
 // ---------------------------------------------------------------- laço

@@ -36,6 +36,8 @@
 //    Desenho: caixa fechada só onde há terra sobre o teto; o resto é trincheira a céu aberto (furo no chão +
 //    muros de contenção), com parede de emboque onde a caixa começa. Túnel nunca aparece acima da terra.
 
+const KVERT = 0.008;     // curva vertical mínima: a rampa muda no máximo 0,8 % por metro (estrutura e plataforma no chão)
+const CROSS = 0.08;      // caimento máximo da seção transversal (superelevação máxima de norma, DNIT/AASHTO)
 const DENS = 8;          // m entre pontos ao longo das vias
 // limite rígido de declividade: em trecho apertado a rampa pode chegar a GLIM x a rampa de projeto da classe
 // (via larga 5% -> 8%; arterial 6% -> 9,6%; alça 8% -> 12,8%; rua local 9% -> 14,4%). Nada passa disso: o que
@@ -363,13 +365,66 @@ function buildModel(tiles, G, mRaw) {
   {
     const d0 = new Map(), b0 = (q) => d0.set(ck(q), (d0.get(ck(q)) || 0) + 1);
     for (const ln of lines) { const r = ln.raw; for (let k = 0; k < r.length; k++) { b0(r[k]); if (k > 0 && k < r.length - 1) b0(r[k]); } }
-    for (const ln of lines) {
-      const R = (ln.p.ramp ? Math.min(RADIUS[ln.key], 25) : RADIUS[ln.key]) / mRaw;
+    const RR = (ln) => (ln.p.ramp ? Math.min(RADIUS[ln.key], 25) : RADIUS[ln.key]) / mRaw;
+    // EMENDA (nó de 2 braços) — o traçado é UM SÓ através dela. O dado corta a mesma via em pedaços onde muda um
+    // atributo (começa a ponte, muda o nome, acaba o tile). Regra de projeto geométrico: entre duas tangentes há
+    // sempre uma curva de concordância, onde quer que o cadastro tenha partido a via. Suavizar pedaço a pedaço
+    // deixava as pontas presas: a dobra crua na cabeceira do viaduto e, pior, a curva inteira de uma avenida
+    // espremida num pedaço de 25 m (74° com raio de 6 m numa pista de 10 m de largura — raio menor que a meia
+    // pista). Por isso os pedaços são encadeados pelas emendas, a CADEIA é suavizada como uma via só (presos só
+    // os cruzamentos de verdade e as pontas da cadeia) e depois recortada de volta no ponto de cada emenda.
+    {
       const fx = (q) => d0.get(ck(q)) > 2;
-      ln.raw = chaikin(chaikin(smoothLine(ln.raw, fx, R), fx), fx);
-      // alça, ponte e via rápida: média móvel ao longo da via (o arco por vértice fica minúsculo quando o
-      // desenho tem trechos curtos em volta de uma dobra)
-      if (ln.p.ramp || ln.kind === 'bridge' || ln.key === 'motorway' || ln.key === 'trunk' || ln.key === 'primary') ln.raw = filterLine(ln.raw, fx, R);
+      const filt = (ln) => ln.p.ramp || ln.kind === 'bridge' || ln.key === 'motorway' || ln.key === 'trunk' || ln.key === 'primary';
+      const ends = new Map(), link = new Map();
+      for (const ln of lines) {
+        const r = ln.raw;
+        if (r.length < 2) continue;
+        for (const first of [true, false]) { const k = ck(first ? r[0] : r[r.length - 1]); if (d0.get(k) !== 2) continue; let a = ends.get(k); if (!a) ends.set(k, (a = [])); a.push({ ln, first }); }
+      }
+      const lk = (ln) => { let l = link.get(ln); if (!l) link.set(ln, (l = { s: null, e: null })); return l; };
+      for (const a of ends.values()) {
+        if (a.length !== 2 || a[0].ln === a[1].ln || !!a[0].ln.st.rail !== !!a[1].ln.st.rail) continue;
+        lk(a[0].ln)[a[0].first ? 's' : 'e'] = a[1]; lk(a[1].ln)[a[1].first ? 's' : 'e'] = a[0];
+      }
+      const done = new Set();
+      for (const ln0 of lines) {
+        if (done.has(ln0)) continue;
+        if (ln0.raw.length < 2) { done.add(ln0); continue; }
+        // começo da cadeia (fwd: o pedaço é percorrido do início para o fim)
+        let cur = ln0, fwd = true;
+        for (let g = 0; g < 4096; g++) { const l = link.get(cur), o = l && (fwd ? l.s : l.e); if (!o || o.ln === ln0) break; cur = o.ln; fwd = !o.first; }
+        const seq = [];
+        for (let g = 0; g < 4096; g++) { seq.push({ ln: cur, fwd }); done.add(cur); const l = link.get(cur), o = l && (fwd ? l.e : l.s); if (!o || done.has(o.ln)) break; cur = o.ln; fwd = o.first; }
+        let pts = [], R = Infinity, fl = false; const joints = [];
+        for (const q of seq) {
+          const r = q.fwd ? q.ln.raw : q.ln.raw.slice().reverse();
+          if (pts.length) { joints.push(pts[pts.length - 1]); pts = pts.concat(r.slice(1)); } else pts = r.slice();
+          R = Math.min(R, RR(q.ln)); fl ||= filt(q.ln);
+        }
+        // curvas suaves: cada vértice que não é cruzamento vira um arco (raio pelo tipo de via). Alça, ponte e via
+        // rápida: também média móvel ao longo da via (o arco por vértice fica minúsculo quando o desenho tem
+        // trechos curtos em volta de uma dobra)
+        let sm = chaikin(chaikin(smoothLine(pts, fx, R), fx), fx);
+        if (fl) sm = filterLine(sm, fx, R);
+        if (seq.length === 1) { seq[0].ln.raw = seq[0].fwd ? sm : sm.reverse(); continue; }
+        // recorte: a emenda passa a ser o ponto da cadeia suavizada mais próximo de onde ela estava
+        let from = 0; const cuts = [0];
+        for (const J of joints) {
+          let best = Infinity, bi = from, bt = 0.5;
+          for (let i = from; i < sm.length - 1; i++) {
+            const p = sm[i], q = sm[i + 1], dx = q[0] - p[0], dy = q[1] - p[1], t = Math.min(1, Math.max(0, ((J[0] - p[0]) * dx + (J[1] - p[1]) * dy) / (dx * dx + dy * dy || 1)));
+            const d = Math.hypot(J[0] - p[0] - dx * t, J[1] - p[1] - dy * t);
+            if (d < best) { best = d; bi = i; bt = t; }
+          }
+          let idx;
+          if (bt < 0.02 && bi > from) idx = bi; else if (bt > 0.98 && bi + 1 < sm.length - 1) idx = bi + 1;
+          else { bt = Math.min(0.9, Math.max(0.1, bt)); const p = sm[bi], q = sm[bi + 1]; sm.splice(bi + 1, 0, [p[0] + (q[0] - p[0]) * bt, p[1] + (q[1] - p[1]) * bt]); idx = bi + 1; }
+          cuts.push(idx); from = idx;
+        }
+        cuts.push(sm.length - 1);
+        seq.forEach((q, i) => { const pc = sm.slice(cuts[i], cuts[i + 1] + 1); if (i > 0) pc[0] = [pc[0][0], pc[0][1]]; q.ln.raw = q.fwd ? pc : pc.reverse(); });
+      }
     }
   }
 
@@ -529,9 +584,45 @@ function buildModel(tiles, G, mRaw) {
           a = b; acc = 0;
         }
         if (V.length < 2) continue;
+        // vértices da plataforma a cada <= 4 m (as amostras do relevo continuam a cada ~12 m): a curva vertical e o
+        // plano da via principal num cruzamento precisam de resolução menor que a largura de uma pista
+        for (let i = V.length - 1; i > 0; i--) {
+          const p = V[i - 1], q = V[i], ns = Math.ceil(Math.hypot(q[0] - p[0], q[1] - p[1]) * mRaw / 4);
+          for (let j = ns - 1; j > 0; j--) { const w = [p[0] + (q[0] - p[0]) * j / ns, p[1] + (q[1] - p[1]) * j / ns]; w.sub = 1; V.splice(i, 0, w); }
+        }
         const c = { l, V, hw: l.w / 2, pr: (l.p.ramp ? 0 : 100) + l.st.rank * 10 + Math.min(9, l.w / 4) };
         chains.push(c);
         for (let i = 0; i < V.length - 1; i++) cells(V[i][0], V[i][1], V[i + 1][0], V[i + 1][1], (ci, cj) => put(cg, ci, cj, [c, i]));
+      }
+      // ENTRONCAMENTO EM T ENTRE VIAS DA MESMA CLASSE (regra de projeto: a via que PASSA mantém o greide; a que
+      // TERMINA nela é a secundária e chega na seção transversal da outra). Classe e largura empatam na maioria
+      // das esquinas de bairro; sem principal, a rua que desce a ladeira chegava com a própria rampa em cima da
+      // pista da outra (degrau de até 0,6 m na borda). Braço que termina = ponta de via sem continuação em linha
+      // reta no nó, onde dois outros braços seguem em linha reta. A prioridade dele fica logo abaixo da de quem passa.
+      {
+        const arms = new Map();
+        const arm = (c, i, j, end) => {
+          const q = c.V[i], o = c.V[j], d = Math.hypot(o[0] - q[0], o[1] - q[1]) || 1, k = ck(q);
+          let a = arms.get(k); if (!a) arms.set(k, (a = [])); a.push({ c, x: (o[0] - q[0]) / d, y: (o[1] - q[1]) / d, end });
+        };
+        for (const c of chains) { const m = c.V.length; for (let i = 0; i < m; i++) { if (!(seen.get(ck(c.V[i])) >= 2)) continue; if (i > 0) arm(c, i, i - 1, i === m - 1); if (i < m - 1) arm(c, i, i + 1, i === 0); } }
+        const STRAIGHT = -0.82; // braços opostos a menos de ~35° da linha reta
+        for (let pass = 0, ch = true; ch && pass < 4; pass++) {
+          ch = false;
+          for (const A of arms.values()) {
+            if (A.length < 3) continue;
+            for (const a of A) {
+              if (!a.end || A.some((b) => b !== a && b.c !== a.c && a.x * b.x + a.y * b.y < STRAIGHT)) continue;
+              let thr = Infinity;
+              for (let i = 0; i < A.length; i++) for (let j = i + 1; j < A.length; j++) {
+                const b = A[i], d = A[j];
+                if (b === a || d === a || b.c === a.c || d.c === a.c || b.x * d.x + b.y * d.y >= STRAIGHT) continue;
+                thr = Math.min(thr, b.c.pr, d.c.pr);
+              }
+              if (thr < Infinity && a.c.pr > thr - 0.6 && a.c.pr <= thr + 0.5) { a.c.pr = thr - 0.6; ch = true; }
+            }
+          }
+        }
       }
       // 2) interseção: (x, y) de uma via cai no pavimento de outra de maior prioridade? -> [via, trecho, t]
       const host = (x, y, me, only) => {
@@ -543,7 +634,7 @@ function buildModel(tiles, G, mRaw) {
           const t = Math.min(1, Math.max(0, ((x - p[0]) * dx + (y - p[1]) * dy) / (dx * dx + dy * dy || 1)));
           const d = Math.hypot(x - p[0] - dx * t, y - p[1] - dy * t) * mRaw;
           if (d > c.hw) continue;
-          if (c.pr > bp + 0.5 || (c.pr > bp - 0.5 && d < bd)) { best = [c, e[1], t]; bp = c.pr; bd = d; }
+          if (c.pr > bp + 0.5 || (c.pr > bp - 0.5 && d < bd)) { best = [c, e[1], t, d]; bp = c.pr; bd = d; }
         }
         return best;
       };
@@ -557,9 +648,12 @@ function buildModel(tiles, G, mRaw) {
         if (h && (!con[v] || h[0].pr > con[v][0].pr)) con[v] = h;
         return v;
       };
+      const orig = new Set(); // vértices do traçado (os de subdivisão e os de borda ficam fora)
       for (const c of chains) {
         const V = c.V, m = V.length, H = V.map((q) => host(q[0], q[1], c));
         let pv = vert(V[0], c.pr, H[0]);
+        const path = c.path = [pv];
+        orig.add(pv);
         for (let i = 1; i < m; i++) {
           const A = H[i - 1] && H[i - 1][0], B = H[i] && H[i][0];
           if (!A !== !B) {
@@ -570,11 +664,12 @@ function buildModel(tiles, G, mRaw) {
             }
             if (lo > 0.02 && lo < 0.98) {
               const q = [V[i - 1][0] + (V[i][0] - V[i - 1][0]) * lo, V[i - 1][1] + (V[i][1] - V[i - 1][1]) * lo], w = vert(q, c.pr, hh);
-              if (w !== pv) { edges.push([pv, w, c, i === 1 && A === null ? 0 : -1]); pv = w; }
+              if (w !== pv) { edges.push([pv, w, c, i === 1 && A === null ? 0 : -1]); pv = w; path.push(w); }
             }
           }
           const w = vert(V[i], c.pr, H[i]);
-          if (w !== pv) edges.push([pv, w, c, -1]);
+          if (w !== pv) { edges.push([pv, w, c, -1]); path.push(w); if (V[i].sub) (c.sub ??= new Set()).add(w); }
+          if (!V[i].sub) orig.add(w);
           pv = w;
         }
         c.v0 = vid.get(ck(V[0])); c.v1 = vid.get(ck(V[m - 1]));
@@ -585,11 +680,22 @@ function buildModel(tiles, G, mRaw) {
       //    nó pelos trechos dessa classe. A rua que é cortada para chegar na avenida não arrasta a avenida junto.
       const fit = mkFit(kg, SIG, RK), NV = VX.length, FZ = new Float64Array(NV), ZV = new Float64Array(NV);
       for (let v = 0; v < NV; v++) { let z = fit(VX[v], VY[v]); if (z !== z) z = G1(VX[v], VY[v]); FZ[v] = ZV[v] = z; if (con[v] && con[v][0].pr <= top[v] + 0.5) con[v] = null; }
+      // o greide ajustado vale nos vértices do traçado; os de subdivisão e de borda ficam na reta entre eles (o
+      // ajuste tem uma amostra por trecho do traçado: avaliado no meio de um trecho longo ele faz patamar e degrau)
+      for (const c of chains) {
+        const P = c.path;
+        for (let a = 0; a < P.length - 1;) {
+          let b = a + 1, len = 0; const cum = [0];
+          for (;; b++) { len += Math.hypot(VX[P[b]] - VX[P[b - 1]], VY[P[b]] - VY[P[b - 1]]); cum.push(len); if (b === P.length - 1 || orig.has(P[b])) break; }
+          for (let k = a + 1; k < b; k++) if (!orig.has(P[k])) FZ[P[k]] = ZV[P[k]] = FZ[P[a]] + (FZ[P[b]] - FZ[P[a]]) * cum[k - a] / (len || 1);
+          a = b;
+        }
+      }
       for (const e of edges) { const L = Math.max(0.5, Math.hypot(VX[e[1]] - VX[e[0]], VY[e[1]] - VY[e[0]]) * mRaw); nb[e[0]].push(e[1], L, e[2].pr); nb[e[1]].push(e[0], L, e[2].pr); }
       const fixed = [];
-      for (let v = 0; v < NV; v++) if (con[v]) { const h = con[v], V = h[0].V; fixed.push(v, vid.get(ck(V[h[1]])), vid.get(ck(V[h[1] + 1])), h[2]); }
+      for (let v = 0; v < NV; v++) if (con[v]) { const h = con[v], V = h[0].V; fixed.push(v, vid.get(ck(V[h[1]])), vid.get(ck(V[h[1] + 1])), h[2], CROSS * h[3]); }
       if (fixed.length) for (let it = 0; it < 40; it++) {
-        for (let k = 0; k < fixed.length; k += 4) ZV[fixed[k]] = ZV[fixed[k + 1]] + (ZV[fixed[k + 2]] - ZV[fixed[k + 1]]) * fixed[k + 3];
+        for (let k = 0; k < fixed.length; k += 5) ZV[fixed[k]] = ZV[fixed[k + 1]] + (ZV[fixed[k + 2]] - ZV[fixed[k + 1]]) * fixed[k + 3];
         for (let v = 0; v < NV; v++) {
           if (con[v]) continue;
           const a = nb[v]; let sw = 0, sd = 0, sl = 0;
@@ -597,9 +703,51 @@ function buildModel(tiles, G, mRaw) {
           if (sw > 0) ZV[v] = FZ[v] + sd / (sw + sl / (2 * LD * LD));
         }
       }
-      for (const e of edges) {
-        const c = e[2], seg = [VX[e[0]], VY[e[0]], VX[e[1]], VY[e[1]], c.hw, e[0] === c.v0 && abut.has(ck(c.V[0])), e[1] === c.v1 && abut.has(ck(c.V[c.V.length - 1])), ZV[e[0]], ZV[e[1]]];
-        cells(seg[0], seg[1], seg[2], seg[3], (i, j) => put(sg, i, j, seg));
+      // 4) CURVA VERTICAL DA PLATAFORMA (a mesma regra de suavidade do greide das estruturas, 5c): ao longo de toda
+      //    via no chão a rampa muda no máximo KVERT por metro. Sem ela a secundária saía do plano da principal direto
+      //    para a própria ladeira, numa quina na borda da pista cruzada (lombada/vala de até 20 %): na obra a curva
+      //    vertical da secundária começa ANTES da interseção e chega tangente à seção da principal. Aqui cada quina
+      //    vira parábola. Dentro da principal a secundária fica na SEÇÃO dela, e a seção pode inclinar até o caimento
+      //    máximo (CROSS): a cota do ponto fica a no máximo CROSS x distância ao eixo do plano nivelado. Seção rígida
+      //    em nível fazia terraço: a travessa de 15 m entre duas ruas de encosta virava um degrau de 40 %. O nó só se
+      //    move pelas vias da classe mais alta que passam nele (hierarquia do passo 3); o resto é cortado/aterrado.
+      {
+        const LS = chains.map((c) => c.path.map((v, i, P) => (i ? Math.max(0.05, Math.hypot(VX[v] - VX[P[i - 1]], VY[v] - VY[P[i - 1]]) * mRaw) : 0)));
+        for (let it = 0; it < 120; it++) {
+          for (let k = 0; k < fixed.length; k += 5) { const v = fixed[k], p = ZV[fixed[k + 1]] + (ZV[fixed[k + 2]] - ZV[fixed[k + 1]]) * fixed[k + 3], w = fixed[k + 4]; if (ZV[v] > p + w) ZV[v] = p + w; else if (ZV[v] < p - w) ZV[v] = p - w; }
+          let worst = 0;
+          for (let ci = 0; ci < chains.length; ci++) {
+            const c = chains[ci], P = c.path, L = LS[ci], lo = c.pr + 0.5;
+            for (let i = 1; i < P.length - 1; i++) {
+              const v0 = P[i - 1], v1 = P[i], v2 = P[i + 1], a = L[i], b = L[i + 1];
+              const d = ZV[v1] - (ZV[v0] * b + ZV[v2] * a) / (a + b), lim = KVERT * a * b / 2;
+              if (d <= lim && d >= -lim) continue;
+              const e = d > 0 ? d - lim : d + lim;
+              const g0 = top[v0] <= lo ? b / (a + b) : 0, g1 = top[v1] <= lo ? 1 : 0, g2 = top[v2] <= lo ? a / (a + b) : 0, den = g1 + g0 * g0 + g2 * g2;
+              if (!den) continue;
+              const t = e / den;
+              ZV[v1] -= t * g1; ZV[v0] += t * g0; ZV[v2] += t * g2;
+              if (e > worst) worst = e; else if (-e > worst) worst = -e;
+            }
+          }
+          if (worst < 0.004) break;
+        }
+        for (let k = 0; k < fixed.length; k += 5) { const v = fixed[k], p = ZV[fixed[k + 1]] + (ZV[fixed[k + 2]] - ZV[fixed[k + 1]]) * fixed[k + 3], w = fixed[k + 4]; if (ZV[v] > p + w) ZV[v] = p + w; else if (ZV[v] < p - w) ZV[v] = p - w; }
+      }
+      // trechos da plataforma: vértices de subdivisão que ficaram na reta entre os vizinhos não viram trecho
+      for (const c of chains) {
+        const P = c.path, sub = c.sub, a0 = abut.has(ck(c.V[0])), a1 = abut.has(ck(c.V[c.V.length - 1]));
+        for (let a = 0; a < P.length - 1;) {
+          let b = a + 1;
+          ext: while (b < P.length - 1 && sub && sub.has(P[b]) && nb[P[b]].length === 6) {
+            const va = P[a], ve = P[b + 1], len = Math.hypot(VX[ve] - VX[va], VY[ve] - VY[va]) || 1;
+            for (let k = a + 1; k <= b; k++) { const t = Math.hypot(VX[P[k]] - VX[va], VY[P[k]] - VY[va]) / len; if (Math.abs(ZV[P[k]] - ZV[va] - (ZV[ve] - ZV[va]) * t) > 0.012) break ext; }
+            b++;
+          }
+          const seg = [VX[P[a]], VY[P[a]], VX[P[b]], VY[P[b]], c.hw, P[a] === c.v0 && a0, P[b] === c.v1 && a1, ZV[P[a]], ZV[P[b]]];
+          cells(seg[0], seg[1], seg[2], seg[3], (i, j) => put(sg, i, j, seg));
+          a = b;
+        }
       }
       grade = (x, y, h, pad = 3) => {
         if (g1) h = g1(x, y, h, pad);
@@ -1134,7 +1282,7 @@ function buildModel(tiles, G, mRaw) {
   const vcurve = (ties) => {
     // a quebra é medida numa janela de WV metros para cada lado (as vias têm pontos a cada poucos decímetros nas
     // curvas: medir ponto a ponto não enxerga a quina e não converge)
-    const KV = 0.008, WV = 4, T = []; // [a, i, b, cota a - cota i, cota b - cota i, la, lb]
+    const KV = KVERT, WV = 4, T = []; // [a, i, b, cota a - cota i, cota b - cota i, la, lb]
     const base = (ln, k) => ln.pts[k][2] + (ln.kind === 'bridge' ? ln.pts[k][4] : 0);
     const ends = new Map(), next = new Map(); // next: ponta de via -> ponta da via que continua (a mais alinhada)
     const L = lines.filter((ln) => ln.kind !== 'tunnel' && ln.vv && ln.pts.length > 1);
@@ -1488,8 +1636,11 @@ function buildModel(tiles, G, mRaw) {
   // o ramo que se solta da via principal também concorda (sem bico onde deixa de acompanhar a principal)
   vcurve(gores);
   for (const ln of lines) delete ln.vv;
-  // emenda simples (2 vias no nó): as duas pontas usam a mesma direção (média das duas), senão cada uma é cortada
-  // no esquadro da própria via e, em curva, sobra um vão em cunha na borda e as muretas não se encontram
+  // EMENDA: duas pontas que são a MESMA via seguindo em frente usam a mesma direção de corte (média das duas),
+  // senão cada uma é cortada no esquadro da própria via e sobra um vão em cunha na borda (e as muretas não se
+  // encontram). Vale no nó de 2 braços (qualquer dobra até 120°, inclusive chão × ponte: é na cabeceira que a
+  // cunha mais aparece) e no nó com mais braços para o par que segue em frente (dobra < 35°): a pista principal
+  // que passa por uma saída de alça também é um pavimento só.
   {
     const outv = (ln, first) => {
       const P = ln.pts, n = P.length, q = first ? P[0] : P[n - 1], s0 = q[3];
@@ -1503,13 +1654,22 @@ function buildModel(tiles, G, mRaw) {
       if (!ln.pts || ln.pts.length < 2 || ln.st.rail) continue;
       for (const first of [true, false]) {
         const P = ln.pts, q = first ? P[0] : P[P.length - 1], k = ck(q);
-        if (deg.get(k) !== 2) continue;
         let a = ends.get(k); if (!a) ends.set(k, (a = []));
-        a.push({ ln, first, o: outv(ln, first) });
+        a.push({ ln, first, o: outv(ln, first), k });
       }
     }
+    const pairs = [];
     for (const a of ends.values()) {
-      if (a.length !== 2 || a[0].ln.kind !== a[1].ln.kind) continue;
+      if (a.length < 2) continue;
+      if (deg.get(a[0].k) === 2) { if (a.length === 2) pairs.push(a); continue; }
+      // par mais alinhado primeiro; cada ponta entra em um par só
+      const c = [];
+      for (let i = 0; i < a.length; i++) for (let j = i + 1; j < a.length; j++) { const dt = -(a[i].o[0] * a[j].o[0] + a[i].o[1] * a[j].o[1]); if (dt > 0.82 && a[i].ln.kind === a[j].ln.kind && a[i].ln.key === a[j].ln.key && !a[i].ln.p.ramp === !a[j].ln.p.ramp) c.push([dt, a[i], a[j]]); }
+      c.sort((p, q) => q[0] - p[0]);
+      const used = new Set();
+      for (const [, p, q] of c) { if (used.has(p) || used.has(q)) continue; used.add(p); used.add(q); pairs.push([p, q]); }
+    }
+    for (const a of pairs) {
       const [A, B] = a;
       // sentido de percurso no nó: chega por A (o de A) e sai por B (-o de B); média das duas
       let tx = A.o[0] - B.o[0], ty = A.o[1] - B.o[1]; const l = Math.hypot(tx, ty);
@@ -2012,7 +2172,6 @@ export function buildRoads(model, env, rm, sm) {
   // ACOSTAMENTO EM TALUDE liga a borda do pavimento ao terreno vizinho (corte ou aterro raso).
   const tc0 = toChunk([0, 0]), tc1 = toChunk([1, 1]), tcx = (tc1[0] - tc0[0]) * m, tcz = (tc1[1] - tc0[1]) * m;
   const Gd = model.G ? (x, z) => model.G((x - tc0[0] * m) / tcx, (z - tc0[1] * m) / tcz) : gh;
-  const CROSS = 0.08;  // caimento máximo da seção (superelevação máxima de norma, DNIT/AASHTO)
   const SH_IN = 0.3, SH_OUT = 1.7; // m além da borda: onde se decide o acostamento / onde ele chega ao terreno
   const col = (h, k = 1) => { const c = L(h); return k === 1 ? c : [c[0] * k, c[1] * k, c[2] * k]; };
   const UP = [0, 1, 0];
@@ -2051,6 +2210,25 @@ export function buildRoads(model, env, rm, sm) {
           for (let i = 1; i < ns; i++) { const t = i / ns; X.push(px + (x - px) * t); Z.push(pz + (z - pz) * t); LF.push(pl + (q[2] - pl) * t); SS.push(ps + (q[3] - ps) * t); GG.push(pg + (q[4] - pg) * t); SC.push(pc + (q[5] - pc) * t); }
         }
         X.push(x); Z.push(z); LF.push(q[2]); SS.push(q[3]); GG.push(q[4]); SC.push(q[5]);
+      }
+      // ESTAÇÕES ONDE A PLATAFORMA QUEBRA: no chão a pista é a plataforma lida em cada estação e reta entre elas.
+      // A plataforma não é reta em 8 m onde entra o plano de uma via principal (cruzamento, T) ou numa curva
+      // vertical curta: a pista passava reta por cima (ou por baixo) e chegava com degrau na borda da outra.
+      // Entre duas estações cujo ponto médio foge da reta, entra uma estação a mais (até ~1 m). Só nas vias que
+      // FAZEM a plataforma: a ponta de uma ponte/túnel lê a plataforma das vias vizinhas, que ali não é o perfil dela.
+      if (!ln.kind && ln.fam === 0) {
+        const gd = X.map((x, k) => (Math.abs(LF[k]) < 0.3 ? Gd(x, Z[k]) : NaN));
+        for (let k = 0; k < X.length - 1;) {
+          if (gd[k] === gd[k] && gd[k + 1] === gd[k + 1] && Math.hypot(X[k + 1] - X[k], Z[k + 1] - Z[k]) > 2) {
+            const mx = (X[k] + X[k + 1]) / 2, mz = (Z[k] + Z[k + 1]) / 2, gm = Gd(mx, mz);
+            if (Math.abs(gm - (gd[k] + gd[k + 1]) / 2) > 0.03) {
+              X.splice(k + 1, 0, mx); Z.splice(k + 1, 0, mz); gd.splice(k + 1, 0, gm);
+              for (const A of [LF, SS, GG, SC]) A.splice(k + 1, 0, (A[k] + A[k + 1]) / 2);
+              continue;
+            }
+          }
+          k++;
+        }
       }
       if (X.length < 2) continue;
       const n = X.length;
@@ -2102,11 +2280,13 @@ export function buildRoads(model, env, rm, sm) {
   }
   // diferença de altura (outra - y) da pista vizinha que cobre (x,z) mais próxima em altura; null se nenhuma
   // all: conta também túneis e trilhos (bordas enterradas: muro de trincheira, parede de túnel, emboque)
-  const nearDy = (self, x, z, y, pad, all) => {
+  const nearDy = (self, x, z, y, pad, all, up) => {
     let best = null;
     for (const s of grid.get(Math.floor(x / CELL) * 8191 + Math.floor(z / CELL)) || []) {
       const pr = segs[s], k = segs[s + 1];
-      if (pr.ln === self.ln || (!all && (pr.ln.kind === 'tunnel' || pr.ln.st.rail))) continue;
+      // trilho ao lado de trilho é a mesma plataforma (via dupla): entre eles não há guarda-corpo
+      if (pr.ln === self.ln || (!all && (pr.ln.kind === 'tunnel' || (pr.ln.st.rail && !self.ln?.st.rail)))) continue;
+      if (up && pr.LF[k] < -0.3) continue; // via rebaixada (trincheira): tem parede própria, não é vizinha de aterro
       const ax = pr.X[k], az = pr.Z[k], bx = pr.X[k + 1], bz = pr.Z[k + 1], dx = bx - ax, dz = bz - az;
       const t = Math.min(1, Math.max(0, ((x - ax) * dx + (z - az) * dz) / (dx * dx + dz * dz || 1)));
       if (Math.hypot(x - ax - dx * t, z - az - dz * t) >= pr.ln.w / 2 * pr.SC[k] + pad) continue;
@@ -2121,14 +2301,52 @@ export function buildRoads(model, env, rm, sm) {
   // Peças de preenchimento (disco de ponta, canto de cruzamento) que passariam disso não são desenhadas: elas
   // fecham frestas, nunca formam degrau sobre a faixa (rebaixar só alguns vértices inclinaria a peça e
   // exporia muros que ela cobre).
-  const paveBelow = (self, x, z) => {
+  const paveBelow = (self, x, z, mg = 0) => {
     let y = Infinity;
     for (const s of grid.get(Math.floor(x / CELL) * 8191 + Math.floor(z / CELL)) || []) {
       const q = segs[s], kq = segs[s + 1];
       if ((self && q.ln === self.ln) || q.ln.kind === 'tunnel' || q.ln.st.rail) continue;
       const ax = q.X[kq], az = q.Z[kq], dx = q.X[kq + 1] - ax, dz = q.Z[kq + 1] - az;
       const t = Math.min(1, Math.max(0, ((x - ax) * dx + (z - az) * dz) / (dx * dx + dz * dz || 1))), d = Math.hypot(x - ax - dx * t, z - az - dz * t);
-      if (d < (q.ln.w / 2) * q.SC[kq]) y = Math.min(y, q.HS[kq] + (q.HS[kq + 1] - q.HS[kq]) * t - 0.03 * d);
+      if (d < (q.ln.w / 2) * q.SC[kq] + mg) y = Math.min(y, q.HS[kq] + (q.HS[kq + 1] - q.HS[kq]) * t - 0.03 * d);
+    }
+    return y;
+  };
+
+  // Cota REAL do pavimento em (x,z): a seção assentada (`yAt`) da pista de cuja BORDA o ponto está mais perto.
+  // É o que uma peça que encosta na borda (canto de cruzamento) tem de seguir: a seção acompanha o terreno e a
+  // via cruzada, então a borda fica até CROSS·meia-largura acima ou abaixo do eixo.
+  // desnível da borda (x,z) em relação ao eixo no ponto k do trecho `p`, a `r` m dele: a regra da seção assentada
+  const seatOf = (p, k, x, z, r) => {
+    const { WG, LF, HS, X, Z } = p, lim = CROSS * r; let d = WG[k] > 0 ? WG[k] * (Gd(x, z) - Gd(X[k], Z[k])) : 0;
+    if (WG[k] < 1 && LF[k] > 0) { const v = nearDy(p, x, z, HS[k], 0, false, true); if (v !== null) d += (1 - WG[k]) * v * (1 - smooth((Math.abs(v) - 0.6) / 0.6)); } // só o desnível que o caimento fecha: acima disso é outro nível
+    return d > lim ? lim : d < -lim ? -lim : d;
+  };
+  // Só vale pista do MESMO nível: eixo a até `tol` m da cota de referência (viaduto ou trincheira ao lado não conta).
+  const paveAt = (x, z, yRef, tol) => {
+    let y = Infinity, best = -1, lv = tol;
+    const cell = grid.get(Math.floor(x / CELL) * 8191 + Math.floor(z / CELL)) || [];
+    // nível: o da pista que passa pelo ponto mais perto da cota de referência (a de baixo de um viaduto não conta)
+    for (const s of cell) {
+      const q = segs[s], kq = segs[s + 1];
+      if (q.ln.kind === 'tunnel' || q.ln.st.rail) continue;
+      const ax = q.X[kq], az = q.Z[kq], dx = q.X[kq + 1] - ax, dz = q.Z[kq + 1] - az, l2 = dx * dx + dz * dz || 1, tu = ((x - ax) * dx + (z - az) * dz) / l2, t = Math.min(1, Math.max(0, tu));
+      if (Math.abs(tu - t) * Math.sqrt(l2) > 0.3 || Math.hypot(x - ax - dx * t, z - az - dz * t) >= (q.ln.w / 2) * q.SC[kq] + 0.3) continue;
+      lv = Math.min(lv, Math.abs(q.HS[kq] + (q.HS[kq + 1] - q.HS[kq]) * t - yRef));
+    }
+    tol = Math.min(tol, lv + 0.6);
+    for (const s of cell) {
+      const q = segs[s], kq = segs[s + 1];
+      if (q.ln.kind === 'tunnel' || q.ln.st.rail) continue;
+      const ax = q.X[kq], az = q.Z[kq], dx = q.X[kq + 1] - ax, dz = q.Z[kq + 1] - az;
+      const l2 = dx * dx + dz * dz || 1, tu = ((x - ax) * dx + (z - az) * dz) / l2, t = Math.min(1, Math.max(0, tu)), px = x - ax - dx * t, pz = z - az - dz * t;
+      const d = Math.hypot(px, pz), hw = (q.ln.w / 2) * q.SC[kq], r = d / hw;
+      if (Math.abs(tu - t) * Math.sqrt(l2) > 0.3) continue;                    // só a seção que passa pelo ponto, não a ponta de um trecho vizinho
+      if (d >= hw + 0.3 || r <= best) continue;
+      if (Math.abs(q.HS[kq] + (q.HS[kq + 1] - q.HS[kq]) * t - yRef) > tol) continue;
+      const l = Math.hypot(dx, dz) || 1, sg = pz * dx - px * dz >= 0 ? hw / l : -hw / l, ox = -dz * sg, oz = dx * sg;   // do eixo à borda do lado do ponto
+      const s0 = seatOf(q, kq, ax + ox, az + oz, hw), s1 = seatOf(q, kq + 1, ax + dx + ox, az + dz + oz, hw);
+      best = r; y = q.HS[kq] + (q.HS[kq + 1] - q.HS[kq]) * t + (s0 + (s1 - s0) * t) * Math.min(1.3, r);
     }
     return y;
   };
@@ -2188,8 +2406,12 @@ export function buildRoads(model, env, rm, sm) {
       // uma só para as duas vias, então a seção da via que cruza acompanha o greide da outra (regra de projeto de
       // interseção), até o caimento máximo de norma. Pista elevada ou enterrada tem seção plana (WG = 0).
       const { WG } = pr, DP = new Float32Array(n), DM = new Float32Array(n);
-      const seat = (k, x, z, r) => { const lim = CROSS * r, d = WG[k] * (Gd(x, z) - Gd(X[k], Z[k])); return d > lim ? lim : d < -lim ? -lim : d; };
-      for (let k = 0; k < n; k++) if (WG[k] > 0) {
+      // Fora do chão (aterro, laje) não há plataforma comum: a borda que cai sobre outra pista do mesmo nível
+      // (braços de um entroncamento em aterro, emenda de alça no tabuleiro) acompanha a cota DELA, no mesmo
+      // limite de caimento. Seção plana ali deixava um degrau de 0,4-0,5 m entre os braços, e a regra da borda
+      // erguia um muro no meio da pista vizinha.
+      const seat = (k, x, z, r) => seatOf(pr, k, x, z, r);
+      for (let k = 0; k < n; k++) {
         DP[k] = seat(k, ex(k, half), ez(k, half), half * SC[k]);
         DM[k] = seat(k, ex(k, -half), ez(k, -half), half * SC[k]);
       }
@@ -2304,6 +2526,8 @@ export function buildRoads(model, env, rm, sm) {
           };
           for (const sg of [1, -1]) {
             const o = sg * half, oi = sg * (half - PAR_W), oe = sg * (half + EDGE);
+            // cota da BORDA (a seção pode inclinar): é ela que se compara com a pista vizinha e que as faces seguem
+            const D = sg > 0 ? DP : DM, sh = (t) => HS[k] + D[k] + (HS[k1] + D[k1] - HS[k] - D[k]) * t;
             // ATERRO: largura do talude até o chão (o chão pode subir ou cair para fora: ponto fixo em 3 voltas)
             const toeW = (t) => {
               const h = sh(t); let w = 0;
@@ -2608,7 +2832,7 @@ export function buildRoads(model, env, rm, sm) {
           const y = pr.HS[k] + (pr.HS[k + 1] - pr.HS[k]) * t;
           if (f.hi < y + 0.4 || f.lo > y + 4.3) continue;
           const key = f.t + '|' + (f.ln?.seq ?? -1) + '|' + pr.ln.seq, w = worst.get(key), pen = free - d;
-          if (!w || pen > w.d) worst.set(key, { t: `${f.t} no meio da pista`, x: mx, z: mz, d: pen, h: Math.min(f.hi, y + 4.3) - Math.max(f.lo, y), own: f.ln === pr.ln, a: f.ln, b: pr.ln });
+          if (!w || pen > w.d) worst.set(key, { t: `${f.t} no meio da pista`, x: mx, z: mz, d: pen, h: Math.min(f.hi, y + 4.3) - Math.max(f.lo, y), lo: f.lo - y, hi: f.hi - y, own: f.ln === pr.ln, a: f.ln, b: pr.ln });
         }
       }
     }
@@ -2654,24 +2878,40 @@ export function buildRoads(model, env, rm, sm) {
       const a0 = Math.atan2(TAz - Oz, TAx - Ox); let a1 = Math.atan2(TBz - Oz, TBx - Ox), da = a1 - a0;
       if (da > Math.PI) da -= Math.PI * 2; if (da < -Math.PI) da += Math.PI * 2;
       const lo = A.rank <= B.rank ? A : B, cl = col(lo.col), steps = Math.max(3, Math.ceil(Math.abs(da) / 0.12));
-      // logo abaixo de toda pista (0,22 + classe): a pista cobre a sobreposição. O canto é só o preenchimento
-      // entre dois braços NO CHÃO; se algum ponto dele cair sobre pavimento que não segue o relevo (rampa, pista
-      // em corte raso, braço com perfil próprio) e ficaria acima desse pavimento, o canto não é de chão e não é
-      // desenhado: rebaixar só alguns vértices inclinaria o leque inteiro por cima das faixas.
-      const g0 = (x, z) => Gd(x, z) + 0.2, yv = g0;
-      const over = (x, z) => g0(x, z) > paveBelow(null, x, z);
-      let bad = over(Px, Pz);
-      for (let k = 0; k <= steps && !bad; k++) {
-        const t = a0 + (da * k) / steps;
-        for (const f of [0.5, 1]) if (over(Px + (Ox + Math.cos(t) * rr - Px) * f, Pz + (Oz + Math.sin(t) * rr - Pz) * f)) bad = true;
-      }
-      if (bad) continue;
-      const nr = gn(cx, cz), i0 = rm.v(cx, yv(cx, cz), cz, nr[0], nr[1], nr[2], cl);
+      // COTA: o canto é pavimento do cruzamento, então segue as pistas que une, não o terreno. O centro fica logo
+      // abaixo da pista que passa ali; cada ponta do arco, logo abaixo da BORDA do braço em que encosta (a sarjeta é
+      // contínua); o arco vai de uma cota à outra. Assim o leque acompanha o caimento das pistas por baixo delas e
+      // nunca forma degrau sobre a faixa — em ladeira, corte raso ou braço com perfil próprio (antes o canto era
+      // descartado nesses casos e a esquina ficava em quina viva, sem piso para quem faz a conversão).
+      const g0 = (x, z) => Gd(x, z) + 0.2;
+      const pv = (x, z, mg) => { const p = paveBelow(null, x, z, mg); return p < Infinity ? p - 0.04 : g0(x, z); };   // em aterro o canto fica na pista, não no chão
+      // A cota é a da SEÇÃO REAL na borda (paveAt), não a do eixo: em ladeira a borda fica até 0,4 m fora da cota
+      // do eixo, e o canto calculado pelo eixo deixava degrau sob a roda de quem faz a conversão. A parte à vista
+      // (quina P → arco) é um leque próprio, com a quina na cota das duas bordas; do centro até a quina o piso
+      // segue por baixo das pistas, só para não sobrar fresta.
+      if (paveBelow(null, cx, cz, 0) === Infinity) continue;                    // nó sem pista a céu aberto (entroncamento em túnel): não há esquina a arredondar na superfície
+      const yc = pv(cx, cz, 0);
+      // mesmo nível = o que um greide de via alcança a essa distância do nó (viaduto que passa ao lado não entra)
+      const pe = (x, z) => {
+        const tol = 0.8 + 0.15 * Math.hypot(x - cx, z - cz), p = paveAt(x, z, yc, tol);
+        if (p < Infinity) return p - 0.04;
+        // fora da seção das pistas do nó: a pista que houver ali só vale se for do mesmo nível; senão o terreno, e
+        // se nem ele (talude de viaduto/trincheira ao lado), a cota do próprio nó
+        const q = pv(x, z, 0); if (Math.abs(q - yc) <= tol) return q;
+        const g = g0(x, z); return Math.abs(g - yc) <= tol ? g : yc;
+      };
+      // cada ponto do arco fica na cota da borda em frente a ele (pé da perpendicular em cada braço, 0,4 m para
+      // dentro), passando de um braço ao outro ao longo do arco: a sarjeta acompanha as duas pistas
+      const eA = (u) => pe(Px + A.x * u - nAx * 0.4, Pz + A.z * u - nAz * 0.4), eB = (u) => pe(Px + B.x * u - nBx * 0.4, Pz + B.z * u - nBz * 0.4);
+      const yArc = (x, z, w) => { const fa = eA(Math.min(tl, Math.max(0, (x - Px) * A.x + (z - Pz) * A.z))), fb = eB(Math.min(tl, Math.max(0, (x - Px) * B.x + (z - Pz) * B.z))); return fa + (fb - fa) * w * w * (3 - 2 * w); };
+      const yp = Math.min(pe(Px - nAx * 0.4, Pz - nAz * 0.4), pe(Px - nBx * 0.4, Pz - nBz * 0.4));
+      const nr = gn(cx, cz), i0 = rm.v(cx, yc, cz, nr[0], nr[1], nr[2], cl), nP = gn(Px, Pz), iP = rm.v(Px, yp, Pz, nP[0], nP[1], nP[2], cl);
       for (let k = 0; k <= steps; k++) {
         const t = a0 + (da * k) / steps, x = Ox + Math.cos(t) * rr, z = Oz + Math.sin(t) * rr, n2 = gn(x, z);
-        rm.v(x, yv(x, z), z, n2[0], n2[1], n2[2], cl);
-        if (k > 0) rm.tri(i0, i0 + k, i0 + k + 1, 0, 1, 0);
+        rm.v(x, yArc(x, z, k / steps), z, n2[0], n2[1], n2[2], cl);
+        if (k > 0) rm.tri(iP, iP + k + 1, iP + k, 0, 1, 0);
       }
+      rm.tri(i0, iP + 1, iP, 0, 1, 0); rm.tri(i0, iP, iP + 1 + steps, 0, 1, 0);
     }
   }
   // (x,z) cai num canto de cruzamento (triângulo vértice-tangente-tangente, com 0,3 m de folga)
@@ -2782,16 +3022,26 @@ export function buildRoads(model, env, rm, sm) {
 
 // Camada "Vida" (life/life.js): os eixos das vias deste bloco, em metros do bloco, com a cota final da pista.
 // Por pedaço: [n, classe, faixas, largura da faixa, largura, mão (1/-1/0), obra (0 chão, 1 ponte, 2 túnel), alça],
-// depois n × [x, y, z].
+// depois n × [x, y, z, seção]. `seção` é a fração da largura nominal que a pista TEM naquele ponto (a seção
+// encolhe onde duas pistas não cabem lado a lado, regra 6 do modelo): as faixas do trânsito encolhem junto —
+// quem anda numa faixa de 3,2 m sobre um asfalto que ali só tem 9 m anda com a roda fora da pista.
 const NET_CLS = ['motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'minor', 'busway', 'service', 'track', 'pedestrian'];
 function packNet(preps) {
   const out = [];
   for (const pr of preps) {
-    const ln = pr.ln, c = NET_CLS.indexOf(ln.key);
-    if (c < 0 || ln.st.rail) continue;
+    const ln = pr.ln;
+    if (ln.st.rail) { // trilho (só o de superfície ou elevado chega aqui): 10 trem, 11 metrô, 12 bonde/VLT; pátios e desvios ficam fora
+      if (ln.p.service || pr.n < 2) continue;
+      const sub = ln.p.subclass, rc = ln.p.class !== 'transit' ? 10 : sub === 'tram' || sub === 'light_rail' ? 12 : 11;
+      out.push(pr.n, rc, 1, ln.w, ln.w, 0, ln.kind === 'bridge' ? 1 : 0, 0);
+      for (let k = 0; k < pr.n; k++) out.push(pr.X[k], pr.HS[k], pr.Z[k], 1);
+      continue;
+    }
+    const c = NET_CLS.indexOf(ln.key);
+    if (c < 0) continue;
     const ow = ln.p.oneway === 1 || ln.p.oneway === -1 ? ln.p.oneway : 0;
     out.push(pr.n, c, ln.lanes || 1, ln.lw || ln.w, ln.w, ow, ln.kind === 'bridge' ? 1 : ln.kind === 'tunnel' ? 2 : 0, ln.p.ramp ? 1 : 0);
-    for (let k = 0; k < pr.n; k++) out.push(pr.X[k], pr.HS[k], pr.Z[k]);
+    for (let k = 0; k < pr.n; k++) out.push(pr.X[k], pr.HS[k], pr.Z[k], pr.SC[k] || 1);
   }
   return new Float32Array(out);
 }

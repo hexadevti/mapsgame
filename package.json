@@ -5,6 +5,7 @@
   "description": "Cidades 3D em low-poly montadas a partir do OpenStreetMap, para explorar voando",
   "scripts": {
     "start": "node server.js",
-    "validate": "node --no-warnings tools/validate/validate.mjs"
+    "validate": "node --no-warnings tools/validate/validate.mjs",
+    "validate:traffic": "node --no-warnings tools/validate/traffic.mjs"
   }
 }
