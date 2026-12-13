@@ -62,6 +62,63 @@ const clamp01 = (v) => (v < 0 ? 0 : v > 1 ? 1 : v);
 const sstep = (a, b, x) => { const t = clamp01((x - a) / (b - a)); return t * t * (3 - 2 * t); };
 const s2l = (c) => (c <= 0.04045 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4);
 
+/**
+ * Areia de praia: faixa de areia que começa na margem da água. Nela o chão é só areia (sem gramado, arbusto ou
+ * árvore); a vegetação volta depois da faixa.
+ *  - areia do mapa (landcover "sand": praia, duna) vale sempre;
+ *  - com a foto, soma a areia que a foto mostra ligada à água: parte da margem e anda só por pixels cor de areia
+ *    (claros, do amarelo ao bege), sem atravessar via nem prédio, até 250 m. Os primeiros 12 m passam por
+ *    qualquer cor (a margem do mapa e a da foto não batem exatamente; espuma e areia molhada ficam ali).
+ * pd = máscara RGBA de lado W + 2P (margem de P pixels em volta do bloco, para a água do bloco vizinho contar):
+ * R = via/prédio, G = areia do mapa, B = água. sat = foto do bloco (lado W) ou null. mpp = metros por pixel.
+ * Devolve Uint8Array W×W (1 = areia) ou null se não há areia.
+ */
+export function beachSand(sat, pd, W, P, mpp) {
+  const WP = W + 2 * P, n = W * W, M = new Float32Array(n);
+  const pin = (i, j) => ((j + P) * WP + i + P) * 4;
+  let any = 0;
+  for (let j = 0; j < W; j++) for (let i = 0; i < W; i++) if (pd[pin(i, j) + 1] > 127) { M[j * W + i] = 1; any++; }
+  if (sat && sat.W === W) {
+    const { data } = sat, C = new Float32Array(n);
+    for (let i = 0; i < n; i++) {
+      const r = data[i * 4], g = data[i * 4 + 1], b = data[i * 4 + 2], l = 0.3 * r + 0.59 * g + 0.11 * b;
+      // tom de areia: do amarelo ao bege (R > G >= B), claro; planta tem G > R, terra e cerâmica são mais vermelhas
+      if (l > 110 && r - g >= 3 && r - g < 40 && g >= b && r - b >= 12 && r - b <= 110) C[i] = 1;
+    }
+    const Cb = blur(C, W, Math.max(1, Math.round(2 / mpp)));   // guarda-sol, quiosque e sombra somem na média
+    // largura a partir da água (em passos de pixel), pela grade com margem
+    const NP = WP * WP, dist = new Int32Array(NP).fill(-1), queue = new Int32Array(NP);
+    const NEAR = Math.max(2, Math.round(12 / mpp)), FAR = Math.round(250 / mpp);
+    let qh = 0, qt = 0;
+    for (let p = 0; p < NP; p++) if (pd[p * 4 + 2] > 127) { dist[p] = 0; queue[qt++] = p; }
+    while (qh < qt) {
+      const p = queue[qh++], dn = dist[p] + 1;
+      if (dn > FAR) continue;
+      const px = p % WP, py = (p - px) / WP;
+      for (let k = 0; k < 4; k++) {
+        const qx = px + (k === 0 ? 1 : k === 1 ? -1 : 0), qy = py + (k === 2 ? 1 : k === 3 ? -1 : 0);
+        if (qx < 0 || qy < 0 || qx >= WP || qy >= WP) continue;
+        const q = qy * WP + qx;
+        if (dist[q] >= 0 || pd[q * 4] > 127) continue;
+        const i = qx - P, j = qy - P, inTile = i >= 0 && j >= 0 && i < W && j < W;
+        const sandy = inTile && Cb[j * W + i] > 0.5;
+        if (inTile && !sandy && dn > NEAR) continue;         // fora do bloco não há foto: passa
+        dist[q] = dn; queue[qt++] = q;
+        if (sandy && !M[j * W + i]) { M[j * W + i] = 1; any++; }
+      }
+    }
+  }
+  if (!any) return null;
+  // contorno limpo: buracos e pontas menores que ~3 m somem; nunca dentro da água
+  const Mb = blur(M, W, Math.max(1, Math.round(3 / mpp))), out = new Uint8Array(n);
+  any = 0;
+  for (let j = 0; j < W; j++) for (let i = 0; i < W; i++) {
+    const o = j * W + i;
+    if (Mb[o] > 0.45 && pd[pin(i, j) + 2] <= 127) { out[o] = 1; any++; }
+  }
+  return any ? out : null;
+}
+
 /** Lê a foto dentro da máscara verde (green: 0 fora, 1 mato/parque, 2 mata). Devolve null se a foto não
  *  mostra vegetação ali (foto faltando ou desatualizada): aí fica o desenho antigo. */
 export function classify(sat, green) {

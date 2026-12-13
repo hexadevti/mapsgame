@@ -24,16 +24,23 @@ import { decodeTile } from './tiles.js';
 import { PMTiles } from './pmtiles.js';
 
 const CATALOG = 'https://stac.overturemaps.org/catalog.json';
-const FILE = (release) => `https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/${release}/buildings.pmtiles`;
+const FILE = (release, theme) => `https://overturemaps-extras-us-west-2.s3.us-west-2.amazonaws.com/tiles/${release}/${theme}.pmtiles`;
 const FALLBACK = '2026-11-18.0'; // se o catálogo não responder
 const FLOOR = 3.66, DEFAULT_H = 5;
 const WANTED = new Set(['building', 'building_part']);
 
-let archiveP = null;
-function archive() {
-  archiveP ??= fetch(CATALOG).then((r) => r.json()).then((j) => j.latest || FALLBACK, () => FALLBACK).then((rel) => new PMTiles(FILE(rel)));
-  return archiveP;
+let releaseP = null;
+const archives = new Map();
+/** Arquivo de um tema do Overture (buildings, base…) na versão atual; um leitor por tema. */
+export function overtureArchive(theme) {
+  let p = archives.get(theme);
+  if (!p) {
+    releaseP ??= fetch(CATALOG).then((r) => r.json()).then((j) => j.latest || FALLBACK, () => FALLBACK);
+    archives.set(theme, (p = releaseP.then((rel) => new PMTiles(FILE(rel, theme)))));
+  }
+  return p;
 }
+const archive = () => overtureArchive('buildings');
 
 const num = (v) => { const n = Number(v); return Number.isFinite(n) && n > 0 ? n : 0; };
 

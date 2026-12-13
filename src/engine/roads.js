@@ -494,6 +494,100 @@ function buildModel(tiles, G, mRaw) {
     }
   }
 
+  // ======================================================================== PISTA DUPLA (uma plataforma só)
+  // Regra de projeto (DNIT/AASHTO): as duas pistas de uma via de pista dupla são UMA via — um greide só (a linha
+  // de projeto fica no canteiro central) e a mesma cota em cada seção transversal. Greide independente por pista
+  // só existe em rodovia de montanha com canteiro muito largo, nunca em avenida ou viaduto urbano.
+  // No dado cada pista é uma via de mão única. São a mesma via as que correm em sentidos OPOSTOS, lado a lado
+  // (eixos a até 25 m), com a mesma classe, a mesma obra (chão/ponte) e o mesmo layer. Mesmo sentido não entra:
+  // é a pista local ao lado da expressa ou a lateral ao lado do mergulho, que têm greide próprio.
+  // Daqui sai a lista de SEÇÕES: pares [ponto de uma pista, ponto da outra, no pé da perpendicular], os dois
+  // vértices do traçado. Toda etapa que calcula cota (terraplenagem, grafo das estruturas, concordância) trata o
+  // par como uma cota só — a regra vale por construção, não por conserto no fim.
+  const twins = [];
+  {
+    const MAXD = 25 / mRaw, MIND = 1.5 / mRaw, STEP = 8 / mRaw, SPAN = 12 / mRaw, CELL = 32 / mRaw, grid = new Map();
+    const cand = lines.filter((l) => l.fam === 0 && l.st.rank >= 1 && !l.p.ramp && l.kind !== 'tunnel' && (l.p.oneway === 1 || l.p.oneway === -1) && l.raw.length > 1);
+    for (const l of cand) {
+      const r = l.raw;
+      for (let k = 1; k < r.length; k++) {
+        const a = r[k - 1], b = r[k];
+        const i0 = Math.floor(Math.min(a[0], b[0]) / CELL), i1 = Math.floor(Math.max(a[0], b[0]) / CELL), j0 = Math.floor(Math.min(a[1], b[1]) / CELL), j1 = Math.floor(Math.max(a[1], b[1]) / CELL);
+        for (let i = i0; i <= i1; i++) for (let j = j0; j <= j1; j++) { const c = i * 8209 + j; let g = grid.get(c); if (!g) grid.set(c, (g = [])); g.push(l, a, b); }
+      }
+    }
+    const found = new Map();
+    for (const A of cand) {
+      // estações: os vértices do traçado (a cada >= 8 m) e, nos trechos retos longos, um ponto a cada <= 12 m
+      const r = A.raw, n = r.length, ST = [];
+      let s = 0, last = -Infinity;
+      for (let k = 0; k < n; k++) {
+        if (k) {
+          const a = r[k - 1], b = r[k], len = Math.hypot(b[0] - a[0], b[1] - a[1]), ns = Math.ceil(len / SPAN);
+          for (let i = 1; i < ns; i++) ST.push([a[0] + (b[0] - a[0]) * i / ns, a[1] + (b[1] - a[1]) * i / ns, (b[0] - a[0]) / len * A.p.oneway, (b[1] - a[1]) / len * A.p.oneway, null]);
+          s += len;
+          if (ns > 1) last = s - len / ns;
+        }
+        if (s - last < STEP && k < n - 1) continue;
+        const p0 = r[Math.max(0, k - 1)], p1 = r[Math.min(n - 1, k + 1)], tl = Math.hypot(p1[0] - p0[0], p1[1] - p0[1]) || 1;
+        ST.push([r[k][0], r[k][1], (p1[0] - p0[0]) / tl * A.p.oneway, (p1[1] - p0[1]) / tl * A.p.oneway, r[k]]);
+        last = s;
+      }
+      for (const q of ST) {
+        const tx = q[2], ty = q[3];
+        let best = null, bd = MAXD;
+        const ci = Math.floor(q[0] / CELL), cj = Math.floor(q[1] / CELL);
+        for (let i = ci - 1; i <= ci + 1; i++) for (let j = cj - 1; j <= cj + 1; j++) {
+          const g = grid.get(i * 8209 + j);
+          if (!g) continue;
+          for (let e = 0; e < g.length; e += 3) {
+            const B = g[e], a = g[e + 1], b = g[e + 2];
+            if (B === A || B.key !== A.key || B.kind !== A.kind || B.layer !== A.layer) continue;
+            const dx = b[0] - a[0], dy = b[1] - a[1], L2 = dx * dx + dy * dy;
+            if (L2 < 1e-9) continue;
+            const lb = Math.sqrt(L2) * B.p.oneway, ux = dx / lb, uy = dy / lb;
+            if (ux * tx + uy * ty > -0.94) continue; // sentidos opostos (até ~20° de paralelas)
+            // a seção é perpendicular ao EIXO da via (a média dos dois sentidos), não a uma das pistas: assim o
+            // ponto de uma pista e o da outra se apontam mutuamente mesmo quando elas convergem, e a seção de
+            // uma é a seção da outra (com a perpendicular de cada pista as seções se encadeavam rampa acima)
+            const mx = tx - ux, my = ty - uy, den = dx * mx + dy * my;
+            if (Math.abs(den) < 1e-9) continue;
+            const t = ((q[0] - a[0]) * mx + (q[1] - a[1]) * my) / den;
+            if (t < 0 || t > 1) continue;
+            const x = a[0] + dx * t, y = a[1] + dy * t, d = Math.hypot(q[0] - x, q[1] - y);
+            if (d < MIND || d >= bd) continue;
+            bd = d; best = [q, B, x, y, A];
+          }
+        }
+        if (!best) continue;
+        const B = best[1], key = A.seq < B.seq ? A.seq + ':' + B.seq : B.seq + ':' + A.seq;
+        let f = found.get(key); if (!f) found.set(key, (f = { short: A.L < 30 || B.L < 30, l: [] })); f.l.push(best);
+      }
+    }
+    // o pé da perpendicular vira vértice da outra pista (ou é o vértice que já existe ali)
+    const foot = (r, x, y) => {
+      let bd = Infinity, bk = 1, bt = 0;
+      for (let k = 1; k < r.length; k++) {
+        const A = r[k - 1], B = r[k], dx = B[0] - A[0], dy = B[1] - A[1];
+        const t = Math.min(1, Math.max(0, ((x - A[0]) * dx + (y - A[1]) * dy) / (dx * dx + dy * dy || 1)));
+        const d = Math.hypot(x - A[0] - dx * t, y - A[1] - dy * t);
+        if (d < bd) { bd = d; bk = k; bt = t; }
+      }
+      const A = r[bk - 1], B = r[bk], l = Math.hypot(B[0] - A[0], B[1] - A[1]);
+      if (bt * l < 0.5) return A;
+      if ((1 - bt) * l < 0.5) return B;
+      const q = [A[0] + (B[0] - A[0]) * bt, A[1] + (B[1] - A[1]) * bt];
+      r.splice(bk, 0, q);
+      return q;
+    };
+    for (const f of found.values()) {
+      if (f.l.length < 2 && !f.short) continue; // um ponto só: as vias apenas passam perto, não correm lado a lado
+      // [ponto de uma pista, ponto da outra, pista, a seção saiu da pista de menor ordem do par?]. As seções tiradas
+      // de UMA das pistas não se encadeiam (cada ponto tem um par só): são as que valem como igualdade rígida.
+      for (const [q, B, x, y, A] of f.l) { const v = q[4] || foot(A.raw, q[0], q[1]), o = foot(B.raw, x, y); if (v === o) continue; v.tw = o.tw = 1; twins.push([v, o, A, A.seq < B.seq]); }
+    }
+  }
+
   // ======================================================================== TERRAPLENAGEM (plataforma de toda via)
   // Regra de projeto (DNIT, Manual de Projeto Geométrico / AASHTO Green Book): nenhuma via é assentada direto no
   // terreno natural. Toda via tem uma PLATAFORMA terraplenada (corte/aterro) com
@@ -640,7 +734,7 @@ function buildModel(tiles, G, mRaw) {
         let a = r[0], acc = 0;
         for (let k = 1; k < n; k++) {
           acc += Math.hypot(r[k][0] - r[k - 1][0], r[k][1] - r[k - 1][1]);
-          if (acc < STEP && k < n - 1 && seen.get(ck(r[k])) < 2) continue;
+          if (acc < STEP && k < n - 1 && seen.get(ck(r[k])) < 2 && !r[k].tw) continue; // a seção de pista dupla também é vértice
           const b = r[k];
           if (Math.hypot(b[0] - a[0], b[1] - a[1]) > 1e-6) {
             const x = (a[0] + b[0]) / 2, y = (a[1] + b[1]) / 2;
@@ -746,6 +840,28 @@ function buildModel(tiles, G, mRaw) {
       //    nó pelos trechos dessa classe. A rua que é cortada para chegar na avenida não arrasta a avenida junto.
       const fit = mkFit(kg, SIG, RK), NV = VX.length, FZ = new Float64Array(NV), ZV = new Float64Array(NV);
       for (let v = 0; v < NV; v++) { let z = fit(VX[v], VY[v]); if (z !== z) z = G1(VX[v], VY[v]); FZ[v] = ZV[v] = z; if (con[v] && con[v][0].pr <= top[v] + 0.5) con[v] = null; }
+      // PISTA DUPLA: o greide das duas pistas é um só, o da linha de projeto no canteiro — o ajuste é avaliado no
+      // ponto médio da seção e vale para os dois vértices. Como os dois são vértices do traçado (nós do greide) na
+      // mesma estação, as duas pistas saem com o mesmo perfil entre uma seção e a seguinte.
+      const TW = [];
+      for (const [a, b] of twins) {
+        const va = vid.get(ck(a)), vb = vid.get(ck(b));
+        if (va === undefined || vb === undefined || va === vb) continue;
+        let z = fit((VX[va] + VX[vb]) / 2, (VY[va] + VY[vb]) / 2); if (z !== z) z = (FZ[va] + FZ[vb]) / 2;
+        FZ[va] = ZV[va] = FZ[vb] = ZV[vb] = z; TW.push(va, vb);
+      }
+      // a seção continua sendo uma cota só depois de cada passo abaixo; vértice preso ao plano de uma via maior
+      // (con) manda no outro
+      const twin = () => {
+        let mx = 0;
+        for (let k = 0; k < TW.length; k += 2) {
+          const a = TW[k], b = TW[k + 1], d = ZV[a] - ZV[b];
+          if ((con[a] && con[b]) || d === 0) continue;
+          if (con[a]) ZV[b] = ZV[a]; else if (con[b]) ZV[a] = ZV[b]; else ZV[a] = ZV[b] = (ZV[a] + ZV[b]) / 2;
+          if (d > mx) mx = d; else if (-d > mx) mx = -d;
+        }
+        return mx;
+      };
       // o greide ajustado vale nos vértices do traçado; os de subdivisão e de borda ficam na reta entre eles (o
       // ajuste tem uma amostra por trecho do traçado: avaliado no meio de um trecho longo ele faz patamar e degrau)
       for (const c of chains) {
@@ -761,6 +877,7 @@ function buildModel(tiles, G, mRaw) {
       const fixed = [];
       for (let v = 0; v < NV; v++) if (con[v]) { const h = con[v], V = h[0].V; fixed.push(v, vid.get(ck(V[h[1]])), vid.get(ck(V[h[1] + 1])), h[2], CROSS * h[3]); }
       if (fixed.length) for (let it = 0; it < 40; it++) {
+        twin();
         for (let k = 0; k < fixed.length; k += 5) ZV[fixed[k]] = ZV[fixed[k + 1]] + (ZV[fixed[k + 2]] - ZV[fixed[k + 1]]) * fixed[k + 3];
         for (let v = 0; v < NV; v++) {
           if (con[v]) continue;
@@ -781,7 +898,7 @@ function buildModel(tiles, G, mRaw) {
         const LS = chains.map((c) => c.path.map((v, i, P) => (i ? Math.max(0.05, Math.hypot(VX[v] - VX[P[i - 1]], VY[v] - VY[P[i - 1]]) * mRaw) : 0)));
         for (let it = 0; it < 120; it++) {
           for (let k = 0; k < fixed.length; k += 5) { const v = fixed[k], p = ZV[fixed[k + 1]] + (ZV[fixed[k + 2]] - ZV[fixed[k + 1]]) * fixed[k + 3], w = fixed[k + 4]; if (ZV[v] > p + w) ZV[v] = p + w; else if (ZV[v] < p - w) ZV[v] = p - w; }
-          let worst = 0;
+          let worst = twin();
           for (let ci = 0; ci < chains.length; ci++) {
             const c = chains[ci], P = c.path, L = LS[ci], lo = c.pr + 0.5;
             for (let i = 1; i < P.length - 1; i++) {
@@ -799,6 +916,7 @@ function buildModel(tiles, G, mRaw) {
           if (worst < 0.004) break;
         }
         for (let k = 0; k < fixed.length; k += 5) { const v = fixed[k], p = ZV[fixed[k + 1]] + (ZV[fixed[k + 2]] - ZV[fixed[k + 1]]) * fixed[k + 3], w = fixed[k + 4]; if (ZV[v] > p + w) ZV[v] = p + w; else if (ZV[v] < p - w) ZV[v] = p - w; }
+        twin();
       }
       // trechos da plataforma: vértices de subdivisão que ficaram na reta entre os vizinhos não viram trecho
       for (const c of chains) {
@@ -1173,7 +1291,8 @@ function buildModel(tiles, G, mRaw) {
   // rebaixo (trincheira) de um nó: a âncora vale para ele como vale para a subida — a trincheira nasce do
   // cruzamento em nível em curva e na rampa limite, nunca em degrau; se o espaço é curto, sai da profundidade
   const dep = (i) => Math.min(S2(down[i], downH[i]), capF(cap[i]));
-  const liftN = (i) => rf[i] + fin(i) - dep(i);
+  const twA = new Float64Array(N); // ajuste de seção da pista dupla (mais abaixo); zero até lá
+  const liftN = (i) => rf[i] + fin(i) - dep(i) + twA[i];
   // níveis de baixo para cima no modelo INTEIRO (ruas e trilhos juntos): o viaduto de rua sobre um viaduto de
   // trem usa a cota final do trem (resolver uma família inteira antes da outra deixava a rua 5 m baixa demais)
   const FAM = [0, 1].map((fam) => {
@@ -1297,6 +1416,67 @@ function buildModel(tiles, G, mRaw) {
     }
     relax(down, downH, -1);
   }
+  // PISTA DUPLA nas estruturas (a regra do bloco "PISTA DUPLA", agora no grafo): em cada seção as duas pistas têm
+  // a mesma cota absoluta. O chão das duas já é o mesmo (terraplenagem); aqui entra o que sai do chão.
+  //  - viaduto de pista dupla (dois tabuleiros lado a lado): a corda entre encontros e o gabarito são calculados
+  //    por tabuleiro; o mais baixo sobe até o mais alto (subir nunca fere gabarito);
+  //  - aterro de acesso: as duas pistas sobem juntas; trincheira: as duas descem juntas (a mais rasa aprofunda).
+  //  - pista que fica no chão ao lado da outra que sobe ou mergulha sozinha (viaduto/mergulho de um sentido só,
+  //    com a pista contrária em nível) NÃO é arrastada: ali o dado diz que são duas obras diferentes.
+  // É um AJUSTE DE SEÇÃO (twA) somado à cota do nó, medido uma vez sobre o perfil já resolvido: o que falta à
+  // pista mais baixa em cada seção. Fora das seções ele se dissipa pela rampa da classe ao longo da via, e a
+  // âncora do cruzamento em nível continua valendo (ali o ajuste é zero). Não realimenta os potenciais: cota
+  // exigida de volta no grafo fazia as duas pistas se empurrarem rampa acima.
+  // twN = seções que ficaram com cota única fora do chão: a concordância (5c) mantém as duas juntas.
+  const twN = [];
+  {
+    const P = [], z = (i) => gN(i) + liftN(i);
+    for (const [a, b, A, one] of twins) { const i = nid.get(ck(a)), j = nid.get(ck(b)); if (one && i !== undefined && j !== undefined && i !== j) P.push(i, j, A.kind === 'bridge' ? 1 : 0); }
+    const U = new Float64Array(N), D = new Float64Array(N), tU = new Uint8Array(N), tD = new Uint8Array(N), hu = [], hn = [];
+    const roomU = (i) => (brN[i] ? Infinity : Math.max(0, capF(cap[i]) - fin(i))), roomD = (i) => Math.max(0, capF(cap[i]) - dep(i));
+    // 1) nas seções: a pista mais baixa recebe a diferença; a outra fica como está. Os dois pontos da seção ficam
+    //    FIXOS (t): o que se dissipa de outra seção não mexe neles — a igualdade vale exata e uma pista não
+    //    empurra a outra.
+    for (let k = 0; k < P.length; k += 3) {
+      const d0 = z(P[k]) - z(P[k + 1]), d = Math.abs(d0), hi = d0 > 0 ? P[k] : P[k + 1], lo = d0 > 0 ? P[k + 1] : P[k];
+      tU[lo] = tU[hi] = tD[lo] = tD[hi] = 1;
+      if (P[k + 2] || (fin(lo) > 0.03 && fin(hi) > 0.03)) U[lo] = Math.max(U[lo], Math.min(d, roomU(lo)));
+      else if (liftN(lo) < -0.03 && liftN(hi) < -0.03) D[hi] = Math.max(D[hi], Math.min(d, roomD(hi)));
+    }
+    // 2) entre duas seções seguidas da mesma pista o ajuste vai reto (os vértices do meio não são seção)
+    for (const ln of lines) {
+      if (!ln.ids || ln.fam !== 0) continue;
+      const ids = ln.ids, r = ln.raw;
+      for (const [val, t, room] of [[U, tU, roomU], [D, tD, roomD]]) {
+        let k0 = -1, s0 = 0, s = 0;
+        const S = [0];
+        for (let k = 1; k < ids.length; k++) S.push((s += Math.hypot(r[k][0] - r[k - 1][0], r[k][1] - r[k - 1][1])));
+        for (let k = 0; k < ids.length; k++) {
+          if (!t[ids[k]]) continue;
+          if (k0 >= 0 && S[k] - s0 < 40 / mRaw) for (let j = k0 + 1; j < k; j++) { const i = ids[j]; if (!t[i]) val[i] = Math.max(val[i], Math.min(room(i), val[ids[k0]] + (val[ids[k]] - val[ids[k0]]) * (S[j] - s0) / (S[k] - s0 || 1))); }
+          k0 = k; s0 = S[k];
+        }
+      }
+    }
+    // 3) fora das seções o ajuste se dissipa pela rampa da classe, ao longo das vias
+    const spread = (val, t, heap, room) => {
+      for (let i = 0; i < N; i++) if (val[i] > 0) heapPush(heap, val[i], i);
+      while (heap.length) {
+        const [v, id] = heapPop(heap);
+        if (v < val[id]) continue;
+        const a = adj[id];
+        for (let k = 0; k < a.length; k += 5) {
+          const nb = a[k];
+          if (a[k + 2] !== 0 || t[nb]) continue;
+          const nv = Math.min(v - a[k + 3] * a[k + 1], room(nb));
+          if (nv > val[nb] + 1e-4) { val[nb] = nv; heapPush(heap, nv, nb); }
+        }
+      }
+    };
+    spread(U, tU, hu, roomU); spread(D, tD, hn, roomD);
+    for (let i = 0; i < N; i++) twA[i] = U[i] - D[i];
+    for (let k = 0; k < P.length; k += 3) if (Math.abs(z(P[k]) - z(P[k + 1])) < 0.05 && (Math.abs(liftN(P[k])) > 0.03 || Math.abs(liftN(P[k + 1])) > 0.03)) twN.push(P[k], P[k + 1]);
+  }
 
   // ---- 5) perfil final de cada via: [x, y, altura sobre o relevo, s, relevo, vértice original]
   // variáveis da concordância (5c): uma por nó do grafo (compartilhada pelas vias que passam nele) e uma por
@@ -1310,7 +1490,7 @@ function buildModel(tiles, G, mRaw) {
     for (let k = 0; k < r.length; k++) {
       if (k > 0) {
         const a = ids[k - 1], b = ids[k], len = Math.hypot(r[k][0] - r[k - 1][0], r[k][1] - r[k - 1][1]) * mRaw;
-        if (br || up[a] || up[b] || down[a] || down[b] || hd[a] || hd[b]) {
+        if (br || up[a] || up[b] || down[a] || down[b] || hd[a] || hd[b] || twA[a] || twA[b]) {
           const ns = Math.ceil(len / DENS);
           for (let i = 1; i < ns; i++) {
             const t = i / ns, x = r[k - 1][0] + (r[k][0] - r[k - 1][0]) * t, y = r[k - 1][1] + (r[k][1] - r[k - 1][1]) * t;
@@ -1323,19 +1503,20 @@ function buildModel(tiles, G, mRaw) {
             ua = Math.max(ua, Math.min(fin(a), fin(b)));
             const da = Math.min(Math.max(S2(down[a] - g * t * len, downH[a]), S2(down[b] - g * (1 - t) * len, downH[b]), Math.min(dep(a), dep(b))),
               capF(Math.min(cap[a] + g * CAPG * t * len, cap[b] + g * CAPG * (1 - t) * len)));
+            const tw = twA[a] + (twA[b] - twA[a]) * t; // pista dupla: o ajuste de seção vai reto de um nó ao outro
             if (br) {
               // estrutura: cota absoluta reta entre os nós (não ondula com o relevo embaixo)
               const gq = G(x, y), za = gN(a) + rf[a], zb = gN(b) + rf[b];
-              P.push([x, y, za + (zb - za) * t + ua - da - gq, s + t * len, gq, 0]);
-            } else P.push([x, y, ua - da, s + t * len]);
+              P.push([x, y, za + (zb - za) * t + ua - da + tw - gq, s + t * len, gq, 0]);
+            } else P.push([x, y, ua - da + tw, s + t * len]);
             V.push(nVar); Dlo[nVar] = hdT - ua - (da > 0 ? 3 : 0); Dhi[nVar] = da > 0 ? 0 : Infinity; nVar++;
           }
         }
         s += len;
       }
       const id = ids[k];
-      P.push([r[k][0], r[k][1], rf[id] + fin(id) - dep(id), s, br ? gN(id) : 0, r[k].x ? 0 : 1]);
-      { const dn = dep(id) > 0; V.push(id); Dlo[id] = S2(hd[id], hdH[id]) - fin(id) - (dn ? 3 : 0); Dhi[id] = dn ? 0 : Infinity; }
+      P.push([r[k][0], r[k][1], liftN(id), s, br ? gN(id) : 0, r[k].x ? 0 : 1]);
+      { const dn = dep(id) > 0 || twA[id] < 0; V.push(id); Dlo[id] = S2(hd[id], hdH[id]) - fin(id) - (dn ? 3 : 0); Dhi[id] = dn ? 0 : Infinity; }
     }
     ln.pts = P; ln.vv = V;
   }
@@ -1426,6 +1607,7 @@ function buildModel(tiles, G, mRaw) {
       const ab = (ln, j) => ln.pts[j][2] + ln.pts[j][4];
       TI.push([bl.vv[i], tl.vv[k - 1], tl.vv[k], t, ab(bl, i) - (ab(tl, k - 1) * (1 - t) + ab(tl, k) * t), (1 - w) * 3]);
     }
+    for (let k = 0; k < twN.length; k += 2) TI.push([twN[k], twN[k + 1], twN[k + 1], 0, 0, 0]); // pista dupla: a seção arredonda junto
     const tie = (q, only) => {
       const v = q[0], a = q[1], b = q[2], t = q[3], e = q[4] + D[v] - (1 - t) * D[a] - t * D[b], r = e > q[5] ? e - q[5] : e < -q[5] ? e + q[5] : 0;
       if (r === 0 || v === a || v === b) return;

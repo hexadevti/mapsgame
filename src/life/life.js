@@ -37,16 +37,17 @@ const WHITE = [1, 1, 1], TRIM = [0.3, 0.3, 0.31], GLASS = [0.05, 0.065, 0.085], 
 const LAMP_F = [0.92, 0.9, 0.78], LAMP_R = [0.55, 0.03, 0.02], CARGO = [0.72, 0.72, 0.7];
 
 // faróis, lanternas e o facho no asfalto (malha aditiva, só à noite)
-function glowGeo(L, W, one = false) {
+// `part`: 1 = só a frente (faróis e facho), 2 = só as lanternas de trás — as duas peças da carreta
+function glowGeo(L, W, one = false, part = 0) {
   const g = new GB(), z = L / 2 + 0.03, y = 0.68;
   const HL = [3.2, 2.9, 2.2], TL = [1.6, 0.06, 0.03], P0 = [0.6, 0.55, 0.4], P1 = [0, 0, 0];
   for (const sx of one ? [0] : [-1, 1]) {
     const x = sx * (W / 2 - 0.32);
-    g.quad([x - 0.17, y - 0.1, z], [x + 0.17, y - 0.1, z], [x + 0.17, y + 0.1, z], [x - 0.17, y + 0.1, z], [0, 0, 1], HL);
-    g.quad([x - 0.15, y - 0.07, -z], [x + 0.15, y - 0.07, -z], [x + 0.15, y + 0.11, -z], [x - 0.15, y + 0.11, -z], [0, 0, -1], TL);
+    if (part !== 2) g.quad([x - 0.17, y - 0.1, z], [x + 0.17, y - 0.1, z], [x + 0.17, y + 0.1, z], [x - 0.17, y + 0.1, z], [0, 0, 1], HL);
+    if (part !== 1) g.quad([x - 0.15, y - 0.07, -z], [x + 0.15, y - 0.07, -z], [x + 0.15, y + 0.11, -z], [x - 0.15, y + 0.11, -z], [0, 0, -1], TL);
   }
   const w0 = one ? 0.5 : W / 2, w1 = w0 + 1.5;
-  g.quad([-w0, 0.1, z + 0.4], [w0, 0.1, z + 0.4], [w1, 0.1, z + 15], [-w1, 0.1, z + 15], [0, 1, 0], [P0, P0, P1, P1]);
+  if (part !== 2) g.quad([-w0, 0.1, z + 0.4], [w0, 0.1, z + 0.4], [w1, 0.1, z + 15], [-w1, 0.1, z + 15], [0, 1, 0], [P0, P0, P1, P1]);
   return g.build();
 }
 
@@ -96,13 +97,14 @@ function busGeo(L, W) {
   return [p.build(), d.build()];
 }
 function truckGeo(L, W, semi) {
-  const p = new GB(), d = new GB(), cab = semi ? 2.5 : 2.0, zc = L / 2 - cab / 2, top = semi ? 3.9 : 3.3;
+  const p = new GB(), d = new GB(), b = new GB(), cab = semi ? 2.5 : 2.0, zc = L / 2 - cab / 2, top = semi ? 3.9 : 3.3;
   p.box(0, 1.25, zc, W / 2 - 0.05, 0.75, cab / 2, WHITE);                                // cabine
   d.frustum(2.0, W / 2 - 0.07, L / 2 - 0.02, L / 2 - cab + 0.15, 2.85, W / 2 - 0.14, L / 2 - 0.3, L / 2 - cab + 0.15, GLASS);
   p.box(0, 2.88, zc - 0.07, W / 2 - 0.13, 0.04, cab / 2 - 0.2, WHITE);
   const zr = -L / 2, zfBox = L / 2 - cab - (semi ? 0.9 : 0.25);
-  d.box(0, (1.15 + top) / 2, (zr + zfBox) / 2, W / 2, (top - 1.15) / 2, (zfBox - zr) / 2, CARGO); // baú
-  d.box(0, 0.85, (zr + zfBox) / 2 + 0.3, W / 2 - 0.35, 0.3, (zfBox - zr) / 2 + 0.3, DARK);         // chassi
+  // baú e chassi: peça à parte, sem a cor da cabine e desenhada a qualquer distância (o resto dos detalhes só de perto)
+  b.box(0, (1.15 + top) / 2, (zr + zfBox) / 2, W / 2, (top - 1.15) / 2, (zfBox - zr) / 2, CARGO); // baú
+  b.box(0, 0.85, (zr + zfBox) / 2 + 0.3, W / 2 - 0.35, 0.3, (zfBox - zr) / 2 + 0.3, DARK);         // chassi
   const axles = semi ? [L / 2 - 1.3, L / 2 - 4.0, L / 2 - 5.2, -L / 2 + 3.4, -L / 2 + 2.2, -L / 2 + 1.0] : [L / 2 - 1.2, -L / 2 + 2.6, -L / 2 + 1.5];
   for (const sx of [-1, 1]) {
     d.box(sx * (W / 2 - 0.35), 0.8, L / 2 + 0.012, 0.2, 0.1, 0.012, LAMP_F); d.box(sx * (W / 2 - 0.25), 1.0, zr - 0.012, 0.18, 0.09, 0.012, LAMP_R);
@@ -110,7 +112,39 @@ function truckGeo(L, W, semi) {
   }
   d.box(0, 0.55, L / 2 + 0.01, W / 2 - 0.05, 0.15, 0.03, TRIM);
   d.box(0, 1.1, L / 2 + 0.012, W / 2 - 0.6, 0.22, 0.012, DARK);
-  return [p.build(), d.build()];
+  return [p.build(), d.build(), b.build()];
+}
+// CARRETA em duas peças, cada uma com a origem no pino de engate (kp m à frente do meio do conjunto): o cavalo
+// [cabine na cor do veículo, detalhes, chassi] e a carreta [baú e chassi, que aparecem a qualquer distância; rodas e lanternas]
+function semiGeo(trailer, kp) {
+  const L = 15.5, W = 2.6, cab = 2.5, top = 3.9, zf = L / 2, zr = -L / 2, zc = zf - cab / 2, zfBox = zf - cab - 0.9;
+  const p = new GB(), d = new GB(), b = new GB();
+  if (trailer) {
+    p.box(0, (1.15 + top) / 2, (zr + zfBox) / 2, W / 2, (top - 1.15) / 2, (zfBox - zr) / 2, CARGO);   // baú
+    p.box(0, 0.95, (zr + zfBox) / 2 - 0.3, W / 2 - 0.35, 0.2, (zfBox - zr) / 2 - 0.3, DARK);          // chassi
+    p.box(0, 0.6, zr + 2.2, W / 2 - 0.3, 0.2, 1.9, DARK);                                             // truque dos eixos
+    for (const sx of [-1, 1]) {
+      d.box(sx * (W / 2 - 0.25), 1.0, zr - 0.012, 0.18, 0.09, 0.012, LAMP_R);
+      d.box(sx * (W / 2 - 0.5), 0.45, zfBox - 2.6, 0.06, 0.45, 0.06, DARK);                           // pés de apoio
+      for (const z of [zr + 3.4, zr + 2.2, zr + 1.0]) d.wheel(sx * (W / 2 - 0.12), 0.5, z, 0.5, 0.17, TIRE);
+    }
+    d.box(0, 0.5, zr - 0.01, W / 2 - 0.1, 0.07, 0.03, TRIM);                                          // para-choque
+  } else {
+    p.box(0, 1.25, zc, W / 2 - 0.05, 0.75, cab / 2, WHITE);                                           // cabine
+    d.frustum(2.0, W / 2 - 0.07, zf - 0.02, zf - cab + 0.15, 2.85, W / 2 - 0.14, zf - 0.3, zf - cab + 0.15, GLASS);
+    p.box(0, 2.88, zc - 0.07, W / 2 - 0.13, 0.04, cab / 2 - 0.2, WHITE);
+    b.box(0, 0.8, (zf + kp - 1.3) / 2, W / 2 - 0.35, 0.25, (zf - kp + 1.3) / 2, DARK);                // chassi, até atrás dos eixos
+    b.box(0, 1.08, kp, 0.5, 0.04, 0.5, DARK);                                                         // quinta roda
+    for (const sx of [-1, 1]) {
+      d.box(sx * (W / 2 - 0.35), 0.8, zf + 0.012, 0.2, 0.1, 0.012, LAMP_F);
+      for (const z of [zf - 1.3, kp + 0.6, kp - 0.6]) d.wheel(sx * (W / 2 - 0.12), 0.5, z, 0.5, 0.17, TIRE);
+    }
+    d.box(0, 0.55, zf + 0.01, W / 2 - 0.05, 0.15, 0.03, TRIM);
+    d.box(0, 1.1, zf + 0.012, W / 2 - 0.6, 0.22, 0.012, DARK);
+  }
+  const out = [p.build().translate(0, 0, -kp), d.build().translate(0, 0, -kp)];
+  if (!trailer) out.push(b.build().translate(0, 0, -kp));
+  return out;
 }
 function motoGeo(bag) {
   const p = new GB(), d = new GB();
@@ -214,6 +248,7 @@ function put(attr, mat, vel, o, n, ext) {
 }
 
 // ------------------------------------------------------------------------------------------------ veículos (desenho)
+const KP = VTYPES.find((t) => t.id === 'semi').kp;
 const GEO = {
   hatch: () => carGeo({ L: 3.9, W: 1.72, H: 1.5, belt: 0.88, hood: 0.95, trunk: 0.12, rakeF: 0.55, rakeR: 0.25 }),
   sedan: () => carGeo({ L: 4.5, W: 1.78, H: 1.45, belt: 0.86, hood: 1.15, trunk: 0.95, rakeF: 0.6, rakeR: 0.5 }),
@@ -222,10 +257,15 @@ const GEO = {
   van: () => vanGeo(5.0, 1.95, 2.15),
   bus: () => busGeo(12, 2.55),
   truck: () => truckGeo(7.6, 2.4, false),
-  semi: () => truckGeo(15.5, 2.6, true),
+  semi: () => semiGeo(false, KP),
+  trailer: () => semiGeo(true, KP),
   moto: () => motoGeo(false),
   motobox: () => motoGeo(true),
 };
+
+/** malhas [pintura, detalhes] de um tipo de veículo (id de VTYPES) e a textura da sombra: carros estacionados (parked.js) */
+export const vehicleGeo = (id) => GEO[id]();
+export const shadowTex = () => radialTex([[0, 'rgb(95,95,95)'], [0.45, 'rgb(120,120,120)'], [0.8, 'rgb(215,215,215)'], [1, 'rgb(255,255,255)']]);
 
 class VehView {
   constructor(scene) {
@@ -254,7 +294,8 @@ class VehView {
     this.types = VTYPES.map((t) => {
       const T = { ...t, geo: GEO[t.id]() };
       const mk = (geo, mat) => { const m = new THREE.InstancedMesh(geo, mat, MAXV); m.count = 0; m.frustumCulled = false; m.visible = false; this.group.add(m); return m; };
-      T.paint = mk(T.geo[0], this.matPaint); T.detail = mk(T.geo[1], this.matDetail); T.glow = mk(glowGeo(T.L, T.W, T.moto), this.matGlow);
+      T.paint = mk(T.geo[0], this.matPaint); T.detail = mk(T.geo[1], this.matDetail); T.glow = mk(T.kp ? glowGeo(T.L, T.W, false, T.part ? 2 : 1).translate(0, 0, -T.kp) : glowGeo(T.L, T.W, T.moto), this.matGlow);
+      if (T.geo[2]) { T.body = mk(T.geo[2], this.matDetail); T.body.instanceMatrix = T.paint.instanceMatrix; T.body.receiveShadow = true; }   // sem cor por veículo, em todos (perto e longe)
       T.paint.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(MAXV * 3), 3);
       T.detail.instanceMatrix = T.paint.instanceMatrix; T.glow.instanceMatrix = T.paint.instanceMatrix;
       T.paint.receiveShadow = true; T.detail.receiveShadow = true; T.glow.renderOrder = 3;
@@ -265,7 +306,7 @@ class VehView {
   }
   dispose() {
     this.scene.remove(this.group);
-    for (const T of this.types) { for (const g of T.geo) g.dispose(); T.glow.geometry.dispose(); T.paint.dispose(); T.detail.dispose(); T.glow.dispose(); }
+    for (const T of this.types) { for (const g of T.geo) g.dispose(); T.glow.geometry.dispose(); T.paint.dispose(); T.detail.dispose(); T.glow.dispose(); T.body?.dispose(); }
     this.shadow.geometry.dispose(); this.shadow.dispose(); this.matShadow.map.dispose();
     for (const m of [this.matPaint, this.matDetail, this.matGlow, this.matShadow]) m.dispose();
   }
@@ -282,6 +323,7 @@ class VehView {
       T.paint.count = T.glow.count = nAll; T.detail.count = nNear;
       T.glow.visible = night > 0.02 && nAll > 0;
       T.paint.visible = nAll > 0; T.detail.visible = nNear > 0;
+      if (T.body) { T.body.count = nAll; T.body.visible = nAll > 0; }
     });
     this.matGlow.uniforms.uK.value = night * 1.6;
     if (f.nSh) put(this.shadow.instanceMatrix, sh, shv, 0, f.nSh, ext);

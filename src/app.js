@@ -9,10 +9,11 @@ import { atmo, makeSkyMaterial, skyLayer, fogLayer, cloudShadowLayer, reflectLay
 import { rainFx } from './layers/rain.js'; // chuva fora da lista de camadas por ora: só dia de sol
 import { toneLayer, vignetteLayer, flareLayer } from './layers/camera-fx.js';
 import { LayerManager } from './layers/manager.js';
-import { roadsLayer, roadMapLayer, trafficDebugLayer, roadTypeLayers, riverBedLayer, vegLayer, satGroundLayer } from './layers/roads.js';
+import { roadsLayer, roadMapLayer, trafficDebugLayer, roadTypeLayers, riverBedLayer, airportLayer, vegLayer, satGroundLayer } from './layers/roads.js';
 import { heightsLayer, overtureLayer } from './layers/buildings.js';
+import { parkedLayer } from './life/parked.js';
 import { lifeLayers, trafficSelectedPose, trafficSelected, trafficDebugHide, trafficFollow, startTrip, cancelTrip } from './life/life.js';
-import { fetchRoute } from './life/trip.js';
+import { fetchRoutes, searchPlaces, reversePlace } from './life/trip.js';
 import { initTrafficPanel } from './life/traffic-panel.js';
 
 const $ = (id) => document.getElementById(id);
@@ -53,6 +54,15 @@ const map = new maplibregl.Map({
 map.dragRotate.disable();
 map.touchZoomRotate.disableRotation();
 map.doubleClickZoom.disable();
+// zoom e "minha localização" (ponto azul) no canto, como num aplicativo de mapas
+let myLL = null;
+const geo = new maplibregl.GeolocateControl({ positionOptions: { enableHighAccuracy: true, timeout: 10000 }, fitBoundsOptions: { maxZoom: 15.5, duration: 0 } });
+map.addControl(new maplibregl.NavigationControl({ showCompass: false }), 'bottom-right');
+map.addControl(geo, 'bottom-right');
+geo.on('geolocate', (e) => { myLL = { lng: e.coords.longitude, lat: e.coords.latitude }; });
+geo.on('error', (e) => console.warn('[localização]', e.message || e));
+// centra o mapa na localização atual (o controle só aceita o pedido depois de checar a permissão: insiste um pouco)
+function locateMe(tries = 25) { if (!geo.trigger() && tries > 0) setTimeout(() => locateMe(tries - 1), 200); }
 map.on('styleimagemissing', (e) => {
   if (!map.hasImage(e.id)) map.addImage(e.id, { width: 1, height: 1, data: new Uint8Array(4) });
 });
@@ -61,7 +71,7 @@ map.on('styleimagemissing', (e) => {
 const canvas = document.createElement('canvas');
 canvas.id = 'scene3d';
 canvas.className = 'hidden';
-document.body.insertBefore(canvas, $('pick-banner'));
+document.body.insertBefore(canvas, $('trip-panel'));
 const attrib = document.createElement('div');
 attrib.id = 'attrib3d';
 attrib.className = 'hidden';
@@ -144,7 +154,7 @@ resize();
 
 // ---------------------------------------------------------------- estado
 // menu | picking | loading | exploring
-let state = 'menu';
+let state = 'picking';
 let currentPlace = null;
 let opened = false; // já existe um cenário aberto
 const cam = { pos: new THREE.Vector3(0, 300, 400), heading: 0, pitch: -35 };
@@ -408,7 +418,7 @@ const layersPanel = $('layers-panel');
 const layers = new LayerManager({
   THREE, scene, renderer, camera, world, sky, sun, hemi, keys, cam, sunDir: SUN_DIR, lightDir: LIGHT_DIR,
   active: () => state === 'exploring', hour: () => timeH,
-}, layersPanel).add(roadsLayer, ...roadTypeLayers, roadMapLayer, riverBedLayer, vegLayer, satGroundLayer, heightsLayer, overtureLayer, skyLayer, fogLayer, cloudShadowLayer, reflectLayer, windowsLayer, toneLayer, vignetteLayer, flareLayer, ...lifeLayers, trafficDebugLayer);
+}, layersPanel).add(roadsLayer, ...roadTypeLayers, roadMapLayer, riverBedLayer, airportLayer, vegLayer, satGroundLayer, heightsLayer, overtureLayer, skyLayer, fogLayer, cloudShadowLayer, reflectLayer, windowsLayer, toneLayer, vignetteLayer, flareLayer, ...lifeLayers, parkedLayer, trafficDebugLayer);
 const toggleLayers = () => layersPanel.classList.toggle('hidden');
 const trafficPanel = initTrafficPanel($('traffic-panel'), [roadMapLayer, trafficDebugLayer].map((l) => ({ ...l, get: () => layers.on.has(l.id), set: (on) => layers.set(l.id, on) })));
 $('layers-btn').addEventListener('click', (e) => { e.currentTarget.blur(); toggleLayers(); });
@@ -514,7 +524,6 @@ async function openScene(ll, restore = null) {
   sceneLL = ll;
   state = 'loading';
   endPicking();
-  hideMenu();
   showProgress('Montando o cenário', currentPlace?.name || `${ll.lat.toFixed(4)}, ${ll.lng.toFixed(4)}`);
   canvas.classList.remove('hidden');
   attrib.classList.remove('hidden');
@@ -551,25 +560,22 @@ function finishLoading() {
 }
 
 // ---------------------------------------------------------------- escolha do ponto
-function startPicking(place, mode = null) {
-  currentPlace = place;
+function startPicking(place, mode = null) { // sem lugar: volta ao mapa onde ele estava
+  if (place) currentPlace = place;
   state = 'picking';
-  hideMenu();
   hideMessage();
   canvas.classList.add('hidden');
   attrib.classList.add('hidden');
   $('loading-more').classList.add('hidden');
   $('map').style.visibility = '';
   map.resize();
-  map.jumpTo({ center: [place.lng, place.lat], zoom: 15.5 });
+  if (place) map.jumpTo({ center: [place.lng, place.lat], zoom: 15.5 });
   document.body.classList.add('picking');
-  $('pick-banner').classList.remove('hidden');
   $('viewer-ui').classList.add('hidden');
   setPickMode(mode || pickMode);
 }
 function endPicking() {
   document.body.classList.remove('picking');
-  $('pick-banner').classList.add('hidden');
   $('trip-panel').classList.add('hidden');
 }
 let pointerDown = null;
@@ -581,98 +587,247 @@ map.getCanvas().addEventListener('pointerup', (e) => {
   if (moved > 6) return;
   const rect = map.getCanvas().getBoundingClientRect();
   const ll = map.unproject([e.clientX - rect.left, e.clientY - rect.top]);
-  if (pickMode === 'trip') tripClick({ lng: ll.lng, lat: ll.lat });
-  else { cancelTrip(); tripAuto = false; openScene({ lng: ll.lng, lat: ll.lat }); }
+  if (pickMode === 'trip') {
+    const x = e.clientX - rect.left, y = e.clientY - rect.top;
+    const alt = map.getLayer('trip-alt-casing') ? map.queryRenderedFeatures([[x - 5, y - 5], [x + 5, y + 5]], { layers: ['trip-alt-casing'] })[0] : null;
+    if (alt) tripSelect(alt.properties.i); else tripClick({ lng: ll.lng, lat: ll.lat }, x, y); // clique numa rota cinza: escolhe essa
+  }
+  else gmPlace({ lng: ll.lng, lat: ll.lat }, false); // pesquisa: o clique põe um pino e abre o cartão do lugar
 });
 
-// ---------------------------------------------------------------- viagem (origem e destino no mapa)
-// No mapa de escolha, modo "Viagem": o 1º clique marca a origem (A), o 2º o destino (B); cliques seguintes trocam o
-// destino, e os marcadores podem ser arrastados. O caminho de carro é pedido a um roteador (life/trip.js) e desenhado.
-// "Iniciar viagem" monta o cenário na origem, põe o veículo no começo do caminho e a câmera passa a segui-lo (modo F).
-let pickMode = 'point';
-const trip = { a: null, b: null, ma: null, mb: null, route: null, seq: 0 };
+// ---------------------------------------------------------------- viagem (rotas no mapa, como num aplicativo de mapas)
+// Painel de rotas no mapa de escolha: campos de partida e destino com busca de endereço (ou clique no mapa), pinos
+// arrastáveis, rotas alternativas desenhadas e listadas com tempo e distância. "Iniciar" monta o cenário na partida,
+// põe o veículo no começo da rota escolhida e a câmera passa a segui-lo (modo F).
+let pickMode = 'search'; // search (barra de pesquisa + cartão do lugar) | trip (partida e destino)
+const trip = { a: null, b: null, ma: null, mb: null, routes: [], sel: 0, seq: 0, vt: 'sedan', sugT: 0, sugSeq: 0, sug: [], ctxLL: null, ctxOpen: false };
 const TRIP_LAYER = { sedan: 'life-cars', suv: 'life-cars', moto: 'life-motos', bus: 'life-bus', truck: 'life-trucks' };
+const TRIP_ICON = { sedan: '🚗', suv: '🚙', moto: '🏍️', bus: '🚌', truck: '🚚' };
+const tin = { a: $('trip-in-a'), b: $('trip-in-b') }, tripCtx = $('trip-ctx');
+const fmtDur = (s) => { const m = Math.max(1, Math.round(s / 60)); return m < 60 ? m + ' min' : Math.floor(m / 60) + ' h' + (m % 60 ? ' ' + (m % 60) + ' min' : ''); };
+const llText = (ll) => `${ll.lat.toFixed(5)}, ${ll.lng.toFixed(5)}`;
+
 function setPickMode(mode) {
-  pickMode = mode;
-  for (const b of $('pick-mode').children) b.classList.toggle('on', b.dataset.mode === mode);
-  $('pick-title').textContent = mode === 'trip' ? '🧭 Clique na origem e depois no destino da viagem' : '📍 Clique num ponto do mapa para montar a cidade em volta';
-  $('trip-panel').classList.toggle('hidden', mode !== 'trip' || state !== 'picking');
+  pickMode = mode === 'trip' ? 'trip' : 'search';
+  $('trip-panel').classList.toggle('hidden', state !== 'picking');
+  $('trip-panel').classList.toggle('dir', pickMode === 'trip');
+  tripSugHide(); tripCtxHide();
 }
-for (const b of $('pick-mode').children) b.addEventListener('click', (e) => { e.currentTarget.blur(); setPickMode(b.dataset.mode); });
-function tripLine(coords) {
-  const data = { type: 'Feature', geometry: { type: 'LineString', coordinates: coords || [] } };
-  const draw = () => {
-    const src = map.getSource('trip');
-    if (src) { src.setData(data); return; }
-    map.addSource('trip', { type: 'geojson', data });
-    map.addLayer({ id: 'trip-casing', type: 'line', source: 'trip', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': '#0b3fa8', 'line-width': 9, 'line-opacity': 0.9 } });
-    map.addLayer({ id: 'trip-line', type: 'line', source: 'trip', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': '#4d8dff', 'line-width': 5.5 } });
-  };
-  if (map.isStyleLoaded()) draw(); else map.once('idle', draw);
+const tripVts = [...$('trip-modes').querySelectorAll('[data-vt]')];
+for (const b of tripVts) b.addEventListener('click', () => {
+  trip.vt = b.dataset.vt;
+  for (const o of tripVts) o.classList.toggle('on', o === b);
+  tripList();
+});
+// "Rotas": abre partida e destino; a partida já vem com a localização atual, quando conhecida
+function tripOpen(dest = null) {
+  setPickMode('trip');
+  if (dest) tripSet('b', dest, dest.label);
+  if (!trip.a && myLL) tripSet('a', myLL, 'Seu local');
 }
-function tripPoint(which, ll) {
+$('trip-back').addEventListener('click', () => setPickMode('search'));
+
+// pesquisa: um campo só; escolher um resultado (ou clicar no mapa) põe um pino e abre o cartão do lugar
+const gm = { p: null, mk: null }, gin = $('gm-in');
+function gmPlace(p, fly) {
+  if (trip.ctxOpen) { tripCtxHide(); return; }
+  const pt = gm.p = { lng: p.lng, lat: p.lat, name: p.name || llText(p), sub: p.sub || '', label: p.label || null };
+  if (gm.mk) gm.mk.setLngLat([p.lng, p.lat]);
+  else { const el = tripMarkerEl('b'); el.classList.add('gm-mk'); gm.mk = new maplibregl.Marker({ element: el, anchor: 'bottom' }).setLngLat([p.lng, p.lat]).addTo(map); }
+  const show = () => { $('gm-name').textContent = pt.name; $('gm-sub').textContent = pt.sub || llText(pt); gin.value = pt.label || pt.name; };
+  show(); tripSugHide();
+  $('gm-card').classList.remove('hidden'); $('gm-x').classList.remove('hidden');
+  if (!p.label) reversePlace(p).then((name) => { if (gm.p === pt && name) { pt.name = pt.label = name; show(); } }).catch(() => {});
+  if (fly) map.easeTo({ center: [p.lng, p.lat], zoom: Math.max(map.getZoom(), 15.5), offset: [innerWidth > 900 ? 200 : 0, 0], duration: 600 });
+}
+function gmClear() { gm.mk?.remove(); gm.mk = null; gm.p = null; gin.value = ''; $('gm-card').classList.add('hidden'); $('gm-x').classList.add('hidden'); tripSugHide(); }
+gin.addEventListener('focus', () => gin.select());
+gin.addEventListener('input', () => {
+  clearTimeout(trip.sugT);
+  const q = gin.value.trim(), seq = ++trip.sugSeq;
+  $('gm-x').classList.toggle('hidden', !q && !gm.p);
+  if (q.length < 3) { tripSugHide(); return; }
+  trip.sugT = setTimeout(async () => {
+    try {
+      const c = map.getCenter(), list = await searchPlaces(q, { lng: c.lng, lat: c.lat });
+      if (seq === trip.sugSeq && document.activeElement === gin) tripSugShow('s', list);
+    } catch { /* sem sugestões: segue valendo o clique no mapa */ }
+  }, 300);
+});
+gin.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') { gin.blur(); return; }
+  if (e.key !== 'Enter') return;
+  e.preventDefault();
+  const m = gin.value.trim().match(/^(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)$/); // "lat, lng" digitado
+  if (m && Math.abs(+m[1]) <= 90 && Math.abs(+m[2]) <= 180) { gin.blur(); gmPlace({ lat: +m[1], lng: +m[2] }, true); }
+  else if (trip.sug.length) { const p = trip.sug[0]; gin.blur(); gmPlace(p, true); }
+});
+gin.addEventListener('blur', () => { trip.sugSeq++; setTimeout(tripSugHide, 150); });
+$('gm-x').addEventListener('click', gmClear);
+$('gm-dir').addEventListener('click', () => tripOpen());
+$('gm-route').addEventListener('click', () => { const p = gm.p; gmClear(); tripOpen(p && { ...p, label: p.label || p.name }); });
+$('gm-open').addEventListener('click', () => {
+  const p = gm.p; if (!p) return;
+  if (vcam) stopVcam();
+  cancelTrip(); tripAuto = false;
+  currentPlace = { name: p.label ? p.name : '', lng: p.lng, lat: p.lat };
+  openScene(p);
+});
+
+// pinos: partida = círculo branco de aro escuro; destino = pino vermelho (a ponta marca o lugar)
+function tripMarkerEl(which) {
+  const el = document.createElement('div');
+  el.className = 'trip-mk trip-mk-' + which;
+  el.innerHTML = which === 'a' ? '<span></span>'
+    : '<svg viewBox="0 0 28 42" width="28" height="42"><path d="M14 1C6.8 1 1 6.8 1 14c0 9.6 13 27 13 27s13-17.400 13-27C27 6.800 21.200 1 14 1z" fill="#ea4335" stroke="#a50e0e" stroke-width="1.5"/><circle cx="14" cy="14" r="5" fill="#7a0b0b"/></svg>';
+  return el;
+}
+function tripSet(which, ll, label = null) {
   const mk = 'm' + which;
-  trip[which] = ll;
-  if (!ll) { trip[mk]?.remove(); trip[mk] = null; }
-  else if (trip[mk]) trip[mk].setLngLat([ll.lng, ll.lat]);
+  trip[which] = ll ? { lng: ll.lng, lat: ll.lat, label } : null;
+  if (!ll) { trip[mk]?.remove(); trip[mk] = null; tin[which].value = ''; }
   else {
-    const el = Object.assign(document.createElement('i'), { className: 'trip-dot trip-marker ' + which, textContent: which.toUpperCase() });
-    el.addEventListener('pointerdown', (e) => e.stopPropagation()); // pegar o marcador não é clique no mapa
-    trip[mk] = new maplibregl.Marker({ element: el, draggable: true }).setLngLat([ll.lng, ll.lat]).addTo(map);
-    trip[mk].on('dragend', () => { const p = trip[mk].getLngLat(); trip[which] = { lng: p.lng, lat: p.lat }; tripLabel(which); tripRoute(); });
+    if (trip[mk]) trip[mk].setLngLat([ll.lng, ll.lat]);
+    else {
+      trip[mk] = new maplibregl.Marker({ element: tripMarkerEl(which), draggable: true, anchor: which === 'a' ? 'center' : 'bottom' }).setLngLat([ll.lng, ll.lat]).addTo(map);
+      trip[mk].on('dragend', () => { const p = trip[mk].getLngLat(); tripSet(which, { lng: p.lng, lat: p.lat }); });
+    }
+    tin[which].value = label || llText(ll);
+    if (!label) { // clique ou arrasto: o endereço do ponto vem depois
+      const pt = trip[which];
+      reversePlace(ll).then((name) => { if (trip[which] === pt && name) { pt.label = name; if (document.activeElement !== tin[which]) tin[which].value = name; } }).catch(() => {});
+    }
   }
-  tripLabel(which);
-}
-function tripLabel(which) {
-  const ll = trip[which], el = $('trip-' + which);
-  el.classList.toggle('empty', !ll);
-  el.textContent = ll ? `${ll.lat.toFixed(5)}, ${ll.lng.toFixed(5)}` : which === 'a' ? 'Clique no mapa: origem' : trip.a ? 'Clique no mapa: destino' : 'Depois, o destino';
-}
-function tripClick(ll) {
-  tripPoint(trip.a ? 'b' : 'a', ll);
-  tripLabel('b');
+  for (const w of ['a', 'b']) tin[w].parentElement.classList.toggle('has', !!trip[w]);
   tripRoute();
 }
+// clique no mapa: preenche a partida, depois o destino; com os dois postos, abre o menu "rotas a partir daqui / até aqui"
+function tripClick(ll, x, y) {
+  if (trip.ctxOpen) { tripCtxHide(); return; }
+  if (!trip.a) tripSet('a', ll); else if (!trip.b) tripSet('b', ll); else tripCtxShow(x, y, ll);
+}
+function tripCtxShow(x, y, ll) {
+  trip.ctxLL = { lng: ll.lng, lat: ll.lat }; trip.ctxOpen = true;
+  tripCtx.classList.remove('hidden');
+  tripCtx.style.left = Math.min(x, innerWidth - tripCtx.offsetWidth - 8) + 'px'; tripCtx.style.top = Math.min(y, innerHeight - tripCtx.offsetHeight - 8) + 'px';
+}
+function tripCtxHide() { tripCtx.classList.add('hidden'); trip.ctxOpen = false; }
+for (const b of tripCtx.children) b.addEventListener('click', () => {
+  const ll = trip.ctxLL; tripCtxHide(); if (!ll) return;
+  if (pickMode !== 'trip') { gmClear(); setPickMode('trip'); }
+  tripSet(b.dataset.w, ll);
+  if (b.dataset.w === 'b' && !trip.a && myLL) tripSet('a', myLL, 'Seu local');
+});
+map.on('contextmenu', (e) => { if (state !== 'picking') return; e.preventDefault(); tripCtxShow(e.point.x, e.point.y, e.lngLat); });
+map.on('movestart', tripCtxHide);
+
+// busca de endereço nos campos
+function tripSugHide() { $('trip-sug').classList.add('hidden'); trip.sug = []; }
+function tripSugShow(which, list) {
+  const box = $('trip-sug'); box.textContent = ''; trip.sug = list;
+  for (const p of list) {
+    const b = document.createElement('button'); b.type = 'button';
+    b.innerHTML = '<i>📍</i><span><b></b><small></small></span>';
+    b.querySelector('b').textContent = p.name; b.querySelector('small').textContent = p.sub;
+    b.addEventListener('mousedown', (e) => e.preventDefault()); // não tira o foco do campo antes do clique
+    b.addEventListener('click', () => { if (which === 's') { gin.blur(); gmPlace(p, true); } else tripChoose(which, p); });
+    box.appendChild(b);
+  }
+  box.classList.toggle('hidden', !list.length);
+}
+function tripChoose(which, p) {
+  tripSugHide(); tin[which].blur();
+  tripSet(which, p, p.label);
+  if (!(trip.a && trip.b)) map.easeTo({ center: [p.lng, p.lat], zoom: Math.max(map.getZoom(), 15), duration: 500 });
+}
+for (const which of ['a', 'b']) {
+  const el = tin[which];
+  el.addEventListener('focus', () => el.select());
+  el.addEventListener('input', () => {
+    clearTimeout(trip.sugT);
+    const q = el.value.trim(), seq = ++trip.sugSeq;
+    if (q.length < 3) { tripSugHide(); return; }
+    trip.sugT = setTimeout(async () => {
+      try {
+        const c = map.getCenter(), list = await searchPlaces(q, { lng: c.lng, lat: c.lat });
+        if (seq === trip.sugSeq && document.activeElement === el) tripSugShow(which, list);
+      } catch { /* sem sugestões: segue valendo o clique no mapa */ }
+    }, 300);
+  });
+  el.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') { el.blur(); return; }
+    if (e.key !== 'Enter') return;
+    e.preventDefault();
+    const m = el.value.trim().match(/^(-?\d+(?:\.\d+)?)\s*[,;\s]\s*(-?\d+(?:\.\d+)?)$/); // "lat, lng" digitado
+    if (m && Math.abs(+m[1]) <= 90 && Math.abs(+m[2]) <= 180) { tripSugHide(); el.blur(); tripSet(which, { lat: +m[1], lng: +m[2] }); }
+    else if (trip.sug.length) tripChoose(which, trip.sug[0]);
+  });
+  el.addEventListener('blur', () => { trip.sugSeq++; setTimeout(tripSugHide, 150); el.value = trip[which] ? trip[which].label || llText(trip[which]) : ''; });
+  el.parentElement.querySelector('.trip-x').addEventListener('click', () => tripSet(which, null));
+}
+
+// rotas: a escolhida em azul por cima, as alternativas em cinza (clicáveis no mapa e na lista)
+function tripDraw() {
+  const draw = () => {
+    const feats = trip.routes.map((r, i) => ({ type: 'Feature', properties: { i }, geometry: { type: 'LineString', coordinates: r.coords } }));
+    const fc = (f) => ({ type: 'FeatureCollection', features: f });
+    const sel = fc(feats.filter((f) => f.properties.i === trip.sel)), alt = fc(feats.filter((f) => f.properties.i !== trip.sel));
+    if (!map.getSource('trip')) {
+      const round = { 'line-cap': 'round', 'line-join': 'round' };
+      map.addSource('trip-alt', { type: 'geojson', data: alt });
+      map.addSource('trip', { type: 'geojson', data: sel });
+      map.addLayer({ id: 'trip-alt-casing', type: 'line', source: 'trip-alt', layout: round, paint: { 'line-color': '#6f7b8a', 'line-width': 9 } });
+      map.addLayer({ id: 'trip-alt-line', type: 'line', source: 'trip-alt', layout: round, paint: { 'line-color': '#bcc6d4', 'line-width': 6 } });
+      map.addLayer({ id: 'trip-casing', type: 'line', source: 'trip', layout: round, paint: { 'line-color': '#1238a8', 'line-width': 10 } });
+      map.addLayer({ id: 'trip-line', type: 'line', source: 'trip', layout: round, paint: { 'line-color': '#1a73e8', 'line-width': 6.5 } });
+    } else { map.getSource('trip').setData(sel); map.getSource('trip-alt').setData(alt); }
+  };
+  try { draw(); } catch { map.once('idle', () => { try { draw(); } catch (e) { console.warn('[viagem] desenho da rota:', e); } }); } // estilo do mapa ainda carregando
+}
+function tripList() {
+  const box = $('trip-routes'); if (!trip.routes.length) return;
+  box.textContent = '';
+  trip.routes.forEach((r, i) => {
+    const b = document.createElement('button'); b.type = 'button'; b.className = 'trip-route' + (i === trip.sel ? ' on' : '');
+    b.innerHTML = `<i>${TRIP_ICON[trip.vt]}</i><span class="rt-main"><b>${fmtDur(r.dur)}</b><small></small></span><span class="rt-dist">${fmtDist(r.dist)}</span>`;
+    b.querySelector('small').textContent = (r.name ? 'via ' + r.name : 'rota ' + (i + 1)) + (i === 0 && trip.routes.length > 1 ? ' · mais rápida' : '');
+    b.addEventListener('click', () => tripSelect(i));
+    box.appendChild(b);
+  });
+}
+function tripSelect(i) { trip.sel = i; tripList(); tripDraw(); }
+function tripMsg(text, err = false) { const box = $('trip-routes'), d = document.createElement('div'); d.className = 'trip-msg' + (err ? ' err' : ''); d.textContent = text; box.textContent = ''; if (text) box.appendChild(d); }
 async function tripRoute() {
-  const seq = ++trip.seq, info = $('trip-info');
-  trip.route = null; $('trip-go').disabled = true; info.classList.remove('err');
-  if (!trip.a || !trip.b) { info.textContent = ''; tripLine(null); return; }
-  info.textContent = 'Calculando o caminho…';
+  const seq = ++trip.seq;
+  trip.routes = []; trip.sel = 0; $('trip-go').disabled = true; tripDraw();
+  if (!trip.a || !trip.b) { tripMsg(''); return; }
+  tripMsg('Calculando rotas…');
   try {
-    const r = await fetchRoute(trip.a, trip.b);
+    const rs = await fetchRoutes(trip.a, trip.b);
     if (seq !== trip.seq) return;
-    if (r.dist < 60) throw new Error('origem e destino estão perto demais');
-    trip.route = r; tripLine(r.coords);
-    info.textContent = `${fmtDist(r.dist)} · cerca de ${Math.max(1, Math.round(r.dur / 60))} min`;
-    $('trip-go').disabled = false;
-    const bb = new maplibregl.LngLatBounds(); for (const c of r.coords) bb.extend(c);
-    map.fitBounds(bb, { padding: { top: 120, bottom: 60, left: 340, right: 60 }, maxZoom: 16.5, duration: 500 });
+    if (rs[0].dist < 60) throw new Error('o ponto de partida e o destino estão perto demais');
+    trip.routes = rs; tripList(); tripDraw(); $('trip-go').disabled = false;
+    const bb = new maplibregl.LngLatBounds(); for (const r of rs) for (const c of r.coords) bb.extend(c);
+    map.fitBounds(bb, { padding: { top: 130, bottom: 70, left: Math.min(450, innerWidth * 0.45), right: 70 }, maxZoom: 16.5, duration: 600 });
   } catch (e) {
     if (seq !== trip.seq) return;
-    tripLine(null); info.classList.add('err'); info.textContent = 'Sem caminho: ' + e.message;
+    tripMsg('Não foi possível calcular a rota: ' + e.message, true);
   }
 }
-function tripClear() { trip.seq++; trip.route = null; tripPoint('a', null); tripPoint('b', null); tripLine(null); $('trip-info').textContent = ''; $('trip-go').disabled = true; }
-$('trip-clear').addEventListener('click', tripClear);
-$('trip-swap').addEventListener('click', () => { const a = trip.a, b = trip.b; if (!a || !b) return; tripPoint('a', b); tripPoint('b', a); tripRoute(); });
+$('trip-clear').addEventListener('click', () => { tripSet('a', null); tripSet('b', null); });
+$('trip-swap').addEventListener('click', () => { const a = trip.a, b = trip.b; tripSet('a', b, b?.label); tripSet('b', a, a?.label); });
 $('trip-go').addEventListener('click', () => {
-  const r = trip.route; if (!r) return;
-  const vt = $('trip-veh').value, o = r.coords[0];
+  const r = trip.routes[trip.sel]; if (!r) return;
+  const vt = trip.vt, o = r.coords[0];
   layers.set('roads', true); layers.set(TRIP_LAYER[vt] || 'life-cars', true); // a viagem precisa das ruas e do tipo de veículo ligados
   if (vcam) stopVcam();
-  currentPlace = { name: 'Viagem', lng: o[0], lat: o[1] };
+  currentPlace = { name: trip.b?.label ? 'Viagem para ' + trip.b.label : 'Viagem', lng: o[0], lat: o[1] };
   tripAuto = true;
   openScene({ lng: o[0], lat: o[1] });
   startTrip(r.coords, vt);
 });
-$('trip-btn').addEventListener('click', () => startPicking(currentPlace || (sceneLL ? { name: '', ...sceneLL } : CITIES[0]), 'trip'));
 
 // ---------------------------------------------------------------- interface
-function showMenu() {
-  $('menu').classList.remove('hidden');
-  $('resume-btn').classList.toggle('hidden', !opened);
-}
-function hideMenu() { $('menu').classList.add('hidden'); }
 function showMessage(title, text) {
   $('progress').classList.add('hidden');
   $('message-title').textContent = title;
@@ -690,9 +845,11 @@ function setProgress(fr) {
   $('progress-pct').textContent = `${pct}%`;
 }
 function hideMessage() { $('message').classList.add('hidden'); }
+// do cenário para o mapa (centrado onde a câmera está) e de volta
+function toMap() { const c = world.toLngLat(cam.pos.x, cam.pos.z); startPicking({ name: currentPlace?.name || '', lng: c.lng ?? c[0], lat: c.lat ?? c[1] }); }
 function resume() {
-  hideMenu();
   if (opened) {
+    endPicking();
     state = 'exploring';
     $('map').style.visibility = 'hidden';
     canvas.classList.remove('hidden');
@@ -706,45 +863,11 @@ window.addEventListener('keydown', (e) => {
   if (e.target instanceof HTMLInputElement) return;
   if (e.code === 'Escape') {
     if (state === 'exploring' && vcam) stopVcam(true); // Esc primeiro solta a câmera do veículo e volta para a visão de antes
-    else if (state === 'exploring') { state = 'menu'; $('viewer-ui').classList.add('hidden'); showMenu(); }
-    else if (state === 'menu' && opened) resume();
-    else if (state === 'picking') {
-      endPicking();
-      if (opened) resume(); else { state = 'menu'; showMenu(); }
-    }
+    else if (state === 'exploring') toMap();
+    else if (state === 'picking') resume();
   }
 });
-$('resume-btn').addEventListener('click', resume);
-$('menu-btn').addEventListener('click', () => { state = 'menu'; $('viewer-ui').classList.add('hidden'); showMenu(); });
-// lista de cidades
-for (const city of CITIES) {
-  const btn = document.createElement('button');
-  btn.innerHTML = `${city.name}<span class="country">${city.country}</span>`;
-  btn.addEventListener('click', () => startPicking(city));
-  $('city-list').appendChild(btn);
-}
-
-// busca (Nominatim)
-$('search-form').addEventListener('submit', async (e) => {
-  e.preventDefault();
-  const q = $('search-input').value.trim();
-  const results = $('search-results');
-  if (!q) return;
-  results.textContent = 'Buscando…';
-  try {
-    const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&limit=5&q=${encodeURIComponent(q)}`;
-    const data = await (await fetch(url, { headers: { 'Accept-Language': 'pt-BR' } })).json();
-    results.textContent = data.length ? '' : 'Nenhum resultado.';
-    for (const item of data) {
-      const btn = document.createElement('button');
-      btn.textContent = item.display_name;
-      btn.addEventListener('click', () => startPicking({ name: item.name || item.display_name.split(',')[0], lng: parseFloat(item.lon), lat: parseFloat(item.lat) }));
-      results.appendChild(btn);
-    }
-  } catch (err) {
-    results.textContent = 'Erro na busca: ' + err.message;
-  }
-});
+$('menu-btn').addEventListener('click', toMap);
 
 // ---------------------------------------------------------------- posição salva (recarregar não reseta)
 const POSE = 'mapsgame.pose.v1';
@@ -778,11 +901,18 @@ if (params.has('lat') && params.has('lng')) {
   currentPlace = found || { name: saved?.name || '' };
   openScene(ll, saved);
 } else if (found) {
-  startPicking(found);
+  startPicking(found, 'search');
 } else {
+  // entrada normal: o mapa com a barra de pesquisa, centrado na localização atual (sem permissão, fica no último lugar visto)
   const saved = loadPose(null);
-  if (saved) { currentPlace = { name: saved.name }; openScene({ lat: saved.lat, lng: saved.lng }, saved); }
-  else { currentPlace = CITIES[0]; openScene({ lng: CITIES[0].lng, lat: CITIES[0].lat }); }
+  startPicking(saved ? { name: saved.name, lng: saved.lng, lat: saved.lat } : CITIES[0], 'search');
+  if (saved) {
+    const b = $('gm-last');
+    b.textContent = '↩ Continuar de onde parei' + (saved.name ? ' — ' + saved.name : '');
+    b.classList.remove('hidden');
+    b.addEventListener('click', () => { currentPlace = { name: saved.name }; cancelTrip(); tripAuto = false; openScene({ lat: saved.lat, lng: saved.lng }, saved); });
+  }
+  map.once('load', () => locateMe());
 }
 
 // depuração no console

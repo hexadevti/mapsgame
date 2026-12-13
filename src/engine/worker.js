@@ -17,12 +17,14 @@ import { Mesh, occupancy } from './mesh.js';
 import { roadModel, buildRoads } from './roads.js';
 import { estimateHeights } from './heights.js';
 import { overtureBuildings } from './overture.js';
+import { parkingLots, parkedCars } from './parking.js';
 import { waterModel, inside, edgeDist } from './water.js';
+import { airportModel } from './airport.js';
 import { soft, softFail, chunkKey, loadChunk, saveChunk } from './chunkstore.js';
-import { satImage, classify, groundPaint, canopyMesh, singleTrees, freeGround } from './vegetation.js';
+import { satImage, classify, groundPaint, canopyMesh, singleTrees, freeGround, beachSand } from './vegetation.js';
 
 const MVT_MAX = 14;
-const LAYERS = new Set(['transportation', 'building', 'water', 'waterway', 'landcover', 'landuse', 'park', 'poi']);
+const LAYERS = new Set(['transportation', 'building', 'water', 'waterway', 'landcover', 'landuse', 'park', 'poi', 'aeroway']);
 
 const LOD = {
   16: { N: 64, tex: 1024, roads: 'mesh', bld: 'full', trees: true },
@@ -40,6 +42,10 @@ const COL = {
   wetland: '#bcd4b8', sand: '#efe3bd', rock: '#d0cec8', ice: '#f2f6f8', pitch: '#a7cd8c',
   water: '#93c0e3', rail: '#a39e98', blockPaint: '#c9c3b6',
 };
+// aeroportos (engine/airport.js), na ordem de pintura: cor e altura da malha sobre o chão (m)
+const AERO = [['apron', '#c2c1bb', 0.04], ['taxi', '#8f9196', 0.05], ['tline', '#e2b93b', 0.06], ['rwy', '#7b7e84', 0.07], ['mark', '#eeebe2', 0.085]];
+const AERO_PAVED = ['apron', 'taxi', 'rwy'];
+const AERO_CLEAR = [...AERO_PAVED, 'clear'];   // piso + faixa de pista: sem árvore nem arbusto
 const ROAD = {
   motorway: { w: 11, rank: 6, col: '#8b8e93' },
   trunk: { w: 10.5, rank: 5, col: '#8b8e93' },
@@ -193,8 +199,10 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
   const px = x >> (z - mz), py = y >> (z - mz);
   // camada "Prédios Overture": troca só a camada de prédios; se o Overture falhar, ficam os do tile
   const ovP = opts?.overture && lod.bld ? overtureBuildings(mz, px, py).catch(softFail(null)) : null;
+  // camada "Carros estacionados": áreas de estacionamento do Overture (tema base), só no bloco detalhado
+  const parkP = opts?.parking && lod.trees ? parkingLots(z, x, y).catch(softFail(null)) : null;
   const skip = opts?.roadSkip || '';
-  const [H, base, ov] = await Promise.all([heightGrid(z, x, y, N), mvt(mz, px, py).then((l) => skipRoads(l, skip)).catch(softFail({})), ovP]);
+  const [H, base, ov, park] = await Promise.all([heightGrid(z, x, y, N), mvt(mz, px, py).then((l) => skipRoads(l, skip)).catch(softFail({})), ovP, parkP]);
   const layers = ov ? { ...base, building: ov } : base;
   const E = 4096;
   // unidades do tile vetorial -> unidades do bloco [0, E]
@@ -224,6 +232,47 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
   };
   // ---- ruas realistas (camada): perfil por tile vetorial. Vem antes de tudo que mede o chão: a via larga
   // terraplena o relevo (plataforma plana; o relevo oscilando embaixo dela é erro do relevo)
+  // ---- aeroportos (camada): pistas, taxiways e pátios do tile vetorial. A pista terraplena o relevo (plana na
+  // largura, suave no comprimento) antes das ruas, que refazem a própria plataforma por cima se passarem ali
+  let aero = null;
+  if (opts?.airports && layers.aeroway) {
+    const ext = layers.aeroway.extent, mRaw = (S * f) / ext, n = 2 ** mz;
+    const am = await airportModel(`${mz}/${px}/${py}/${Math.round(mRaw * 1e4)}`, layers.aeroway,
+      (dx, dy) => (py + dy < 0 || py + dy >= n ? null : mvt(mz, (((px + dx) % n) + n) % n, py + dy).then((l) => l.aeroway || null).catch(softFail(null))),
+      mRaw, async (u0, v0, u1, v1) => {
+        const dz = Math.min(mz, DEM_MAX), s = (2 ** dz * 256) / 2 ** mz;
+        const sample = await demSampler(dz, (px + u0 / ext) * s - 1.5, (py + v0 / ext) * s - 1.5, (px + u1 / ext) * s + 0.5, (py + v1 / ext) * s + 0.5);
+        return (u, v) => sample((px + u / ext) * s - 0.5, (py + v / ext) * s - 0.5);
+      }).catch(softFail(null));
+    if (am) {
+      if (am.grade && z >= 15) {
+        const W = N + 1;
+        for (let j = 0; j <= N; j++) for (let i = 0; i <= N; i++) H[j * W + i] = am.grade((i / N + ox) / f * ext, (j / N + oy) / f * ext, H[j * W + i], d);
+      }
+      const t = toChunk(ext), u0 = ox / f * ext, v0 = oy / f * ext, side = ext / f;
+      aero = {};
+      for (const kind of [...AERO.map((a) => a[0]), 'clear']) {
+        aero[kind] = am.shapes[kind].filter((s) => s.x1 > u0 && s.y1 > v0 && s.x0 < u0 + side && s.y0 < v0 + side).map((s) => s.g.map((r) => r.map(t)));
+        if (aero[kind].length) aero.any = true;
+      }
+      if (!aero.any) aero = null;
+    }
+  }
+  // piso de aeroporto no caminho atual de um canvas (máscaras: ali não é chão livre nem nasce árvore)
+  const aeroPath = (c, kinds = AERO_PAVED) => {
+    c.beginPath();
+    if (aero) for (const k of kinds) for (const g of aero[k]) for (const r of g) { c.moveTo(r[0][0], r[0][1]); for (let i = 1; i < r.length; i++) c.lineTo(r[i][0], r[i][1]); c.closePath(); }
+  };
+  // faixa de pista (livre de obstáculos) como teste por ponto, em metros do bloco
+  let aeroClear = null;
+  if (aero?.clear.length) {
+    const MS = 256, mc = new OffscreenCanvas(MS, MS).getContext('2d', { willReadFrequently: true });
+    mc.setTransform(MS / E, 0, 0, MS / E, 0, 0);
+    mc.fillStyle = '#fff'; aeroPath(mc, AERO_CLEAR); mc.fill();
+    const md = mc.getImageData(0, 0, MS, MS).data;
+    aeroClear = (xm, zm) => md[(Math.min(MS - 1, Math.max(0, Math.floor((zm / S) * MS))) * MS + Math.min(MS - 1, Math.max(0, Math.floor((xm / S) * MS)))) * 4] > 127;
+  }
+  const offStrip = (list) => { if (!aeroClear) return list; const o = []; for (let i = 0; i < list.length; i += 5) if (!aeroClear(list[i], list[i + 2])) o.push(list[i], list[i + 1], list[i + 2], list[i + 3], list[i + 4]); return o; };
   let model = null;
   // bloco grosso (z13–15) com a camada "Vida" ligada nele: o modelo das vias só para a rede do trânsito (o mesmo
   // modelo do z16: a chave do cache é a mesma) — sem terraplenar o relevo nem trocar a pintura das ruas
@@ -303,6 +352,29 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     }
   }
 
+  // ---- camada "Carros estacionados" (engine/parking.js): piso liso de asfalto na área de cada estacionamento,
+  // vagas demarcadas e os carros. O piso é pintado na textura e, por cima, recortado em malha (nítido de perto).
+  const PARK_Y = 0.045, PARK_COL = ROAD.service.col; // a cor dos corredores: piso e corredor são um asfalto só
+  let parkLots = null, parkCars = null, parkMarks = null; // áreas em unidades do bloco; carros e linhas em metros
+  if (park?.lots.length) {
+    const fb = 2 ** (z - park.z), bx = x - park.x * fb, by = y - park.y * fb, k = fb / park.extent;
+    parkLots = park.lots.map((l) => l.rings.map((r) => r.map((q) => [(q[0] * k - bx) * E, (q[1] * k - by) * E])));
+    const lots = park.lots.map((l, i) => ({ space: l.space, rings: parkLots[i].map((r) => r.map((q) => [q[0] * m, q[1] * m])) }));
+    const roads = [];
+    for (const r of roadsList) {
+      if (r.p.brunnel === 'bridge') continue; // passa por cima
+      const aisle = r.p.service === 'parking_aisle', hw = r.rail ? 2 : aisle ? 2.6 : r.w / 2 + 0.3;
+      for (const g of r.geom) roads.push({ pts: g.map((q) => [q[0] * m, q[1] * m]), hw, aisle });
+    }
+    // no tile os prédios vêm fundidos em multipolígonos de milhares de vértices: um item por prédio
+    const occB = occupancy(bldF.flatMap((ft) => (ft.type === 3 ? polygons(ft.geom).map((g) => ({ type: 3, geom: [g.outer, ...g.holes] })) : [])), E / 16);
+    ({ cars: parkCars, marks: parkMarks } = parkedCars({ lots, roads, blocked: (xm, zm) => occB(xm / m, zm / m), S, seed: hash2(x, y) }));
+  }
+  // o piso no desenho `c` (com a cor que estiver nele): a textura e as máscaras de onde não nasce planta
+  const parkFill = (c) => {
+    if (parkLots) for (const g of parkLots) { c.beginPath(); for (const r of g) { c.moveTo(r[0][0], r[0][1]); for (let i = 1; i < r.length; i++) c.lineTo(r[i][0], r[i][1]); } c.fill('evenodd'); }
+  };
+
   // ---- textura do chão
   const T = lod.tex;
   const cv = new OffscreenCanvas(T, T);
@@ -348,8 +420,37 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
   // que há (planta ou piso); o chão ganha pisos de cor lisa e calçada cinza sob as plantas, e as plantas viram
   // árvores e arbustos 3D (só perto). Vem antes das vias e calçadas pintadas, que ficam por cima.
   let freeTrees = null, freeShrubs = null;
+  let satP = null;
+  const getSat = () => (satP ??= satImage(z, x, y, z + 1).catch(softFail(null)));
+  // areia de praia (vegetation.js/beachSand): a faixa de areia junto à água é só areia. Vale para tudo que planta
+  // ou pinta verde abaixo: chão livre, vegetação pela foto, árvores sorteadas e as áreas verdes em malha.
+  const SM = 512;
+  let sand = null;
+  {
+    const sandF = feats('landcover').filter((ft) => ft.type === 3 && ft.props.class === 'sand');
+    const watF = feats('water').filter((ft) => ft.type === 3 && ft.props.brunnel !== 'tunnel');
+    const photo = (opts?.satGround || opts?.satVeg) && z >= 14 && watF.length > 0;
+    if (sandF.length || photo) {
+      const mpp = S / SM, P = photo ? Math.min(160, Math.ceil(150 / mpp)) : 0, WP = SM + 2 * P;
+      const mk = new OffscreenCanvas(WP, WP), mc = mk.getContext('2d', { willReadFrequently: true });
+      mc.setTransform(SM / E, 0, 0, SM / E, P, P);
+      mc.globalCompositeOperation = 'lighter';   // cada canal é uma máscara: R via/prédio, G areia do mapa, B água
+      mc.lineCap = 'round'; mc.lineJoin = 'round';
+      const mpath = (geom) => { mc.beginPath(); for (const r of geom) { mc.moveTo(r[0][0], r[0][1]); for (let i = 1; i < r.length; i++) mc.lineTo(r[i][0], r[i][1]); } };
+      mc.fillStyle = 'rgb(0,255,0)'; for (const ft of sandF) { mpath(ft.geom); mc.fill(); }
+      mc.fillStyle = 'rgb(0,0,255)'; for (const ft of watF) { mpath(ft.geom); mc.fill(); }
+      if (photo) {
+        mc.fillStyle = mc.strokeStyle = 'rgb(255,0,0)';
+        for (const r of roadsList) { mc.lineWidth = (r.rail ? 3 : r.w) / m; mpath(r.geom); mc.stroke(); }
+        for (const ft of bldF) if (ft.type === 3) { mpath(ft.geom); mc.fill(); }
+        aeroPath(mc); mc.fill();
+      }
+      sand = beachSand(photo ? await getSat() : null, mc.getImageData(0, 0, WP, WP).data, SM, P, mpp);
+    }
+  }
+  const sandAt = (xm, zm) => sand !== null && sand[Math.min(SM - 1, Math.max(0, Math.floor((zm / S) * SM))) * SM + Math.min(SM - 1, Math.max(0, Math.floor((xm / S) * SM)))] === 1;
   if (opts?.satGround && z >= 14) {
-    const sat = await satImage(z, x, y, z + 1).catch(softFail(null));
+    const sat = await getSat();
     if (sat) {
       const MS = sat.W, mk = new OffscreenCanvas(MS, MS), mc = mk.getContext('2d', { willReadFrequently: true });
       mc.setTransform(MS / E, 0, 0, MS / E, 0, 0);
@@ -365,17 +466,30 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
       for (const r of roadsList) { mc.lineWidth = ((r.rail ? 3 : r.w) + 1) / m; mpath(r.geom); mc.stroke(); }
       mc.lineWidth = 1.5 / m;
       for (const ft of bldF) if (ft.type === 3) { mpath(ft.geom); mc.fill(); mc.stroke(); }
+      aeroPath(mc); mc.fill(); parkFill(mc);
       const md = mc.getImageData(0, 0, MS, MS).data, free = new Uint8Array(MS * MS);
-      for (let i = 0; i < free.length; i++) free[i] = md[i * 4] > 127 ? 1 : 0;
+      const sandM = sand && MS === SM ? sand : null;
+      for (let i = 0; i < free.length; i++) free[i] = md[i * 4] > 127 && !(sandM && sandM[i]) ? 1 : 0;
       const fg = freeGround(sat, free, S, gh, !!lod.trees);
       if (fg) {
         const gc = new OffscreenCanvas(fg.img.width, fg.img.width); gc.getContext('2d').putImageData(fg.img, 0, 0);
         ctx.imageSmoothingEnabled = false; ctx.drawImage(gc, 0, 0, E, E); ctx.imageSmoothingEnabled = true;   // bordas nítidas
-        if (fg.trees.length) freeTrees = fg.trees;
-        if (fg.shrubs.length) freeShrubs = fg.shrubs;
+        const ft = offStrip(fg.trees), fs = offStrip(fg.shrubs);
+        if (ft.length) freeTrees = ft;
+        if (fs.length) freeShrubs = fs;
       }
     }
   }
+  if (sand) {   // a areia por cima do que foi pintado até aqui (áreas verdes do mapa, chão livre); as vias vêm depois
+    const im = new ImageData(SM, SM), o = im.data, c = COL.sand;
+    const cr = parseInt(c.slice(1, 3), 16), cg = parseInt(c.slice(3, 5), 16), cb = parseInt(c.slice(5, 7), 16);
+    for (let i = 0; i < sand.length; i++) if (sand[i]) { o[i * 4] = cr; o[i * 4 + 1] = cg; o[i * 4 + 2] = cb; o[i * 4 + 3] = 255; }
+    const gc = new OffscreenCanvas(SM, SM); gc.getContext('2d').putImageData(im, 0, 0);
+    ctx.drawImage(gc, 0, 0, E, E);
+  }
+  // aeroportos: piso e sinalização pintados no chão (no bloco detalhado a malha recortada vem por cima, nítida)
+  if (aero) for (const [kind, col] of AERO) { if (aero[kind].length) { ctx.fillStyle = col; aeroPath(ctx, [kind]); ctx.fill(); } }
+  ctx.fillStyle = PARK_COL; parkFill(ctx);
   // quadras (prédios pintados no chão) onde não haverá prédio 3D
   if (lod.paintBld) {
     ctx.fillStyle = COL.blockPaint;
@@ -556,6 +670,7 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
               P = lower ? clipHalf(P, -1, -1, cx + cz + d) : clipHalf(P, 1, 1, -(cx + cz + d));
               if (P.length < 3) continue;
               const mx = P.reduce((a, q) => a + q[0], 0) / P.length, mz = P.reduce((a, q) => a + q[1], 0) / P.length;
+              if (sandAt(mx, mz)) continue;   // faixa de areia: fica a areia pintada no chão
               const nr = gn(mx, mz), base = rm.p.length / 3;
               for (const q of P) rm.v(q[0], gh(q[0], q[1]) + yOff, q[1], nr[0], nr[1], nr[2], col);
               for (let k = 1; k < P.length - 1; k++) rm.tri(base, base + k, base + k + 1, 0, 1, 0);
@@ -572,6 +687,18 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     }
     for (const ft of feats('park')) if (ft.type === 3) drape(ft.geom, 0.03, COL.park);
     for (const ft of feats('landuse')) if (ft.type === 3 && (ft.props.class === 'pitch' || ft.props.class === 'playground' || ft.props.class === 'track')) drape(ft.geom, 0.035, COL.pitch);
+    if (aero) for (const [kind, col, yOff] of AERO) for (const g of aero[kind]) drape(g, yOff, col);
+    if (parkLots) {
+      for (const g of parkLots) drape(g, PARK_Y, PARK_COL);
+      // demarcação das vagas: linha de 10 cm, um retângulo por linha (no sentido dos anéis externos do tile)
+      const hw = 0.05 / m;
+      for (let i = 0; i < parkMarks.length; i += 4) {
+        const ax = parkMarks[i] / m, az = parkMarks[i + 1] / m, bx = parkMarks[i + 2] / m, bz = parkMarks[i + 3] / m;
+        if (Math.max(ax, bx) < 0 || Math.max(az, bz) < 0 || Math.min(ax, bx) > E || Math.min(az, bz) > E) continue;
+        const l = Math.hypot(bx - ax, bz - az) || 1, nx = ((bz - az) / l) * hw, nz = (-(bx - ax) / l) * hw;
+        drape([[[ax + nx, az + nz], [bx + nx, bz + nz], [bx - nx, bz - nz], [ax - nx, az - nz], [ax + nx, az + nz]]], PARK_Y + 0.035, '#f2efe6');
+      }
+    }
     const onEdge = (q) => q[0] <= 0.01 || q[1] <= 0.01 || q[0] >= E - 0.01 || q[1] >= E - 0.01;
     if (!real) for (const r of sorted) {
       const col = L(r.st.col), yOff = 0.22 + r.st.rank * 0.035, half = r.w / 2;
@@ -871,6 +998,7 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     area('landuse', (p) => (p.class === 'cemetery' ? 'rgb(60,0,0)' : null));
     mc.fillStyle = mc.strokeStyle = 'rgb(0,255,0)'; mc.lineCap = 'round';
     area('water', () => 'rgb(0,255,0)');
+    aeroPath(mc, AERO_CLEAR); mc.fill(); parkFill(mc); // aeroporto e piso de estacionamento: sem árvore
     area('landuse', (p) => (p.class === 'pitch' || p.class === 'playground' || p.class === 'track' ? 'rgb(0,255,0)' : null));
     for (const r of roadsList) { mc.lineWidth = ((r.w ?? 3) + 3) / m; mpath(r.geom); mc.stroke(); }
     mc.beginPath();
@@ -880,9 +1008,9 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     if (satVeg) {
       const green = new Uint8Array(MS * MS);
       let any = 0;
-      for (let i = 0; i < MS * MS; i++) { const R = img[i * 4], G = img[i * 4 + 1]; green[i] = G > 40 || R < 30 ? 0 : R > 200 ? 2 : 1; if (green[i]) any++; }
+      for (let i = 0; i < MS * MS; i++) { const R = img[i * 4], G = img[i * 4 + 1]; green[i] = G > 40 || R < 30 || (sand && sand[i]) ? 0 : R > 200 ? 2 : 1; if (green[i]) any++; }
       if (any > MS * MS * 0.005) {
-        const sat = await satImage(z, x, y, z + 1).catch(softFail(null));
+        const sat = await getSat();
         const cls = sat && sat.W === MS ? classify(sat, green) : null;
         if (cls) {
           const gi = groundPaint(cls, green, VEG_PAL), gc = new OffscreenCanvas(MS, MS);
@@ -917,6 +1045,7 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     area('landuse', (p) => (p.class === 'cemetery' ? 'rgb(60,0,0)' : null));
     mc.fillStyle = mc.strokeStyle = 'rgb(0,255,0)'; mc.lineCap = 'round';
     area('water', () => 'rgb(0,255,0)');
+    aeroPath(mc, AERO_CLEAR); mc.fill(); parkFill(mc); // aeroporto e piso de estacionamento: sem árvore
     area('landuse', (p) => (p.class === 'pitch' || p.class === 'playground' || p.class === 'track' ? 'rgb(0,255,0)' : null));
     for (const r of roadsList) { mc.lineWidth = ((r.w ?? 3) + 3) / m; mpath(r.geom); mc.stroke(); }
     mc.beginPath();
@@ -930,7 +1059,7 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
         const tx = xx + (rand() - 0.5) * step * 0.9, tz = zz + (rand() - 0.5) * step * 0.9;
         const pxi = Math.min(MS - 1, Math.max(0, Math.floor((tx / S) * MS))), pyi = Math.min(MS - 1, Math.max(0, Math.floor((tz / S) * MS)));
         const o = (pyi * MS + pxi) * 4, R = img[o], G = img[o + 1];
-        if (G > 40 || R < 30) { rand(); continue; }
+        if (G > 40 || R < 30 || sandAt(tx, tz)) { rand(); continue; }
         const prob = R > 200 ? 0.72 : R > 90 ? 0.2 : 0.12;
         if (rand() > prob) continue;
         out.push(tx, gh(tx, tz), tz, 0.75 + rand() * 0.6, rand());
@@ -968,6 +1097,16 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     if (st.length) { const a = new Float32Array(netArr.length + st.length); a.set(netArr); a.set(st, netArr.length); netArr = a; }
   }
   if (netArr) { result.net = netArr; transfer.push(result.net.buffer); } // camada "Vida": eixos das vias
+  if (parkCars?.length) {
+    // camada "Carros estacionados": [x, y, z, rumo, nx, nz, tipo, ordem] por carro, em cima do piso
+    const a = new Float32Array((parkCars.length / 5) * 8);
+    for (let i = 0, o = 0; i < parkCars.length; i += 5, o += 8) {
+      const n = gn(parkCars[i], parkCars[i + 1]);
+      a[o] = parkCars[i]; a[o + 1] = gh(parkCars[i], parkCars[i + 1]) + PARK_Y; a[o + 2] = parkCars[i + 1]; a[o + 3] = parkCars[i + 2];
+      a[o + 4] = n[0]; a[o + 5] = n[2]; a[o + 6] = parkCars[i + 3]; a[o + 7] = parkCars[i + 4];
+    }
+    result.parked = a; transfer.push(a.buffer);
+  }
   let texBlob = null; // pixels da textura do chão, para guardar o bloco em disco (crus: codificar PNG leva ~1 s)
   if (disk) try { texBlob = ctx.getImageData(0, 0, cv.width, cv.height); } catch { /* sem leitura: não guarda */ }
   result.tex = cv.transferToImageBitmap();

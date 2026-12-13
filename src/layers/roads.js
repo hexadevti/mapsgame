@@ -58,6 +58,15 @@ export const riverBedLayer = {
   disable: ({ world }) => world.setOption('riverBeds', false),
 };
 
+// Camada "Aeroportos": pistas, taxiways, pátios e helipontos do mapa (engine/airport.js), com a sinalização
+// horizontal da ICAO (cabeceira, números, eixo, ponto de visada, zona de toque) e o relevo aplainado sob a pista.
+export const airportLayer = {
+  id: 'airports', group: 'Mundo', name: 'Aeroportos',
+  desc: 'pistas de pouso com números e faixas, taxiways, pátios e helipontos',
+  enable: ({ world }) => world.setOption('airports', true),
+  disable: ({ world }) => world.setOption('airports', false),
+};
+
 // Camada "Vegetação (satélite)": nas áreas verdes do mapa, a foto de satélite (Esri World Imagery) diz onde há
 // copa de árvore, gramado, terra e trilha. O chão é pintado assim e as copas viram uma manta 3D na altura das
 // árvores (calombos do tamanho de copas, cor da foto). Refaz os blocos de z14 em diante.

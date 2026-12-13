@@ -33,9 +33,7 @@ kbd { background: #24365e; border-radius: 4px; padding: 1px 6px; font-family: in
 .maplibregl-ctrl-attrib { font-size: 10px; }
 
 /* ---------- Escolha do ponto ---------- */
-#pick-banner { position: absolute; top: 16px; left: 50%; transform: translateX(-50%); z-index: 6; background: rgba(14, 24, 44, 0.92); border: 1px solid rgba(140, 180, 255, 0.35); border-radius: 10px; padding: 10px 18px; text-align: center; display: flex; flex-direction: column; gap: 4px; box-shadow: 0 8px 30px rgba(0,0,0,.4); }
-#pick-banner span { font-size: 13px; color: #9fb3d8; }
-.picking .maplibregl-canvas { cursor: crosshair !important; }
+.picking .maplibregl-canvas { cursor: default; }
 
 /* ---------- Barra do visualizador ---------- */
 #viewer-ui { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 6; display: flex; align-items: center; gap: 8px; background: rgba(14, 24, 44, 0.88); border: 1px solid rgba(140, 180, 255, 0.3); border-radius: 12px; padding: 8px 10px; box-shadow: 0 8px 30px rgba(0,0,0,.4); }
@@ -136,27 +134,84 @@ body[data-cam="look"] #scene3d { cursor: move; }
 .tp-legend .tp-sym { flex: none; display: inline-flex; gap: 2px; min-width: 20px; }
 .tp-legend .tp-sym svg { display: block; filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.8)); }
 
-/* viagem: origem e destino no mapa */
-#trip-btn { width: 100%; margin: 0 0 12px; background: #1f8a5b; }
-#trip-btn:hover { background: #27a56d; }
-#pick-mode { display: flex; gap: 6px; justify-content: center; margin-bottom: 4px; }
-#pick-mode button { padding: 5px 12px; font-size: 13px; background: rgba(255,255,255,.08); color: #c7d5f0; }
-#pick-mode button.on { background: #2f6fed; color: #fff; }
-#trip-panel { position: absolute; top: 16px; left: 16px; z-index: 6; width: 290px; background: rgba(14, 24, 44, 0.95); border: 1px solid rgba(140, 180, 255, 0.35); border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 9px; box-shadow: 0 8px 30px rgba(0,0,0,.45); color: #e8eefc; }
-#trip-panel h2 { margin: 0; font-size: 16px; }
-.trip-row { display: flex; align-items: center; gap: 9px; background: rgba(255,255,255,.07); border-radius: 8px; padding: 7px 9px; font-size: 13px; font-variant-numeric: tabular-nums; }
-.trip-row .empty { color: #8fa3c8; }
-.trip-dot { flex: none; width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font: 700 12px system-ui, sans-serif; color: #fff; border: 2px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.5); }
-.trip-dot.a { background: #1f8a5b; }
-.trip-dot.b { background: #d9362b; }
-.trip-marker { cursor: grab; width: 26px; height: 26px; font-size: 13px; }
-#trip-info { font-size: 14px; min-height: 18px; color: #bfe0ff; }
-#trip-info.err { color: #ff9c8f; }
-.trip-veh { display: flex; align-items: center; justify-content: space-between; font-size: 13px; color: #9fb3d8; }
-.trip-veh select { padding: 5px 8px; border-radius: 6px; border: 1px solid rgba(140,180,255,.35); background: #16233f; color: #fff; font-size: 13px; }
-.trip-actions { display: flex; gap: 6px; }
-.trip-actions #trip-go { flex: 1; background: #1f8a5b; }
-.trip-actions #trip-go:hover { background: #27a56d; }
-.trip-actions #trip-go:disabled { background: #3a4660; color: #8a97b3; cursor: default; }
-.trip-actions .ghost { background: rgba(255,255,255,.1); padding: 10px 12px; }
-#trip-panel small { font-size: 11px; color: #7f92b6; line-height: 1.35; }
+/* viagem: painel de rotas no mapa (claro, como um aplicativo de mapas) */
+#trip-btn { width: 100%; margin: 0 0 12px; background: #1a73e8; }
+#trip-btn:hover { background: #3b8af0; }
+#trip-panel { position: absolute; top: 12px; left: 12px; z-index: 7; width: 400px; max-width: calc(100vw - 24px); max-height: calc(100vh - 24px); overflow: auto; background: #fff; color: #202124; border-radius: 12px; box-shadow: 0 2px 6px rgba(60,64,67,.3), 0 6px 20px rgba(60,64,67,.25); display: flex; flex-direction: column; font-family: Roboto, "Segoe UI", system-ui, sans-serif; }
+#trip-panel button { font-family: inherit; }
+#trip-modes { display: flex; gap: 4px; padding: 10px 12px 6px; border-bottom: 1px solid #e8eaed; }
+#trip-modes button { flex: 1; display: flex; flex-direction: column; align-items: center; gap: 1px; padding: 6px 2px; background: transparent; color: #5f6368; font-size: 20px; line-height: 1.1; border-radius: 18px; }
+#trip-modes button span { font-size: 11px; }
+#trip-modes button:hover { background: #f1f3f4; }
+#trip-modes button.on { background: #e8f0fe; color: #1a73e8; }
+#trip-fields { display: flex; align-items: center; gap: 8px; padding: 12px 10px 10px 14px; }
+.trip-icons { display: flex; flex-direction: column; align-items: center; gap: 4px; width: 18px; flex: none; }
+.trip-icons .ic-a { width: 14px; height: 14px; border-radius: 50%; border: 3px solid #5f6368; background: #fff; }
+.trip-icons .ic-dots { width: 3px; height: 22px; background: radial-gradient(circle, #9aa0a6 1.5px, transparent 1.6px) center / 3px 7px repeat-y; }
+.trip-icons .ic-b { width: 14px; height: 14px; border-radius: 50% 50% 50% 0; transform: rotate(-45deg); background: #ea4335; box-shadow: inset 0 0 0 4px #ea4335, inset 0 0 0 7px #7a0b0b; }
+.trip-inputs { flex: 1; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.trip-field { position: relative; }
+.trip-field input { width: 100%; padding: 10px 30px 10px 12px; border: 1px solid #dadce0; border-radius: 8px; background: #fff; color: #202124; font: 14px Roboto, "Segoe UI", system-ui, sans-serif; outline: none; text-overflow: ellipsis; }
+.trip-field input::placeholder { color: #80868b; }
+.trip-field input:focus { border-color: #1a73e8; box-shadow: 0 0 0 1px #1a73e8; }
+.trip-field .trip-x { display: none; position: absolute; right: 4px; top: 50%; transform: translateY(-50%); padding: 4px 7px; background: transparent; color: #5f6368; font-size: 12px; border-radius: 50%; }
+.trip-field.has .trip-x { display: block; }
+.trip-field .trip-x:hover { background: #f1f3f4; }
+#trip-swap { flex: none; width: 34px; height: 34px; padding: 0; border-radius: 50%; background: transparent; color: #5f6368; font-size: 18px; }
+#trip-swap:hover { background: #f1f3f4; }
+#trip-sug { border-top: 1px solid #e8eaed; display: flex; flex-direction: column; }
+#trip-sug button { display: flex; align-items: center; gap: 12px; padding: 9px 16px; background: #fff; color: #202124; text-align: left; border-radius: 0; font-size: 14px; }
+#trip-sug button:hover { background: #f1f3f4; }
+#trip-sug i { font-style: normal; flex: none; }
+#trip-sug span { display: flex; flex-direction: column; min-width: 0; }
+#trip-sug b { font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#trip-sug small { color: #70757a; font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#trip-routes { display: flex; flex-direction: column; border-top: 1px solid #e8eaed; }
+#trip-routes:empty { display: none; }
+.trip-msg { padding: 14px 16px; font-size: 14px; color: #5f6368; }
+.trip-msg.err { color: #c5221f; }
+.trip-route { display: flex; align-items: center; gap: 12px; padding: 12px 16px; background: #fff; color: #202124; text-align: left; border-radius: 0; border-left: 4px solid transparent; border-bottom: 1px solid #f1f3f4; }
+.trip-route:hover { background: #f8f9fa; }
+.trip-route.on { border-left-color: #1a73e8; background: #f1f6fe; }
+.trip-route i { font-style: normal; font-size: 20px; flex: none; }
+.trip-route .rt-main { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.trip-route .rt-main b { font-size: 17px; font-weight: 500; color: #188038; }
+.trip-route .rt-main small { font-size: 12.5px; color: #5f6368; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.trip-route .rt-dist { font-size: 13.5px; color: #5f6368; flex: none; }
+#trip-foot { display: flex; gap: 8px; padding: 12px 14px 8px; }
+#trip-go { flex: 1; background: #1a73e8; border-radius: 20px; font-weight: 500; }
+#trip-go:hover { background: #1765cc; }
+#trip-go:disabled { background: #e8eaed; color: #9aa0a6; cursor: default; }
+#trip-clear { background: #fff; color: #1a73e8; border: 1px solid #dadce0; border-radius: 20px; }
+#trip-clear:hover { background: #f1f6fe; }
+#trip-panel small { padding: 0 16px 12px; font-size: 11px; color: #80868b; line-height: 1.35; }
+/* pinos no mapa */
+.trip-mk { cursor: grab; z-index: 3; }
+.trip-mk-a span { display: block; width: 20px; height: 20px; border-radius: 50%; background: #fff; border: 5px solid #202124; box-shadow: 0 1px 5px rgba(0,0,0,.5); }
+.trip-mk-b svg { display: block; filter: drop-shadow(0 2px 3px rgba(0,0,0,.45)); }
+#trip-ctx { position: absolute; z-index: 8; background: #fff; border-radius: 8px; box-shadow: 0 2px 10px rgba(0,0,0,.35); padding: 6px 0; display: flex; flex-direction: column; min-width: 190px; }
+#trip-ctx button { background: #fff; color: #202124; text-align: left; border-radius: 0; padding: 9px 16px; font-size: 14px; }
+#trip-ctx button:hover { background: #f1f3f4; }
+#trip-panel:not(.dir) .only-dir, #trip-panel.dir .only-search { display: none !important; }
+#trip-panel:not(.dir) { border-radius: 24px; }
+#gm-bar { display: flex; align-items: center; gap: 2px; padding: 4px 8px; }
+#gm-bar button { flex: none; width: 40px; height: 40px; padding: 0; border-radius: 50%; background: transparent; color: #5f6368; font-size: 18px; }
+#gm-bar button:hover { background: #f1f3f4; }
+#gm-bar #gm-dir { color: #1a73e8; font-size: 22px; }
+#gm-in { flex: 1; min-width: 0; border: 0; outline: none; background: transparent; color: #202124; padding: 10px 6px; font: 15px Roboto, "Segoe UI", system-ui, sans-serif; text-overflow: ellipsis; }
+#gm-in::placeholder { color: #80868b; }
+#gm-card { display: flex; flex-direction: column; gap: 4px; padding: 14px 18px 16px; border-top: 1px solid #e8eaed; }
+#gm-name { font-size: 18px; font-weight: 500; }
+#gm-sub { font-size: 13px; color: #5f6368; }
+#gm-acts { display: flex; gap: 8px; margin-top: 10px; }
+#gm-acts button { border-radius: 20px; font-weight: 500; font-size: 14px; padding: 8px 16px; }
+#gm-route { background: #1a73e8; color: #fff; }
+#gm-route:hover { background: #1765cc; }
+#gm-open { background: #fff; color: #1a73e8; border: 1px solid #dadce0; }
+#gm-open:hover { background: #f1f6fe; }
+#gm-last { margin: 0; padding: 11px 18px; background: #fff; color: #1a73e8; text-align: left; font-size: 13.5px; border-radius: 0 0 24px 24px; border-top: 1px solid #e8eaed; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+#gm-last:hover { background: #f1f6fe; }
+#trip-modes #trip-back { flex: none; width: 38px; font-size: 18px; justify-content: center; }
+.gm-mk { cursor: pointer; }
+
+#gm-ico { flex: none; width: 40px; text-align: center; font-size: 16px; }

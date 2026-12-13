@@ -222,7 +222,7 @@ export class Net {
     const raw = [];
     for (const rec of this.chunks.values()) for (const e of rec.edges) {
       if (e.gx) { e.x.set(e.gx); e.z.set(e.gz); e.gx = e.gz = null; retan(e); }
-      e.host = null; e.hoff = 0; raw.push(e);
+      unround(e); e.host = null; e.hoff = 0; raw.push(e);
     }
     const grid = new Map(), cell = (x, z) => Math.floor(x) * 73856 + Math.floor(z);
     for (const e of raw) for (const end of [0, 1]) { const k = end ? e.n - 1 : 0, c = cell(e.x[k], e.z[k]); let l = grid.get(c); if (!l) grid.set(c, (l = [])); l.push(e, end); }
@@ -259,7 +259,7 @@ export class Net {
         let off = 0; for (const c of ch) { W.parts.push({ e: c, off }); off += c.len; }
         this.welds.set(key, W);
       }
-      live.add(key);
+      unround(W); live.add(key);
       for (const p of W.parts) { p.e.host = W; p.e.hoff = p.off; }
       out.push(W);
     }
@@ -373,6 +373,65 @@ export class Net {
     }
   }
 
+  // ROTATÓRIA: anel pequeno e redondo de trechos (o mapa não diz que é rotatória, e muitas vezes nem que é mão
+  // única: vinha como rua de mão dupla, com carro girando nos dois sentidos e cruzando por dentro). Acha-se pela
+  // forma: a face da malha que fecha em até 14 trechos, com raio de 5 a 45 m, todos os pontos à mesma distância do
+  // centro (±15%) e perímetro de UMA volta. Nela só se circula num sentido — anti-horário na mão direita, horário na
+  // mão inglesa (ou o que o mapa já disser) — então quem entra só pode virar para um lado, e sai sempre pelo outro.
+  roundabouts(edges, side) {
+    const adj = new Map(), ok = (e) => e.cls < BUSWAY && e.na !== e.nb;
+    for (const e of edges) if (ok(e)) for (const n of [e.na, e.nb]) { let l = adj.get(n); if (!l) adj.set(n, (l = [])); l.push(e, n === e.na ? 0 : 1); }
+    for (const e0 of edges) {
+      if (!ok(e0) || e0.len > 150) continue;
+      for (let sense = -1; sense <= 1 && !e0.rnd; sense += 2) {
+        // anda pela face: em cada nó, o braço mais para o lado de dentro
+        const path = []; let e = e0, d = 1, len = 0, closed = false;
+        for (let step = 0; step < 14; step++) {
+          path.push(e, d); len += e.len; if (len > 290) break;
+          const n = d > 0 ? e.nb : e.na, L = e.n - 1, hx = d > 0 ? e.tx[L] : -e.tx[0], hz = d > 0 ? e.tz[L] : -e.tz[0], l = adj.get(n);
+          let be = null, bd = 0, ba = -Infinity;
+          for (let i = 0; i < l.length; i += 2) {
+            const f = l[i]; if (f === e) continue;
+            const fd = l[i + 1] === 0 ? 1 : -1, K = f.n - 1, ox = fd > 0 ? f.tx[0] : -f.tx[K], oz = fd > 0 ? f.tz[0] : -f.tz[K];
+            const ang = Math.atan2(hx * oz - hz * ox, hx * ox + hz * oz) * sense;
+            if (ang > ba) { ba = ang; be = f; bd = fd; }
+          }
+          if (!be) break;
+          if (be === e0) { closed = bd === 1; break; }
+          if (be.rnd || path.includes(be)) break;
+          e = be; d = bd;
+        }
+        if (!closed || len < 30) continue;
+        // é um círculo?
+        const px = [], pz = [];
+        for (let i = 0; i < path.length; i += 2) {
+          const g = path[i], gd = path[i + 1];
+          for (let j = 0; j < g.n - 1; j++) {
+            const a = gd > 0 ? j : g.n - 1 - j, b = gd > 0 ? j + 1 : g.n - 2 - j, m = Math.max(1, Math.ceil(Math.hypot(g.x[b] - g.x[a], g.z[b] - g.z[a]) / 4));
+            for (let q = 0; q < m; q++) { px.push(g.x[a] + (g.x[b] - g.x[a]) * q / m); pz.push(g.z[a] + (g.z[b] - g.z[a]) * q / m); }
+          }
+        }
+        const N = px.length; let cx = 0, cz = 0, A = 0, r = 0, r0 = Infinity, r1 = 0;
+        for (let i = 0; i < N; i++) { cx += px[i] / N; cz += pz[i] / N; const j = (i + 1) % N; A += px[i] * pz[j] - px[j] * pz[i]; }
+        for (let i = 0; i < N; i++) { const q = Math.hypot(px[i] - cx, pz[i] - cz); r += q / N; if (q < r0) r0 = q; if (q > r1) r1 = q; }
+        const turns = len / (2 * Math.PI * r);
+        if (r < 5 || r > 45 || (r1 - r0) / r > 0.3 || turns < 0.9 || turns > 1.2) continue;
+        // sentido: o do mapa, se algum trecho já é de mão única (e nenhum outro o contradiz); senão, o da mão do país
+        // (A > 0 = horário visto de cima: x para leste, z para sul)
+        let k = 0, bad = false;
+        for (let i = 0; i < path.length; i += 2) { const o = path[i].ow * path[i + 1]; if (o) { if (k && o !== k) bad = true; k = o; } }
+        if (bad) continue;
+        if (!k) k = A * side > 0 ? -1 : 1;
+        for (let i = 0; i < path.length; i += 2) {
+          const g = path[i], gd = path[i + 1];
+          g.rnd = true; g.ow0 = g.ow; g.nd0 = g.nd; g.lwd0 = g.lwd;
+          if (!g.ow) g.ow = gd * k;                                         // as faixas ficam as que tinha por sentido: rua de mão dupla comum vira anel de UMA faixa
+          g.na.rnd = g.nb.rnd = true;
+        }
+      }
+    }
+  }
+
   relink(side = 1) {
     this.ver++; this.linkRails(side);
     this.edges = []; this.nodes = []; this.ctls = [];
@@ -398,6 +457,8 @@ export class Net {
       if (e.len < 3) { const a = root(e.na), b = root(e.nb); if (a !== b) b.to = a; }
     }
     this.nodes = this.nodes.filter((n) => !n.to); this.nodes.forEach((n, i) => { n.id = i; });
+    for (const e of welded) { e.na = root(e.na); e.nb = root(e.nb); }
+    this.roundabouts(welded, side);
     for (const e of welded) {
       e.ena = e.enb = null;
       const L = e.n - 1;
@@ -453,7 +514,7 @@ export class Net {
       }
       const r0 = m.edge.rank;
       n.r0 = r0; n.r1 = r1;
-      if (!bad && arr0 && arr1 && ((r0 >= 3 && r1 >= 2) || (r0 >= 4 && r1 >= 1 && hash2(Math.round(n.x), Math.round(n.z)) < 0.4))) sigNodes.push(n);
+      if (!bad && !n.rnd && arr0 && arr1 && ((r0 >= 3 && r1 >= 2) || (r0 >= 4 && r1 >= 1 && hash2(Math.round(n.x), Math.round(n.z)) < 0.4))) sigNodes.push(n);
       else {
         // PARE / preferência só existe onde há com quem cruzar: alguém CHEGA pela via principal. Numa saída (a via
         // principal do nó é uma alça ou pista que só SAI dele) não há fluxo a esperar: ninguém para ali.
@@ -470,6 +531,8 @@ export class Net {
         }
       }
     }
+    // ROTATÓRIA: a preferência é de quem já circula nela (CTB art. 29, III, b) — todo braço que entra dá a preferência
+    for (const n of this.nodes) if (n.rnd) for (const en of n.e) en.stop = en.arr && !en.edge.rnd && en.edge.cls <= BUSWAY ? 2 : 0;
     // semáforos: nós a menos de 32 m (as pistas de uma avenida dupla) formam UM cruzamento, com um plano só
     const used = new Set();
     for (const n of sigNodes) {
@@ -643,6 +706,9 @@ export function throughLane(e, lane, f, side) {
   for (let l = 0; l < f.nd; l++) { const d = Math.abs(laneOffset(f, l, false, 0, side) - o); if (d < bd - 0.05) { bd = d; best = l; } }
   return best;
 }
+
+// desfaz a rotatória achada na ligação anterior (o trecho volta a ser como veio do mapa; relink acha de novo)
+const unround = (e) => { if (e.rnd) { e.ow = e.ow0; e.nd = e.nd0; e.lwd = e.lwd0; e.rnd = false; } };
 
 export function movements(e, dir, side, ms = V_REF) {
   const n = dir > 0 ? e.nb : e.na, me = dir > 0 ? e.enb : e.ena, out = [];

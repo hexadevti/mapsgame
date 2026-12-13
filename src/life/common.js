@@ -97,19 +97,24 @@ export function sigClear(ctl, ph, t) {
 export const LAMP = [[1.0, 0.07, 0.04], [1.0, 0.6, 0.04], [0.08, 1.0, 0.42]]; // vermelho, amarelo, verde (de cima para baixo)
 
 // ------------------------------------------------------------------------------------------------ frota
-// tipos de veículo: medidas, aceleração (m/s²), fator sobre a velocidade da via (a forma de cada um: life.js)
+// tipos de veículo: medidas, `ra` (do meio do veículo ao eixo de trás, m — o ponto em torno do qual ele vira; na carreta, que
+// é uma peça só, um meio-termo), aceleração (m/s²), fator sobre a velocidade da via (a forma de cada um: life.js)
 export const KIND = { hatch: 'cars', sedan: 'cars', suv: 'cars', pickup: 'cars', van: 'cars', bus: 'bus', truck: 'trucks', semi: 'trucks', moto: 'motos', motobox: 'motos' };
 export const VTYPES = [
-  { id: 'hatch', L: 3.9, W: 1.72, acc: 2.4, vf: 1 },
-  { id: 'sedan', L: 4.5, W: 1.78, acc: 2.4, vf: 1 },
-  { id: 'suv', L: 4.6, W: 1.86, acc: 2.3, vf: 1 },
-  { id: 'pickup', L: 5.2, W: 1.9, acc: 2.1, vf: 0.97 },
-  { id: 'van', L: 5.0, W: 1.95, acc: 1.9, vf: 0.95 },
-  { id: 'bus', L: 12, W: 2.55, acc: 1.1, vf: 0.85 },
-  { id: 'truck', L: 7.6, W: 2.4, acc: 1.0, vf: 0.82 },
-  { id: 'semi', L: 15.5, W: 2.6, acc: 0.7, vf: 0.78 },
-  { id: 'moto', L: 2.0, W: 0.75, acc: 3.2, vf: 1.08, moto: true },
-  { id: 'motobox', L: 2.0, W: 0.75, acc: 3.0, vf: 1.05, moto: true },
+  { id: 'hatch', L: 3.9, W: 1.72, ra: 1, acc: 2.4, vf: 1 },
+  { id: 'sedan', L: 4.5, W: 1.78, ra: 1.3, acc: 2.4, vf: 1 },
+  { id: 'suv', L: 4.6, W: 1.86, ra: 1.35, acc: 2.3, vf: 1 },
+  { id: 'pickup', L: 5.2, W: 1.9, ra: 1.65, acc: 2.1, vf: 0.97 },
+  { id: 'van', L: 5.0, W: 1.95, ra: 1.55, acc: 1.9, vf: 0.95 },
+  { id: 'bus', L: 12, W: 2.55, ra: 2.8, acc: 1.1, vf: 0.85 },
+  { id: 'truck', L: 7.6, W: 2.4, ra: 1.9, acc: 1.0, vf: 0.82 },
+  { id: 'semi', L: 15.5, W: 2.6, ra: 3.6, acc: 0.7, vf: 0.78, kp: 3.15, so: 1.7, sl: 5.9 },   // desenhado: só o cavalo
+  { id: 'moto', L: 2.0, W: 0.75, ra: 0.66, acc: 3.2, vf: 1.08, moto: true },
+  { id: 'motobox', L: 2.0, W: 0.75, ra: 0.66, acc: 3.0, vf: 1.05, moto: true },
+  // a CARRETA da carreta: não é um veículo (não nasce, não conta), é a segunda peça de cada `semi`, com direção própria.
+  // kp = do meio do conjunto ao pino de engate (m, para a frente): as duas peças são desenhadas com origem no pino.
+  // so/sl = centro (a partir do pino) e comprimento da sombra de cada peça. Fica por último: não muda o índice dos outros.
+  { id: 'trailer', part: 'semi', L: 15.5, W: 2.6, kp: 3.15, so: -4.85, sl: 12.1 },
 ];
 export const CAR_COL = [['#e9e9e6', 30], ['#b9bcc0', 21], ['#101113', 17], ['#5b5f64', 14], ['#a3141a', 6], ['#1d3f7a', 5], ['#3b2416', 1.5], ['#c9b48a', 1.5], ['#2f5a3c', 1.2], ['#d4611c', 0.9], ['#e0b81c', 0.9], ['#7a1f3d', 1]];
 export const TRUCK_COL = [['#ececea', 50], ['#b9bcc0', 10], ['#a3141a', 12], ['#1d3f7a', 12], ['#e0a41c', 6], ['#2f6a3c', 6], ['#e86a1c', 4]];

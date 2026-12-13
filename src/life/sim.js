@@ -7,6 +7,7 @@ import { MAXV, MAXC, LOD_NEAR, V_DENS, ROUTE_W, DAY_V, END_V, BUS_F, TRUCK_F, tp
   KIND, VTYPES, CAR_COL, TRUCK_COL, MOTO_COL, RAILT, RAIL_KEYS, MAXT, GB, WHITE, Frust } from './common.js';
 
 export const TP = tpDefaults(); // a página manda os valores guardados logo ao criar o worker
+const TRAC = 1.5, TRAIL = 7.5;   // carreta: m de caminho em que o cavalo alinha; do pino ao meio dos eixos da carreta (8,7 no desenho: um pouco menos, para não cortar tanto a esquina)
 const MIX = { cars: 'mixCars', motos: 'mixMotos', bus: 'mixBus', trucks: 'mixTrucks' };
 const WEEKEND = [0, 6].includes(new Date().getDay());
 const rnd = Math.random;
@@ -54,6 +55,7 @@ class Vehicles {
     this.L = L; this.list = []; this.busy = new Set(); this.fill = 2; this.uturnBlocked = 0; this.laneChanges = 0; this.corIn = 0; this.busStops = 0; this.kept = 0; this.spawnT = 0; this.pool = []; this.poolW = 0; this.target = 0; this.grid = new Map(); this.draw = []; this.nDraw = 0; this.nNear = 0;
     this.types = VTYPES.map((t) => ({ ...t, list: [] }));
     this.T = Object.fromEntries(this.types.map((t) => [t.id, t]));
+    for (const t of this.types) if (t.part) t.list = this.T[t.part].list;   // a carreta é desenhada para cada cavalo
   }
   dispose() { for (const a of this.list) { this.unq(a); this.release(a); a.alive = false; } this.list.length = 0; }
   unq(a) { const q = a.edge.q[a.di], i = q.indexOf(a); if (i < 0) return; q.splice(i, 1); for (let j = i; j < q.length; j++) q[j].qi = j; } // a fila continua com os índices certos
@@ -178,7 +180,7 @@ class Vehicles {
   make(T, e, dir, s) {
     const di = dir > 0 ? 0 : 1, heavy = T.id === 'bus' || T.id === 'truck' || T.id === 'semi';
     const a = { T, edge: e, dir, di, s, k: 0, lane: 0, laneOld: -1, cor: false, cl: 0, corT: 0, moT: 0, mo: T.moto ? (rnd() < 0.5 ? -1 : 1) * (0.5 + 0.15 * rnd()) : 0, heavy, v: 0, alive: true, sc: 0, dying: false, hold: null,
-      route: [], rEnd: false, cv: null, sig: false, blk: 0, replan: false, stopped: false, wt: 0, slowT: 0, off: 0, ol: 0, yaw: 0, g: 0, x: 0, y: 0, z: 0, has: false,
+      route: [], rEnd: false, cv: null, sig: false, blk: 0, replan: false, stopped: false, wt: 0, slowT: 0, off: 0, ol: 0, yaw: 0, g: 0, x: 0, y: 0, z: 0, rx: 0, rz: 0, ux: 0, uz: 1, kx: 0, kz: 0, qx: 0, qz: 0, bx: 0, bz: 0, tyaw: 0, lyaw: 0, has: false,
       bus: T.id === 'bus' ? 150 + rnd() * 350 : 0, dwell: 0, L: T.L, col: null, qi: 0, hx: 0, hz: 0, lcT: rnd() * 1.5, prev: [], pullT: 0, pullG: 0, byp: false };
     a.fac = (0.84 + rnd() * 0.24) * T.vf;
     a.lane = heavy ? e.nd - 1 : (rnd() * e.nd) | 0;
@@ -205,7 +207,11 @@ class Vehicles {
     // que atravessa o canteiro de uma avenida de pista dupla faz o retorno em duas conversões de 90°.
     const cm = Math.cos(TP.maxTurn * Math.PI / 180) - 1e-3;
     this.ref(a, ri, 0); const rx = RH.x, rz = RH.z;
-    const want = a.trip ? this.tripExit(a, e, dir) : null;
+    // ROTA: ninguém sorteia a saída a cada cruzamento (era o que fazia o carro rodar em círculo pelo bairro). Quem
+    // viaja segue a linha do roteador; os outros seguem o caminho procurado na malha rumo ao destino (roamSearch).
+    // Só quem desiste de uma saída parada (re) sorteia outra — e o caminho é procurado de novo dali.
+    if (re) a.tp = null;
+    const want = re ? null : this.tripExit(a, e, dir);
     for (const m of movements(e, dir, side, ms)) {
       const { en, cs, ts, inner } = m;
       const f = en.edge;
@@ -251,7 +257,9 @@ class Vehicles {
     if (!c.length) { c = alt; anyLegal = c.some((x) => x.legal); }             // só há retorno: melhor voltar do que sumir no meio da rua
     if (!c.length) return null;
     const pool = strict && anyLegal ? c.filter((x) => x.legal) : c;
-    const p = a.trip ? pool.reduce((b, x) => (x.w > b.w ? x : b)) : pickW(pool, (x) => x.w), f = p.en.edge;
+    const wp = want && !a.trip ? pool.find((x) => x.en === want) : null;
+    if (!a.trip && !wp) a.tp = null;                                           // a saída da rota não vale aqui (regra de conversão, faixa): sorteia esta e procura de novo adiante
+    const p = a.trip ? pool.reduce((b, x) => (x.w > b.w ? x : b)) : wp || pickW(pool, (x) => x.w), f = p.en.edge;
     let ln = exitLane(e, p.m.need >= 0 ? p.m.need : lane, p.m, this.L.region.side);   // em frente: segue na faixa que está à sua frente
     // VIAGEM: entra no trecho já na faixa da conversão seguinte (tl); se for seguindo em frente, a troca de faixa é
     // feita ANTES, neste trecho (pre = a faixa daqui que dá de frente para aquela)
@@ -274,7 +282,7 @@ class Vehicles {
   tripExit(a, e, dir) {
     const tp = a.tp;
     if (tp) for (let k = tp.k; k < tp.list.length; k++) { const h = tp.list[k]; if (h.from === e && h.fdir === dir) { tp.k = k; return h.en; } }
-    const list = this.tripSearch(a, e, dir);
+    const list = a.trip ? this.tripSearch(a, e, dir) : this.roamSearch(a, e, dir);
     a.tp = list.length ? { list, k: 0 } : null;
     return list.length ? list[0].en : null;
   }
@@ -282,7 +290,7 @@ class Vehicles {
   // num trecho curto não haveria onde trocar, e a regra de faixa o mandaria para outra saída
   tripLane(a, f, fd) {
     const tp = a.tp; if (!tp) return -1;
-    if (tp.k + 1 >= tp.list.length) { const more = this.tripSearch(a, f, fd); for (const h of more) tp.list.push(h); }
+    if (tp.k + 1 >= tp.list.length) { const more = a.trip ? this.tripSearch(a, f, fd) : this.roamSearch(a, f, fd); for (const h of more) tp.list.push(h); }
     const nx = tp.list[tp.k + 1];
     if (!nx || nx.from !== f || nx.fdir !== fd) return -1;
     for (const m of movements(f, fd, this.L.region.side, this.L.region.ms)) if (m.en === nx.en) return m.need;
@@ -328,6 +336,44 @@ class Vehicles {
         g[gi] = c; open.push({ e: f, dir: fd, c, prev: u, en: m.en });
       }
     }
+    const list = [];
+    for (let u = goal || best; u && u.prev; u = u.prev) list.push({ from: u.prev.e, fdir: u.prev.dir, en: u.en });
+    return list.reverse();
+  }
+  // SEM VIAGEM: o destino é um rumo (a.hx, a.hz), e a rota é o caminho MAIS RÁPIDO na malha que avança 500 m nesse
+  // rumo — ou que chega à borda do mapa carregado, por onde o veículo sai. Vale o que vale em pick: sem retorno, sem
+  // conversão proibida, sem entrar em via sem saída. Cada rota termina 500 m adiante da anterior, então o veículo
+  // sempre vai embora de onde está; preso num bolsão sem saída para aquele lado, troca o rumo pelo da rua em que está.
+  roamSearch(a, e0, dir0) {
+    const side = this.L.region.side, ms = this.L.region.ms, bus = a.T.id === 'bus', GOAL = 500;
+    const cm = Math.cos(TP.maxTurn * Math.PI / 180) - 1e-3, inCul = e0.ena.cul || e0.enb.cul;
+    const k0 = dir0 > 0 ? e0.n - 1 : 0, x0 = e0.x[k0], z0 = e0.z[k0], en0 = dir0 > 0 ? e0.enb : e0.ena;
+    const start = { e: e0, dir: dir0, c: 0, f: 0, p: 0, rx: -en0.dx, rz: -en0.dz, prev: null, en: null }, open = [start], seen = new Map();
+    let goal = null, best = null, bp = -Infinity;
+    for (let pops = 0; open.length && pops < 700; pops++) {
+      let bi = 0; for (let i = 1; i < open.length; i++) if (open[i].f < open[bi].f) bi = i;
+      const u = open[bi]; open[bi] = open[open.length - 1]; open.pop();
+      const sc = seen.get(u.e); if (sc && sc[u.dir > 0 ? 0 : 1] < u.c) continue;
+      if (u !== start) {
+        if (u.p >= GOAL || (u.p > 0 && (u.dir > 0 ? u.e.nb : u.e.na).open)) { goal = u; break; }
+        if (u.p > bp) { bp = u.p; best = u; }
+      }
+      for (const m of movements(u.e, u.dir, side, ms)) {
+        const en = m.en, f = en.edge;
+        if (f.dead || (f.cls === BUSWAY ? !bus : !ROUTE_W[f.cls]) || (en.cul && !inCul)) continue;
+        if (m.ts !== 0 && !(u.e.ow && !f.ow)) {
+          if (u.rx * en.dx + u.rz * en.dz < cm) continue;                                                              // retorno
+          if (!TP.leftTurn && m.inner && !m.div && !u.e.ramp && !f.ramp && (u.e.nd >= 2 || f.nd >= 2)) continue;       // esquerda em avenida
+        }
+        const fd = en.end === 0 ? 1 : -1, k = fd > 0 ? f.n - 1 : 0, fe = fd > 0 ? f.enb : f.ena, long = f.len >= SHORT;
+        const p = (f.x[k] - x0) * a.hx + (f.z[k] - z0) * a.hz;
+        const c = u.c + f.len / (ms[f.cls] || 8) * (a.heavy && !bus && f.rank <= 1 ? 3 : 1) + (m.ts !== 0 ? (m.inner ? 8 : 4) : 0);
+        let g = seen.get(f); if (!g) seen.set(f, (g = [Infinity, Infinity]));
+        const gi = fd > 0 ? 0 : 1; if (c >= g[gi]) continue;
+        g[gi] = c; open.push({ e: f, dir: fd, c, f: c + Math.max(0, GOAL - p) / 30, p, rx: long ? -fe.dx : u.rx, rz: long ? -fe.dz : u.rz, prev: u, en });
+      }
+    }
+    if (!goal && bp < 50) { a.hx = -en0.dx; a.hz = -en0.dz; }
     const list = [];
     for (let u = goal || best; u && u.prev; u = u.prev) list.push({ from: u.prev.e, fdir: u.prev.dir, en: u.en });
     return list.reverse();
@@ -811,7 +857,7 @@ class Vehicles {
           const keep = a === this.sel; // o escolhido não some no fim da rede: espera ali o mapa que vem carregando (life.js: routeHot)
           if (!nx && e.ow === 0 && a.has && !n.open && (keep || n.e.length === 1)) { // rua sem saída: retorno
             this.unq(a); a.dir = -a.dir; a.di = 1 - a.di; a.s = 0.01; a.k = a.dir > 0 ? 0 : e.n - 2; e.q[a.di].push(a); a.qi = e.q[a.di].length - 1;
-            a.route.length = 0; a.prev.length = 0; a.rEnd = false; a.slowT = 3; a.laneOld = -1; a.off = this.laneOff(e, a.lane, a.cor ? a.cl : -1, a); a.ol = 0;
+            a.route.length = 0; a.prev.length = 0; a.tp = null; a.rEnd = false; a.slowT = 3; a.laneOld = -1; a.off = this.laneOff(e, a.lane, a.cor ? a.cl : -1, a); a.ol = 0;
             const rb = Math.min(7, e.len * 0.4), p = sample(e, a.dir > 0 ? rb : e.len - rb, a), tx = p.tx * a.dir, tz = p.tz * a.dir, x3 = p.x - tz * a.off * p.sc, z3 = p.z + tx * a.off * p.sc;
             const k = Math.max(4.5, 0.38 * Math.hypot(x3 - a.x, z3 - a.z)), sy = Math.sin(a.yaw), cy = Math.cos(a.yaw);
             a.cv = { x0: a.x, z0: a.z, x1: a.x + sy * k, z1: a.z + cy * k, x2: x3 - tx * k, z2: z3 - tz * k, x3, z3, y0: a.y, y3: p.y, ra: 0, tot: rb, from: null, to: e };
@@ -855,9 +901,30 @@ class Vehicles {
         }
         X = p.x - tz * a.off * p.sc; Z = p.z + tx * a.off * p.sc;      // a faixa tem a largura que a pista tem ali
       }
-      if (!a.has) { a.has = true; a.yaw = Math.atan2(p.tx * a.dir, p.tz * a.dir); a.x = X; a.z = Z; }
-      const mdx = X - a.x, mdz = Z - a.z;
-      if (mdx * mdx + mdz * mdz > 1e-6) { let dy = Math.atan2(mdx, mdz) - a.yaw; dy -= Math.round(dy / (2 * Math.PI)) * 2 * Math.PI; a.yaw += dy * Math.min(1, dt * 10, Math.hypot(mdx, mdz) * 1.5); }
+      // ---- direção: o meio do veículo segue a faixa e o eixo de trás vem a reboque, sem escorregar de lado (tratriz).
+      // O veículo vira em torno do eixo traseiro, não do próprio centro: ônibus e caminhão fecham a curva por dentro
+      // com a traseira e abrem a frente, e só giram andando.
+      const ra = a.T.ra, kp = a.T.kp, fresh = !a.has;
+      if (fresh) { a.has = true; a.yaw = Math.atan2(p.tx * a.dir, p.tz * a.dir); a.rx = X - Math.sin(a.yaw) * ra; a.rz = Z - Math.cos(a.yaw) * ra; }
+      { const hx = X - a.rx, hz = Z - a.rz, hl = Math.hypot(hx, hz);
+        if (hl > 1e-4) { a.yaw = Math.atan2(hx, hz); a.rx = X - hx / hl * ra; a.rz = Z - hz / hl * ra; } }
+      // CARRETA: duas peças ligadas no pino de engate, que vai à frente do meio do conjunto, sobre o caminho (o rumo do
+      // caminho ali, a.ux/uz, é o do próprio movimento). O cavalo aponta para onde o pino anda; a carreta vem a reboque
+      // do pino pelos eixos dela (TRAIL m atrás), fechando a curva por dentro e realinhando depois dela.
+      if (kp) {
+        if (fresh) {
+          a.ux = Math.sin(a.yaw); a.uz = Math.cos(a.yaw); a.tyaw = a.lyaw = a.yaw; a.kx = X + a.ux * kp; a.kz = Z + a.uz * kp;
+          a.qx = a.kx - a.ux * TRAC; a.qz = a.kz - a.uz * TRAC; a.bx = a.kx - a.ux * TRAIL; a.bz = a.kz - a.uz * TRAIL;
+        } else {
+          const dx = X - a.x, dz = Z - a.z, dl = Math.hypot(dx, dz);
+          if (dl > 1e-4) { const w = Math.min(1, dl * 2); a.ux += (dx / dl - a.ux) * w; a.uz += (dz / dl - a.uz) * w; const ul = Math.hypot(a.ux, a.uz) || 1; a.ux /= ul; a.uz /= ul; }
+          a.kx = X + a.ux * kp; a.kz = Z + a.uz * kp;
+          let hx = a.kx - a.qx, hz = a.kz - a.qz, hl = Math.hypot(hx, hz);
+          if (hl > 1e-4) { a.tyaw = Math.atan2(hx, hz); a.qx = a.kx - hx / hl * TRAC; a.qz = a.kz - hz / hl * TRAC; }
+          hx = a.kx - a.bx; hz = a.kz - a.bz; hl = Math.hypot(hx, hz);
+          if (hl > 1e-4) { a.lyaw = Math.atan2(hx, hz); a.bx = a.kx - hx / hl * TRAIL; a.bz = a.kz - hz / hl * TRAIL; }
+        }
+      }
       a.x = X; a.z = Z; a.y = Y; a.g += (G - a.g) * Math.min(1, dt * 4);
 
       // ---- saída de cena (longe da área viva, ou sobrando para a hora) e entrada/saída suaves
@@ -888,23 +955,28 @@ class Vehicles {
         if (d2 < LOD_NEAR * LOD_NEAR) { D[nAll++] = D[nNear]; D[nNear++] = a; } else D[nAll++] = a;
       }
       for (let i = 0; i < nAll; i++) {
-        const a = D[i], k = o + i, m = k * 16, sy = Math.sin(a.yaw), cy = Math.cos(a.yaw);
-        C[k * 3] = a.col[0]; C[k * 3 + 1] = a.col[1]; C[k * 3 + 2] = a.col[2];
+        const a = D[i], k = o + i, m = k * 16;
+        // cada peça da carreta sai com origem no pino de engate e a direção dela (a carreta, sem a cor da cabine)
+        let yw = a.yaw, px = a.x, py = a.y, pz = a.z;
+        if (T.kp) { yw = T.part ? a.lyaw : a.tyaw; px = a.kx; pz = a.kz; py += a.g * T.kp; }
+        const sy = Math.sin(yw), cy = Math.cos(yw);
+        if (T.part) C[k * 3] = C[k * 3 + 1] = C[k * 3 + 2] = 1; else { C[k * 3] = a.col[0]; C[k * 3 + 1] = a.col[1]; C[k * 3 + 2] = a.col[2]; }
         let fx = sy, fy = a.g, fz = cy; const fl = Math.hypot(fx, fy, fz); fx /= fl; fy /= fl; fz /= fl;
         const hl = Math.hypot(fx, fz) || 1, xx = fz / hl, xz = -fx / hl;
         const yx = fy * xz, yy = fz * xx - fx * xz, yz = -fy * xx, s = a.sc * (2 - a.sc);
         M[m] = xx * s; M[m + 1] = 0; M[m + 2] = xz * s; M[m + 3] = 0;
         M[m + 4] = yx * s; M[m + 5] = yy * s; M[m + 6] = yz * s; M[m + 7] = 0;
         M[m + 8] = fx * s; M[m + 9] = fy * s; M[m + 10] = fz * s; M[m + 11] = 0;
-        M[m + 12] = a.x; M[m + 13] = a.y; M[m + 14] = a.z; M[m + 15] = 1;
+        M[m + 12] = px; M[m + 13] = py; M[m + 14] = pz; M[m + 15] = 1;
         V[k * 3] = fx * a.v; V[k * 3 + 1] = fy * a.v; V[k * 3 + 2] = fz * a.v;   // velocidade: a página adianta a posição entre um quadro e outro
         if (i >= nNear) continue;
         SV[si * 3] = fx * a.v; SV[si * 3 + 1] = fy * a.v; SV[si * 3 + 2] = fz * a.v;
-        const q = si++ * 16, sw = T.W * 1.75 * s, sl = T.L * 1.22 * s;
+        if (si >= MAXV) continue;
+        const q = si++ * 16, sw = T.W * 1.75 * s, sl = (T.sl || T.L) * 1.22 * s, so = T.so || 0;
         SH[q] = xx * sw; SH[q + 1] = 0; SH[q + 2] = xz * sw; SH[q + 3] = 0;
         SH[q + 4] = yx; SH[q + 5] = yy; SH[q + 6] = yz; SH[q + 7] = 0;
         SH[q + 8] = fx * sl; SH[q + 9] = fy * sl; SH[q + 10] = fz * sl; SH[q + 11] = 0;
-        SH[q + 12] = a.x; SH[q + 13] = a.y + 0.05; SH[q + 14] = a.z; SH[q + 15] = 1;
+        SH[q + 12] = px + fx * so; SH[q + 13] = py + fy * so + 0.05; SH[q + 14] = pz + fz * so; SH[q + 15] = 1;
       }
       D.length = 0; this.nDraw += nAll; this.nNear += nNear; o += nAll;
       cnt[ti * 2] = nAll; cnt[ti * 2 + 1] = nNear;

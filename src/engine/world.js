@@ -55,7 +55,7 @@ export class World {
     this.matStruct = new THREE.MeshLambertMaterial({ vertexColors: true });
     // camada "Mapa das vias" (depuração): eixos do dado de origem, sempre por cima do 3D
     this.matDbg = new THREE.MeshBasicMaterial({ vertexColors: true, depthTest: false, depthWrite: false, fog: false, toneMapped: false, side: THREE.DoubleSide, transparent: true, opacity: 0.9 });
-    this.opts = { realRoads: false, riverBeds: false, estHeights: false, overture: false, satVeg: false, satGround: false, roadMap: false, roadSkip: '', life: false, lifeZ: 16,
+    this.opts = { realRoads: false, riverBeds: false, estHeights: false, overture: false, satVeg: false, satGround: false, airports: false, roadMap: false, roadSkip: '', life: false, lifeZ: 16, parking: false,
       disk: typeof location === 'undefined' || !new URLSearchParams(location.search).has('nodisk') }; // blocos montados em disco (?nodisk desliga)
     // manta das copas (vegetação pela foto de satélite): facetada, cor por vértice
     this.matCanopy = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
@@ -87,12 +87,13 @@ export class World {
       if (old.life) for (const c of this.chunks.values()) if (c.z >= Math.min(old.lifeZ, v) && c.z < Math.max(old.lifeZ, v)) c.stale = true;
       return;
     }
-    for (const c of this.chunks.values()) if (k === 'riverBeds' || k === 'estHeights' || k === 'overture' || k === 'satVeg' || k === 'satGround' || k === 'roadSkip' || c.z === MAX_Z || (k === 'life' && c.z >= this.opts.lifeZ)) c.stale = true; // leito dos rios muda o relevo, e a altura estimada os prédios, de todos os níveis
+    for (const c of this.chunks.values()) if (k === 'riverBeds' || k === 'estHeights' || k === 'overture' || k === 'satVeg' || k === 'satGround' || k === 'airports' || k === 'roadSkip' || c.z === MAX_Z || (k === 'life' && c.z >= this.opts.lifeZ)) c.stale = true; // leito dos rios muda o relevo, e a altura estimada os prédios, de todos os níveis
   }
   /** opções que valem para o bloco z (a rede do trânsito só até o zoom mínimo dela): o que vai para o worker e para a chave do disco */
   optsFor(z) {
     const { lifeZ, ...o } = this.opts;
     if (o.life && z < lifeZ) o.life = false;
+    if (z < MAX_Z) o.parking = false; // carros estacionados só no bloco detalhado
     return o;
   }
 
@@ -300,6 +301,7 @@ export class World {
     g.add(ground);
     c.N = msg.N; c.S = msg.S; c.heights = msg.ground.pos;
     c.net = msg.net || null; // camada "Vida" (life/life.js)
+    c.parked = msg.parked || null; // camada "Carros estacionados" (life/parked.js)
     c.ground = ground;
     if (msg.roads) {
       const r = new THREE.Mesh(geo(msg.roads), this.matRoad);

@@ -11,36 +11,50 @@
 <body>
   <div id="map"></div>
 
-  <div id="pick-banner" class="hidden">
-    <div id="pick-mode">
-      <button type="button" data-mode="point" class="on">📍 Explorar um ponto</button>
-      <button type="button" data-mode="trip">🧭 Viagem</button>
-    </div>
-    <strong id="pick-title">📍 Clique num ponto do mapa para montar a cidade em volta</strong>
-    <span>Arraste para mover · roda do mouse para zoom · <kbd>Esc</kbd> volta</span>
-  </div>
-
-  <!-- Viagem: origem e destino no mapa -->
+  <!-- Barra lateral do mapa: pesquisa de lugares e, em "Rotas", partida e destino -->
   <div id="trip-panel" class="hidden">
-    <h2>🧭 Viagem</h2>
-    <div class="trip-row"><i class="trip-dot a">A</i><span id="trip-a" class="empty">Clique no mapa: origem</span></div>
-    <div class="trip-row"><i class="trip-dot b">B</i><span id="trip-b" class="empty">Depois, o destino</span></div>
-    <div id="trip-info"></div>
-    <label class="trip-veh">Veículo
-      <select id="trip-veh">
-        <option value="sedan">Carro</option>
-        <option value="suv">SUV</option>
-        <option value="moto">Moto</option>
-        <option value="bus">Ônibus</option>
-        <option value="truck">Caminhão</option>
-      </select>
-    </label>
-    <div class="trip-actions">
-      <button type="button" id="trip-go" disabled>▶ Iniciar viagem</button>
-      <button type="button" id="trip-swap" class="ghost" title="Inverter origem e destino">⇅</button>
-      <button type="button" id="trip-clear" class="ghost">Limpar</button>
+    <div id="gm-bar" class="only-search">
+      <span id="gm-ico">🔍</span>
+      <input id="gm-in" type="text" placeholder="Pesquisar no mapa" autocomplete="off" spellcheck="false" />
+      <button type="button" id="gm-x" class="hidden" title="Limpar">✕</button>
+      <button type="button" id="gm-dir" title="Rotas">↱</button>
     </div>
-    <small>Arraste os marcadores para ajustar. Caminho calculado pelo OSRM (dados do OpenStreetMap).</small>
+    <div id="trip-modes" class="only-dir">
+      <button type="button" id="trip-back" title="Voltar à pesquisa">←</button>
+      <button type="button" data-vt="sedan" class="on" title="Carro">🚗<span>Carro</span></button>
+      <button type="button" data-vt="suv" title="SUV">🚙<span>SUV</span></button>
+      <button type="button" data-vt="moto" title="Moto">🏍️<span>Moto</span></button>
+      <button type="button" data-vt="bus" title="Ônibus">🚌<span>Ônibus</span></button>
+      <button type="button" data-vt="truck" title="Caminhão">🚚<span>Caminhão</span></button>
+    </div>
+    <div id="trip-fields" class="only-dir">
+      <div class="trip-icons"><i class="ic-a"></i><i class="ic-dots"></i><i class="ic-b"></i></div>
+      <div class="trip-inputs">
+        <div class="trip-field"><input id="trip-in-a" type="text" placeholder="Escolha o ponto de partida ou clique no mapa" autocomplete="off" spellcheck="false" /><button type="button" class="trip-x" title="Limpar">✕</button></div>
+        <div class="trip-field"><input id="trip-in-b" type="text" placeholder="Escolha o destino ou clique no mapa" autocomplete="off" spellcheck="false" /><button type="button" class="trip-x" title="Limpar">✕</button></div>
+      </div>
+      <button type="button" id="trip-swap" title="Inverter ponto de partida e destino">⇅</button>
+    </div>
+    <div id="trip-sug" class="hidden"></div>
+    <div id="gm-card" class="only-search hidden">
+      <b id="gm-name"></b>
+      <span id="gm-sub"></span>
+      <div id="gm-acts">
+        <button type="button" id="gm-route">↱ Rotas</button>
+        <button type="button" id="gm-open">🏙️ Explorar em 3D</button>
+      </div>
+    </div>
+    <button type="button" id="gm-last" class="only-search hidden"></button>
+    <div id="trip-routes" class="only-dir"></div>
+    <div id="trip-foot" class="only-dir">
+      <button type="button" id="trip-go" disabled>▶ Iniciar</button>
+      <button type="button" id="trip-clear">Limpar</button>
+    </div>
+    <small class="only-dir">Arraste os pinos para ajustar · clique numa rota cinza para escolhê-la. Rotas: OSRM · endereços: Photon (dados do OpenStreetMap).</small>
+  </div>
+  <div id="trip-ctx" class="hidden">
+    <button type="button" data-w="a">Rotas a partir daqui</button>
+    <button type="button" data-w="b">Rotas até aqui</button>
   </div>
 
   <!-- Barra do visualizador -->
@@ -57,45 +71,13 @@
     <button id="traffic-btn" type="button" title="Painel de controle do trânsito: volume, frota, motoristas, semáforos">🚦 Trânsito (T)</button>
     <button id="cache-btn" type="button" title="O que está guardado em disco neste navegador: ver, exportar, importar, limpar">💾 Cache</button>
     <button id="copy-pos" type="button" title="Copia um link que reabre esta mesma vista (posição, altura e direção da câmera)">📍 Coordenadas</button>
-    <button id="menu-btn" type="button">☰ Menu</button>
+    <button id="menu-btn" type="button" title="Volta ao mapa: pesquisar outro lugar ou planejar uma rota">🗺️ Mapa (Esc)</button>
   </div>
   <!-- Painel de camadas (preenchido por src/layers/manager.js) -->
   <div id="layers-panel" class="side-panel hidden"></div>
   <!-- Painel de controle do trânsito (preenchido por src/life/traffic-panel.js) -->
   <div id="traffic-panel" class="side-panel hidden"></div>
   <div id="loading-more" class="hidden"><span id="loading-more-text"></span></div>
-
-  <!-- Menu -->
-  <div id="menu" class="overlay">
-    <div class="panel">
-      <h1>🏙️ MapsGame</h1>
-      <p class="sub">Escolha uma cidade, clique num ponto e explore o cenário 3D montado com dados do OpenStreetMap.</p>
-      <button type="button" id="trip-btn">🧭 Planejar viagem — origem e destino no mapa</button>
-      <form id="search-form">
-        <input id="search-input" type="text" placeholder="Buscar qualquer cidade ou lugar..." autocomplete="off" />
-        <button type="submit">Buscar</button>
-      </form>
-      <div id="search-results"></div>
-      <div id="city-list"></div>
-      <details class="help">
-        <summary>Controles</summary>
-        <table>
-          <tr><td colspan="2"><strong>Voando</strong></td></tr>
-          <tr><td>Botão direito + arrastar</td><td>Girar e inclinar a câmera</td></tr>
-          <tr><td>Botão do meio + arrastar</td><td>Arrastar o cenário</td></tr>
-          <tr><td>Roda do mouse</td><td>Zoom em direção ao cursor</td></tr>
-          <tr><td><kbd>W</kbd> <kbd>A</kbd> <kbd>S</kbd> <kbd>D</kbd> / setas</td><td>Mover</td></tr>
-          <tr><td><kbd>E</kbd> / <kbd>Q</kbd></td><td>Subir / descer</td></tr>
-          <tr><td><kbd>Shift</kbd></td><td>Mais rápido</td></tr>
-          <tr><td colspan="2"><strong>Geral</strong></td></tr>
-          <tr><td><kbd>L</kbd></td><td>Camadas de melhoria</td></tr>
-          <tr><td><kbd>T</kbd></td><td>Controle de trânsito</td></tr>
-          <tr><td><kbd>Esc</kbd></td><td>Menu</td></tr>
-        </table>
-      </details>
-      <button id="resume-btn" class="hidden">Continuar</button>
-    </div>
-  </div>
 
   <div id="message" class="overlay hidden">
     <div class="panel center">
