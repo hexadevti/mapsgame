@@ -12,8 +12,35 @@
   <div id="map"></div>
 
   <div id="pick-banner" class="hidden">
-    <strong>📍 Clique num ponto do mapa para montar a cidade em volta</strong>
+    <div id="pick-mode">
+      <button type="button" data-mode="point" class="on">📍 Explorar um ponto</button>
+      <button type="button" data-mode="trip">🧭 Viagem</button>
+    </div>
+    <strong id="pick-title">📍 Clique num ponto do mapa para montar a cidade em volta</strong>
     <span>Arraste para mover · roda do mouse para zoom · <kbd>Esc</kbd> volta</span>
+  </div>
+
+  <!-- Viagem: origem e destino no mapa -->
+  <div id="trip-panel" class="hidden">
+    <h2>🧭 Viagem</h2>
+    <div class="trip-row"><i class="trip-dot a">A</i><span id="trip-a" class="empty">Clique no mapa: origem</span></div>
+    <div class="trip-row"><i class="trip-dot b">B</i><span id="trip-b" class="empty">Depois, o destino</span></div>
+    <div id="trip-info"></div>
+    <label class="trip-veh">Veículo
+      <select id="trip-veh">
+        <option value="sedan">Carro</option>
+        <option value="suv">SUV</option>
+        <option value="moto">Moto</option>
+        <option value="bus">Ônibus</option>
+        <option value="truck">Caminhão</option>
+      </select>
+    </label>
+    <div class="trip-actions">
+      <button type="button" id="trip-go" disabled>▶ Iniciar viagem</button>
+      <button type="button" id="trip-swap" class="ghost" title="Inverter origem e destino">⇅</button>
+      <button type="button" id="trip-clear" class="ghost">Limpar</button>
+    </div>
+    <small>Arraste os marcadores para ajustar. Caminho calculado pelo OSRM (dados do OpenStreetMap).</small>
   </div>
 
   <!-- Barra do visualizador -->
@@ -43,6 +70,7 @@
     <div class="panel">
       <h1>🏙️ MapsGame</h1>
       <p class="sub">Escolha uma cidade, clique num ponto e explore o cenário 3D montado com dados do OpenStreetMap.</p>
+      <button type="button" id="trip-btn">🧭 Planejar viagem — origem e destino no mapa</button>
       <form id="search-form">
         <input id="search-input" type="text" placeholder="Buscar qualquer cidade ou lugar..." autocomplete="off" />
         <button type="submit">Buscar</button>

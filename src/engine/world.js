@@ -105,6 +105,10 @@ export class World {
     this.my0 = (1 - Math.log(Math.tan(lat * DEG) + 1 / Math.cos(lat * DEG)) / Math.PI) / 2;
     this.K = C * Math.cos(lat * DEG); // metros por unidade de Mercator na latitude da origem
   }
+  fromLngLat(lng, lat) {
+    const my = (1 - Math.log(Math.tan(lat * DEG) + 1 / Math.cos(lat * DEG)) / Math.PI) / 2;
+    return { x: ((lng + 180) / 360 - this.mx0) * this.K, z: (my - this.my0) * this.K };
+  }
   toLngLat(x, z) {
     const mx = x / this.K + this.mx0, my = z / this.K + this.my0;
     return { lng: mx * 360 - 180, lat: Math.atan(Math.sinh(Math.PI * (1 - 2 * my))) / DEG };

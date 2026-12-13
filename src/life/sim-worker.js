@@ -1,5 +1,6 @@
 // Web Worker da simulação do trânsito (life/sim.js). Conversa com life/life.js:
 //   página → worker: init {tp} · origin {lat, lng} · kinds {list} · chunks {add, remove} · tp {id, v} · respawn
+//                    trip {pts, vt, keep}  (viagem: linha do caminho [x, z, ...] no chão)
 //                    pick {o, d}  (depuração: raio do clique; sem raio = solta o veículo escolhido)
 //                    step {dt, ts, h, cam, focus, planes, night, bufs}   (bufs = vetores de um quadro já usado, de volta)
 //   worker → página: furn {ver, geo, heads, nCtl, count}  (sinalização refeita, antes do quadro que já a usa)
@@ -28,6 +29,7 @@ onmessage = ({ data: m }) => {
     case 'chunks': sim.setChunks(m.add, m.remove); break; // a sinalização é conferida a cada passo
     case 'tp': sim.setParam(m.id, m.v); break;
     case 'respawn': sim.respawn(); break;
+    case 'trip': sim.setTrip(m); break; // viagem: veículo novo no começo do caminho (ou caminho recalculado)
     case 'pick': sim.pick(m.o, m.d); break; // depuração: clique num veículo
     case 'step': {
       if (m.bufs) free.push(m.bufs);

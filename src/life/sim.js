@@ -29,6 +29,26 @@ const movX = (f1, t1, f2, t2) => f1 !== f2 && (t1 === t2 || segX(f1.inX, f1.inZ,
 // reserva da área do cruzamento: vale enquanto o veículo não tiver saído inteiro dela
 const boxLive = (b, now) => b.a.alive && now - b.t < 40 && (b.a.edge === b.from.edge || (b.a.edge === b.to.edge && b.a.s - b.a.L / 2 < b.to.sd + 1));
 
+// VIAGEM (origem → destino escolhidos no mapa). O caminho vem pronto de um roteador (page: life/trip.js), como uma
+// linha no chão [x, z, ...]. O veículo da viagem não sorteia saída nos cruzamentos: pega a que acompanha a linha.
+const mkTrip = (pts) => {
+  const n = pts.length >> 1, cum = new Float32Array(n);
+  for (let i = 1; i < n; i++) cum[i] = cum[i - 1] + Math.hypot(pts[i * 2] - pts[i * 2 - 2], pts[i * 2 + 1] - pts[i * 2 - 1]);
+  return { pts, cum, n, tot: cum[n - 1], i: 0, s: 0, off: 0, done: false, doneT: 0, replan: false };
+};
+// ponto da linha mais perto de (x, z), do segmento i0 até `win` m de linha adiante → TQ { d, s (m desde o começo), tx, tz, i }
+const TQ = { d: 0, s: 0, tx: 0, tz: 1, i: 0 };
+function tripNear(t, x, z, i0, win) {
+  const p = t.pts, lim = t.cum[i0] + win; let bd = Infinity;
+  for (let i = i0; i < t.n - 1 && t.cum[i] <= lim; i++) {
+    const ax = p[i * 2], az = p[i * 2 + 1], sx = p[i * 2 + 2] - ax, sz = p[i * 2 + 3] - az, l2 = sx * sx + sz * sz;
+    if (l2 < 1e-6) continue;
+    const u = Math.min(1, Math.max(0, ((x - ax) * sx + (z - az) * sz) / l2)), d = Math.hypot(ax + sx * u - x, az + sz * u - z);
+    if (d < bd) { bd = d; const l = Math.sqrt(l2); TQ.i = i; TQ.s = t.cum[i] + l * u; TQ.tx = sx / l; TQ.tz = sz / l; }
+  }
+  TQ.d = bd; return TQ;
+}
+
 class Vehicles {
   constructor(L) {
     this.L = L; this.list = []; this.busy = new Set(); this.fill = 2; this.uturnBlocked = 0; this.laneChanges = 0; this.corIn = 0; this.busStops = 0; this.kept = 0; this.spawnT = 0; this.pool = []; this.poolW = 0; this.target = 0; this.grid = new Map(); this.draw = []; this.nDraw = 0; this.nNear = 0;
@@ -52,25 +72,30 @@ class Vehicles {
   // camada): ele passa para o trecho novo que ficou no mesmo lugar, no sentido em que ia. Sem trecho ali (o bloco
   // ainda não voltou), fica parado onde está (a.lost) e tenta de novo a cada rede refeita.
   reseat(a) {
-    const hx = Math.sin(a.yaw), hz = Math.cos(a.yaw), bus = a.T.id === 'bus';
+    const hit = this.nearest(a.x, a.z, a.y, Math.sin(a.yaw), Math.cos(a.yaw), a.T.id === 'bus', 2);
+    if (!hit) return false;
+    const e = hit.e, bdir = hit.dir, bu = hit.u, di = bdir > 0 ? 0 : 1;
+    a.edge = e; a.dir = bdir; a.di = di; a.k = 0; a.s = Math.min(e.len - 0.1, Math.max(0.01, bdir > 0 ? bu : e.len - bu));
+    a.lane = Math.min(a.lane, e.nd - 1); a.laneOld = -1; a.ol = 0; a.cor = a.cor && e.nd >= 2; if (a.cor) a.cl = Math.min(a.cl, e.nd - 2);
+    e.q[di].push(a); a.qi = e.q[di].length - 1; a.lost = false;
+    return true;
+  }
+  /** trecho vivo mais perto de (x, z) em que dá para andar no rumo (hx, hz): { e, dir, u (m desde a ponta A) } ou null.
+   *  Vale até `extra` m além da beira da pista; `y` (cota) separa viaduto de rua embaixo — null: tanto faz. */
+  nearest(x, z, y, hx, hz, bus, extra) {
     let best = null, bd = Infinity, bu = 0, bdir = 1;
     for (const e of this.L.net.edges) {
       if (e.dead || e.cls > BUSWAY || (e.cls === BUSWAY && !bus)) continue;
       for (let k = 0; k < e.n - 1; k++) {
-        const sx = e.x[k + 1] - e.x[k], sz = e.z[k + 1] - e.z[k], t = Math.min(1, Math.max(0, ((a.x - e.x[k]) * sx + (a.z - e.z[k]) * sz) / (sx * sx + sz * sz || 1e-9)));
-        const d = Math.hypot(e.x[k] + sx * t - a.x, e.z[k] + sz * t - a.z);
-        if (d >= bd || d > e.w / 2 + 2 || Math.abs(e.y[k] + (e.y[k + 1] - e.y[k]) * t - a.y) > 3) continue;
+        const sx = e.x[k + 1] - e.x[k], sz = e.z[k + 1] - e.z[k], t = Math.min(1, Math.max(0, ((x - e.x[k]) * sx + (z - e.z[k]) * sz) / (sx * sx + sz * sz || 1e-9)));
+        const d = Math.hypot(e.x[k] + sx * t - x, e.z[k] + sz * t - z);
+        if (d >= bd || d > e.w / 2 + extra || (y != null && Math.abs(e.y[k] + (e.y[k + 1] - e.y[k]) * t - y) > 3)) continue;
         const dir = sx * hx + sz * hz >= 0 ? 1 : -1;
         if (e.ow && e.ow !== dir) continue;
         best = e; bd = d; bdir = dir; bu = e.cum[k] + (e.cum[k + 1] - e.cum[k]) * t;
       }
     }
-    if (!best) return false;
-    const e = best, di = bdir > 0 ? 0 : 1;
-    a.edge = e; a.dir = bdir; a.di = di; a.k = 0; a.s = Math.min(e.len - 0.1, Math.max(0.01, bdir > 0 ? bu : e.len - bu));
-    a.lane = Math.min(a.lane, e.nd - 1); a.laneOld = -1; a.ol = 0; a.cor = a.cor && e.nd >= 2; if (a.cor) a.cl = Math.min(a.cl, e.nd - 2);
-    e.q[di].push(a); a.qi = e.q[di].length - 1; a.lost = false;
-    return true;
+    return best ? { e: best, dir: bdir, u: bu } : null;
   }
   remove(a, deadEdge = false) {
     if (!deadEdge) this.unq(a);
@@ -132,13 +157,7 @@ class Vehicles {
     const di = dir > 0 ? 0 : 1, en = dir > 0 ? e.enb : e.ena;
     const lo = T.L / 2 + 1, hi = e.len - en.sl - T.L / 2 - 1.5;      // nunca nasce depois da linha de retenção
     if (hi < lo) return false;
-    const s = lo + rnd() * (hi - lo), heavy = T.id === 'bus' || T.id === 'truck' || T.id === 'semi';
-    const a = { T, edge: e, dir, di, s, k: 0, lane: 0, laneOld: -1, cor: false, cl: 0, corT: 0, moT: 0, mo: T.moto ? (rnd() < 0.5 ? -1 : 1) * (0.5 + 0.15 * rnd()) : 0, heavy, v: 0, alive: true, sc: 0, dying: false, hold: null,
-      route: [], rEnd: false, cv: null, sig: false, blk: 0, replan: false, stopped: false, wt: 0, slowT: 0, off: 0, ol: 0, yaw: 0, g: 0, x: 0, y: 0, z: 0, has: false,
-      bus: T.id === 'bus' ? 150 + rnd() * 350 : 0, dwell: 0, L: T.L, col: null, qi: 0, hx: 0, hz: 0, lcT: rnd() * 1.5, prev: [], pullT: 0, pullG: 0, byp: false };
-    a.fac = (0.84 + rnd() * 0.24) * T.vf;
-    a.lane = heavy ? e.nd - 1 : (rnd() * e.nd) | 0;
-    a.off = this.laneOff(e, a.lane, -1, a);
+    const s = lo + rnd() * (hi - lo), a = this.make(T, e, dir, s);
     for (const b of e.q[di]) if (Math.abs(b.s - s) < (a.L + b.L) / 2 + 7 && (this.conflict(a, b) || b.laneOld >= 0)) return false;
     const p = sample(e, dir > 0 ? s : e.len - s, a);
     if (this.fill <= 0) {
@@ -152,10 +171,24 @@ class Vehicles {
       a.hx = tx * cr - tz * sr; a.hz = tx * sr + tz * cr;
     }
     a.v = this.L.region.ms[e.cls] * a.fac * TP.speed * 0.6;
-    a.col = this.pickColor(T);
-    a.slot = T.list.length; T.list.push(a); a.gi = this.list.length; this.list.push(a);
-    e.q[di].push(a); this.busy.add(e);
+    this.enter(a);
     return true;
+  }
+  // veículo novo no metro s do trecho (e), sentido dir — ainda fora das listas (enter)
+  make(T, e, dir, s) {
+    const di = dir > 0 ? 0 : 1, heavy = T.id === 'bus' || T.id === 'truck' || T.id === 'semi';
+    const a = { T, edge: e, dir, di, s, k: 0, lane: 0, laneOld: -1, cor: false, cl: 0, corT: 0, moT: 0, mo: T.moto ? (rnd() < 0.5 ? -1 : 1) * (0.5 + 0.15 * rnd()) : 0, heavy, v: 0, alive: true, sc: 0, dying: false, hold: null,
+      route: [], rEnd: false, cv: null, sig: false, blk: 0, replan: false, stopped: false, wt: 0, slowT: 0, off: 0, ol: 0, yaw: 0, g: 0, x: 0, y: 0, z: 0, has: false,
+      bus: T.id === 'bus' ? 150 + rnd() * 350 : 0, dwell: 0, L: T.L, col: null, qi: 0, hx: 0, hz: 0, lcT: rnd() * 1.5, prev: [], pullT: 0, pullG: 0, byp: false };
+    a.fac = (0.84 + rnd() * 0.24) * T.vf;
+    a.lane = heavy ? e.nd - 1 : (rnd() * e.nd) | 0;
+    a.off = this.laneOff(e, a.lane, -1, a);
+    return a;
+  }
+  enter(a) {
+    a.col = this.pickColor(a.T);
+    a.slot = a.T.list.length; a.T.list.push(a); a.gi = this.list.length; this.list.push(a);
+    a.edge.q[a.di].push(a); this.busy.add(a.edge);
   }
 
   // próximo trecho depois de (e, dir) para quem está na faixa `lane`. Conversão só da faixa certa: para o lado
@@ -172,10 +205,12 @@ class Vehicles {
     // que atravessa o canteiro de uma avenida de pista dupla faz o retorno em duas conversões de 90°.
     const cm = Math.cos(TP.maxTurn * Math.PI / 180) - 1e-3;
     this.ref(a, ri, 0); const rx = RH.x, rz = RH.z;
+    const want = a.trip ? this.tripExit(a, e, dir) : null;
     for (const m of movements(e, dir, side, ms)) {
       const { en, cs, ts, inner } = m;
       const f = en.edge;
       if (f.cls === BUSWAY && !bus) continue;
+      if (a.trip) { const legal = m.need < 0 || lane === m.need; c.push({ en, w: en === want ? 1e9 : this.tripW(a, en), cs, ts, inner, legal, m }); anyLegal ||= legal; continue; }
       // MÃO ÚNICA QUE CHEGA NUMA VIA DE MÃO DUPLA: entra-se para qualquer um dos dois lados, sem condição — a via
       // de mão dupla tem um sentido para cada lado, então nenhuma das duas conversões é retorno nem conversão
       // proibida de avenida (as duas regras abaixo são para pista de sentido único: avenida de pista dupla, canteiro).
@@ -215,10 +250,106 @@ class Vehicles {
     }
     if (!c.length) { c = alt; anyLegal = c.some((x) => x.legal); }             // só há retorno: melhor voltar do que sumir no meio da rua
     if (!c.length) return null;
-    const p = pickW(strict && anyLegal ? c.filter((x) => x.legal) : c, (x) => x.w), f = p.en.edge;
+    const pool = strict && anyLegal ? c.filter((x) => x.legal) : c;
+    const p = a.trip ? pool.reduce((b, x) => (x.w > b.w ? x : b)) : pickW(pool, (x) => x.w), f = p.en.edge;
+    let ln = exitLane(e, p.m.need >= 0 ? p.m.need : lane, p.m, this.L.region.side);   // em frente: segue na faixa que está à sua frente
+    // VIAGEM: entra no trecho já na faixa da conversão seguinte (tl); se for seguindo em frente, a troca de faixa é
+    // feita ANTES, neste trecho (pre = a faixa daqui que dá de frente para aquela)
+    let pre = -1, tl = null;
+    if (want && p.en === want) {
+      const nl = this.tripLane(a, f, p.en.end === 0 ? 1 : -1);
+      if (nl >= 0) {
+        ln = Math.min(f.nd - 1, nl);
+        if (p.ts === 0 && p.m.need < 0) { tl = ln; for (let l = 0; l < e.nd; l++) if (exitLane(e, l, p.m, this.L.region.side) === ln) { pre = l; break; } }
+      }
+    }
     return { edge: f, dir: p.en.end === 0 ? 1 : -1, en: p.en, turn: Math.acos(Math.min(1, Math.max(-1, p.cs))), inner: p.ts !== 0 && p.inner, st: p.ts === 0,
-      lane: exitLane(e, p.m.need >= 0 ? p.m.need : lane, p.m, this.L.region.side),   // em frente: segue na faixa que está à sua frente
+      lane: ln, pre, tl,
       need: p.m.need, ra: p.m.ra, rb: p.m.rb, vc: p.m.vc, m: p.m };                                    // faixa em que tem de estar antes; transição da alça
+  }
+  // VIAGEM: a saída a tomar no fim de (e, dir). A linha do roteador não é a malha do jogo (ruas a mais, a menos, nós em
+  // outro lugar), então o caminho é PROCURADO na malha: o mais curto até um ponto da linha 400 m adiante (ou até o
+  // destino), encarecendo o que anda longe da linha. Vale para seguir a linha, para voltar a ela depois de um desvio e
+  // para sair no sentido errado. O caminho achado fica guardado e é consumido trecho a trecho.
+  tripExit(a, e, dir) {
+    const tp = a.tp;
+    if (tp) for (let k = tp.k; k < tp.list.length; k++) { const h = tp.list[k]; if (h.from === e && h.fdir === dir) { tp.k = k; return h.en; } }
+    const list = this.tripSearch(a, e, dir);
+    a.tp = list.length ? { list, k: 0 } : null;
+    return list.length ? list[0].en : null;
+  }
+  // quem viaja sabe a conversão seguinte: já entra no trecho (f, fd) pela faixa de que ela precisa (-1: tanto faz) —
+  // num trecho curto não haveria onde trocar, e a regra de faixa o mandaria para outra saída
+  tripLane(a, f, fd) {
+    const tp = a.tp; if (!tp) return -1;
+    if (tp.k + 1 >= tp.list.length) { const more = this.tripSearch(a, f, fd); for (const h of more) tp.list.push(h); }
+    const nx = tp.list[tp.k + 1];
+    if (!nx || nx.from !== f || nx.fdir !== fd) return -1;
+    for (const m of movements(f, fd, this.L.region.side, this.L.region.ms)) if (m.en === nx.en) return m.need;
+    return -1;
+  }
+  tripSearch(a, e0, dir0) {
+    const t = a.trip, side = this.L.region.side, ms = this.L.region.ms, bus = a.T.id === 'bus', i0 = Math.max(0, t.i - 1);
+    const n = t.n - 1, ex = t.pts[n * 2], ez = t.pts[n * 2 + 1];
+    let pd = 0;
+    // avanço na linha no fim do trecho; -1 se o fim não está sobre a linha (perto dela E no sentido dela: a outra pista da avenida não vale)
+    const prog = (e, dir) => {
+      const k = dir > 0 ? e.n - 1 : 0, k2 = dir > 0 ? e.n - 2 : 1, hx = e.x[k] - e.x[k2], hz = e.z[k] - e.z[k2], q = tripNear(t, e.x[k], e.z[k], i0, 3000);
+      pd = q.d; return q.d < 25 && hx * q.tx + hz * q.tz > 0.3 * Math.hypot(hx, hz) ? q.s : -1;
+    };
+    const atEnd = (e) => {
+      for (let k = 0; k < e.n - 1; k++) {
+        const sx = e.x[k + 1] - e.x[k], sz = e.z[k + 1] - e.z[k], u = Math.min(1, Math.max(0, ((ex - e.x[k]) * sx + (ez - e.z[k]) * sz) / (sx * sx + sz * sz || 1e-9)));
+        if (Math.hypot(e.x[k] + sx * u - ex, e.z[k] + sz * u - ez) < 20) return true;
+      }
+      return false;
+    };
+    const p0 = prog(e0, dir0), base = p0 >= 0 ? p0 : t.s, target = base + 400, toEnd = target >= t.tot - 15;
+    const start = { e: e0, dir: dir0, c: 0, prev: null, en: null }, open = [start], seen = new Map();
+    let goal = null, best = null, bs = -Infinity;
+    for (let pops = 0; open.length && pops < 900; pops++) {
+      let bi = 0; for (let i = 1; i < open.length; i++) if (open[i].c < open[bi].c) bi = i;
+      const u = open[bi]; open[bi] = open[open.length - 1]; open.pop();
+      const sc = seen.get(u.e); if (sc && sc[u.dir > 0 ? 0 : 1] < u.c) continue;
+      if (u !== start) {
+        const pr = prog(u.e, u.dir);
+        if (toEnd ? atEnd(u.e) || pr >= t.tot - 15 : pr >= target) { goal = u; break; }
+        const v = pr >= 0 ? pr - base : -1e4 - pd;               // sem chegar lá: o que mais avança na linha; fora dela, o mais perto
+        if (v > bs) { bs = v; best = u; }
+      }
+      if (u.c > 6000) break;
+      for (const m of movements(u.e, u.dir, side, ms)) {
+        const f = m.en.edge; if (f.cls === BUSWAY && !bus) continue;
+        const fd = m.en.end === 0 ? 1 : -1, k = (f.n - 1) >> 1, km = f.n > 2 ? k : 0;
+        const mx = f.n > 2 ? f.x[k] : (f.x[0] + f.x[1]) / 2, mz = f.n > 2 ? f.z[km] : (f.z[0] + f.z[1]) / 2;
+        const c = u.c + f.len * (1 + Math.min(150, tripNear(t, mx, mz, i0, 3000).d) / 40) + (m.ts !== 0 ? 15 : 0);
+        let g = seen.get(f); if (!g) seen.set(f, (g = [Infinity, Infinity]));
+        const gi = fd > 0 ? 0 : 1; if (c >= g[gi]) continue;
+        g[gi] = c; open.push({ e: f, dir: fd, c, prev: u, en: m.en });
+      }
+    }
+    const list = [];
+    for (let u = goal || best; u && u.prev; u = u.prev) list.push({ from: u.prev.e, fdir: u.prev.dir, en: u.en });
+    return list.reverse();
+  }
+  // sem caminho achado (a malha em volta ainda não chegou): quanto a saída (en) acompanha a linha — dois pontos dela
+  // (a 25 e a 90 m do nó) medidos contra a linha daqui para a frente: perto e no mesmo sentido é bom.
+  tripW(a, en) {
+    const t = a.trip, f = en.edge, fd = en.end === 0 ? 1 : -1, ag = { k: 0 }; let w = 0;
+    for (const d0 of [25, 90]) {
+      const d = Math.min(f.len, d0), p = sample(f, fd > 0 ? d : f.len - d, ag), q = tripNear(t, p.x, p.z, Math.max(0, t.i - 1), 3000);
+      w -= q.d + ((p.tx * q.tx + p.tz * q.tz) * fd > 0.2 ? 0 : 80);
+    }
+    return w;
+  }
+  // a cada passo: onde o veículo está na linha; chegando, para (e depois de um tempo volta a ser um veículo qualquer)
+  tripStep(a, dt) {
+    const t = a.trip, q = tripNear(t, a.x, a.z, Math.max(0, t.i - 1), 400);
+    t.i = q.i; t.s = q.s; t.off = q.d;
+    if (t.replan && !a.cv) { t.replan = false; a.tp = null; this.release(a); a.route.length = 0; a.rEnd = false; } // caminho novo (recalculado)
+    const n = t.n - 1; // chegou: no fim da linha, ou encostado no destino por outra rua (a do destino pode não existir no jogo)
+    if (!t.done && ((t.tot - t.s < 12 && t.off < 40) || (t.off > 12 && Math.hypot(a.x - t.pts[n * 2], a.z - t.pts[n * 2 + 1]) < 25))) t.done = true;
+    if (t.done && (t.doneT += dt) > 12) { a.trip = null; a.tp = null; a.route.length = 0; a.rEnd = false; }
   }
   // rumo com que o veículo chega ao fim do trecho `i` do caminho (-1: o atual; antes dele, os já percorridos) —
   // ou, se esse trecho e os anteriores são curtos (com `sum` metros já contados adiante), o da via de onde veio
@@ -279,7 +410,8 @@ class Vehicles {
         // já atravessou o nó colado e está PARADO no braço dele esperando a vez NESTE nó: é só mais um chegando aqui —
         // a vez se decide pela reserva deste nó (senão dois lado a lado ficam um esperando o outro para sempre)
         if (b.a.v < 0.3 && b.a.edge === b.to.edge && (b.to.end === 0 ? b.to.edge.nb : b.to.edge.na) === n) continue;
-        return 1;
+        if (this.boxPath(b, n, en, out)) return 1;
+        continue;
       }   // cruzamento composto: alguém atravessando o nó colado neste (se vai à minha frente, é só o veículo da frente)
       if (!ctl && !en.stop && b.from.stop && b.to === out) continue;            // tenho a preferência e ele entra na MINHA via: não paro (se estiver à frente, é só o veículo da frente)
       if (movX(en, out, b.from, b.to)) return 1;
@@ -313,6 +445,23 @@ class Vehicles {
     if (a.zipT === now) return 1;                                              // atrás de alguém no zíper: a vez é dele
     box.push({ a, from: en, to: out, t: now }); a.hold = n;
     return 0;
+  }
+
+  // CRUZAMENTO COMPOSTO: a reserva (b) é de quem atravessa um nó colado ao meu (n). Só me diz respeito se o CAMINHO
+  // dele dentro do cruzamento composto conflita com o meu movimento (en → out) — a mesma conta de um nó só (movX:
+  // os segmentos se cruzam, ou vão para o mesmo braço), feita em cada nó que ele ainda vai atravessar pelos trechos
+  // curtos. As duas pistas de uma avenida ligadas por travessas do canteiro são um cruzamento composto: quem segue
+  // reto numa pista não espera quem segue reto na outra — só quem toma a travessa e vem cruzar a pista dele.
+  boxPath(b, n, en, out) {
+    const c = b.a, r = c.route; let from = b.from, to = b.to, i = c.edge === b.to.edge ? 0 : 1;
+    for (let k = 0; k < 6; k++) {
+      if (movX(en, out, from, to)) return true;
+      const f = to.edge, m = to.end === 0 ? f.nb : f.na;                       // o nó aonde esse trecho o leva
+      if (m.box !== n.box || f.len - f.ena.sl - f.enb.sl >= 2) return false;   // saiu do cruzamento composto (ali ele cabe parado)
+      const h = r[i++]; if (!h || h.en.edge === f) return m === n;             // não se sabe para onde vai: se chega ao meu nó, espero
+      from = to.end === 0 ? f.enb : f.ena; to = h.en;
+    }
+    return false;
   }
 
   // curva dentro do cruzamento: da faixa em que está (no fim do trecho) até a faixa de destino (no começo do próximo)
@@ -360,19 +509,21 @@ class Vehicles {
     for (let i = this.list.length - 1; i >= 0; i--) {
       const a = this.list[i]; let e = a.edge;
       if (a.lost) continue; // o escolhido, sem rua debaixo dele: parado até a rede voltar (reseat)
+      if (a.trip && a.has) this.tripStep(a, dt);
       // TRÂNSITO PARADO HÁ TEMPO: o motorista muda de ideia. Se o cruzamento à frente tem outra saída, escolhe de
       // novo, fugindo da que não anda (e das que também têm fila); a troca de faixa para a nova saída vem depois,
       // pela regra normal. Sem alternativa (via sem saídas), continua na fila.
-      if (a.jam > TP.react && !a.cv && !a.dying && a.route.length && now >= (a.reT || 0)) {
+      if (a.jam > TP.react && !a.trip && !a.cv && !a.dying && a.route.length && now >= (a.reT || 0)) {
         a.reT = now + TP.react * (0.6 + 0.6 * rnd());
         const old = a.route[0], h = this.pick(a, e, a.dir, a.lane, e.len - a.s < 50, old.edge);
         if (h && h.edge !== old.edge) { this.release(a); a.route.length = 0; a.route.push(h); a.rEnd = false; a.replan = false; a.jam = 0; }
       }
       if (!a.rEnd && this.horizon(a)) this.plan(a);
       const nx = a.route[0], n = a.dir > 0 ? e.nb : e.na, en = a.dir > 0 ? e.enb : e.ena, rem = e.len - a.s, zr = Math.min(nx ? nx.ra : en.sd, e.len * 0.45);
-      if (nx && nx.st && nx.m.need < 0) nx.lane = exitLane(e, a.lane, nx.m, R.side);   // em frente: segue na faixa que está à sua frente
+      if (nx && nx.st && nx.m.need < 0 && nx.tl == null) nx.lane = exitLane(e, a.lane, nx.m, R.side);   // em frente: segue na faixa que está à sua frente
       let vmax = R.ms[e.cls] * a.fac * TP.speed;
       if (e.ramp) vmax = Math.min(vmax, 12.5);
+      if (a.trip) { const t = a.trip; if (t.done) vmax = 0; else if (t.off < 40) vmax = Math.min(vmax, Math.sqrt(3 * Math.max(0, t.tot - t.s - 8)) + 1.5); } // viagem: freia para parar no destino
       if (a.vl < vmax) vmax = a.vl;                                         // curva do próprio eixo
       if (a.cv && a.cv.vc < vmax) vmax = a.cv.vc * TP.speed;                // dentro da curva do nó: a velocidade que o raio permite
       // ---- o que há à frente: veículo na mesma faixa (neste trecho ou nos próximos do caminho), retenção, sinal
@@ -473,8 +624,10 @@ class Vehicles {
             }
             if (!obst && n2.ve >= 3 && a.route[r + 1]) {
               // PARE adiante: só é motivo para esperar se esperar resolve. Se nem com a pista VAZIA eu caibo antes dele
-              // (veículo longo, trecho curto), vou parar lá de qualquer jeito, agora ou depois: sigo.
-              if (e2.stop === 1) { if (room + (s1 - s0 >= a.L + 1 ? s1 - s0 : 0) >= a.L + 1) obst = true; else break; }
+              // (veículo longo, trecho curto), vou parar lá de qualquer jeito, agora ou depois: sigo. "Caber" é a MESMA
+              // conta do lugar exigido lá embaixo (eu + o vão de fila): com outra folga aqui, um trecho entre as duas
+              // medidas segurava o veículo para sempre diante de uma pista vazia.
+              if (e2.stop === 1) { if (room + (s1 - s0 >= a.L + 1 ? s1 - s0 : 0) >= a.L + sp) obst = true; else break; }
               else if (n2.ctl && e2.ph >= 0 && sigState(n2.ctl, e2.ph, now) !== 0) obst = true;
             }
             if (end - s0 >= a.L + 1) room += end - s0;                                        // pedaço em que eu não caibo não é lugar
@@ -500,7 +653,8 @@ class Vehicles {
         // a reserva do cruzamento (feita de longe, no verde) não dispensa o sinal: fechou e ainda dá para parar, solta e para
         if (a.hold === n && n.ctl && en.ph >= 0 && dist > (a.v * a.v) / 7 && sigState(n.ctl, en.ph, now) !== 0) this.release(a);
         if (nx && dist > -1 && dist < 110 && a.hold !== n) {
-          const st = full && n.ve >= 3 ? 1 : this.mustStop(a, n, en, nx, dist, now);
+          // sem lugar do outro lado E sinal fechado: está parado no sinal (não conta como preso no trânsito)
+          const st = full && n.ve >= 3 ? (n.ctl && en.ph >= 0 && sigState(n.ctl, en.ph, now) === 2 ? 2 : 1) : this.mustStop(a, n, en, nx, dist, now);
           if (st) { why = st; if (dist + 1.2 < gap) { gap = dist + 1.2; vl = 0; a.blk = full ? 5 : 3 + st * 3; } }
         }
         if (en.fy && dist > -1 && dist < 110) {                                 // alça: dá a preferência antes de entrar na faixa da pista, trechos antes do nó
@@ -581,7 +735,7 @@ class Vehicles {
         // fila dos que viram como ele; só contorna (`byp`) uma fila que NÃO é dessa conversão, com distância de
         // sobra para voltar à faixa. Caminhão e ônibus ficam na faixa de fora.
         if (a.byp && rem < en.sl + 70) a.byp = false;
-        const need = nx ? nx.need : -1, want = need >= 0 ? (a.byp ? -1 : need) : a.heavy ? e.nd - 1 : -1;
+        const need = nx ? nx.need : -1, want = need >= 0 ? (a.byp ? -1 : need) : nx && nx.pre >= 0 ? nx.pre : a.heavy ? e.nd - 1 : -1;
         if (rem > en.sl + 10) {
           let nl = -1, disc = false;
           if (want >= 0 && want !== a.lane) nl = a.lane + Math.sign(want - a.lane);
@@ -1055,7 +1209,7 @@ export class Sim {
 
   /** cenário novo: outra cidade, outras regras */
   origin(lat, lng) {
-    this.region = regionOf(lat, lng); this.net = new Net((c) => tuneCtl(c, TP)); this.net.P = TP; this.furnC = null; this.sel = this.selSign = null; this.picks = [];
+    this.region = regionOf(lat, lng); this.net = new Net((c) => tuneCtl(c, TP)); this.net.P = TP; this.furnC = null; this.sel = this.selSign = null; this.picks = []; this.tripReq = null;
     this.veh?.dispose(); this.trains?.dispose(); this.veh = this.trains = null; this.furnKey = '';
     this.parts();
   }
@@ -1086,6 +1240,31 @@ export class Sim {
     if (['density', 'useHour', 'maxVeh', 'radius'].includes(id) && this.veh) this.veh.spawnT = 0; // refaz já a conta de quantos cabem
     if (id === 'maxTurn' && this.veh) for (const a of this.veh.list) if (!a.cv) { this.veh.release(a); a.route.length = 0; a.rEnd = false; } // vale já: todos escolhem o caminho de novo
   }
+  /** viagem: veículo novo (tipo m.vt) no começo da linha m.pts [x, z, ...], já escolhido; com m.keep, só troca a
+   *  linha do veículo que já está viajando (caminho recalculado) */
+  setTrip(m) {
+    if (m.keep) { const a = this.sel; if (a && a.alive && a.trip) { a.trip = mkTrip(m.pts); a.trip.replan = true; } return; }
+    this.tripReq = m.pts && m.pts.length >= 4 ? { pts: m.pts, vt: m.vt, t: 0 } : null;
+  }
+  // tenta pôr o veículo da viagem na rua: só quando a rede em volta da origem já chegou
+  tryTrip(dt) {
+    const m = this.tripReq, v = this.veh, t = mkTrip(m.pts), p = m.pts, T = v.T[m.vt] || v.T.sedan;
+    if (!(t.tot > 20)) { this.tripReq = null; return; }
+    m.t += dt;
+    let j = 1; while (j < t.n - 1 && t.cum[j] < 15) j++;
+    const hl = Math.hypot(p[j * 2] - p[0], p[j * 2 + 1] - p[1]) || 1, hx = (p[j * 2] - p[0]) / hl, hz = (p[j * 2 + 1] - p[1]) / hl;
+    const hit = v.nearest(p[0], p[1], null, hx, hz, T.id === 'bus', m.t > 8 ? 250 : 30); // a rua da origem pode não existir no jogo: depois de um tempo vale a mais próxima
+    if (!hit) return;
+    const e = hit.e, dir = hit.dir, di = dir > 0 ? 0 : 1, en = dir > 0 ? e.enb : e.ena, lo = T.L / 2 + 1, hi = Math.max(lo, e.len - en.sl - T.L / 2 - 1.5);
+    const s = Math.min(e.len - 0.1, Math.min(hi, Math.max(lo, dir > 0 ? hit.u : e.len - hit.u)));
+    const a = v.make(T, e, dir, s);
+    for (let i = e.q[di].length - 1; i >= 0; i--) { const b = e.q[di][i]; if (Math.abs(b.s - s) < (a.L + b.L) / 2 + 7) v.remove(b); } // abre a vaga
+    a.hx = hx; a.hz = hz; a.fac = T.vf; a.trip = t;
+    const w = v.tripExit(a, e, dir);                                              // já sai na faixa da primeira conversão
+    if (w) for (const mv of movements(e, dir, v.L.region.side, v.L.region.ms)) if (mv.en === w && mv.need >= 0) { a.lane = Math.min(e.nd - 1, mv.need); a.off = v.laneOff(e, a.lane, -1, a); }
+    v.enter(a);
+    this.sel = v.sel = a; this.selSign = null; this.tripReq = null;
+  }
   respawn() {
     const v = this.veh;
     if (v) { for (let i = v.list.length - 1; i >= 0; i--) v.remove(v.list[i]); v.fill = 2; v.spawnT = 0; }
@@ -1113,6 +1292,7 @@ export class Sim {
     // ritmo da simulação: parada, os veículos ficam onde estão (mas continuam desenhados); acelerada, anda em
     // passos de no máximo 0,1 s para as regras de distância continuarem valendo
     const sdt = dt * TP.timeScale, steps = Math.max(1, Math.ceil(sdt / 0.1)), st = Math.max(1e-5, sdt / steps);
+    if (this.tripReq && this.veh) this.tryTrip(dt);
     for (let i = 0; i < steps; i++) {
       this.t += st;
       this.veh?.update(st, h, fr, cam, focus, night);
@@ -1167,7 +1347,8 @@ export class Sim {
     pts.push(a.x, a.y, a.z); const nPast = pts.length / 3; pts.push(a.x, a.y, a.z);
     seg(a.edge, a.dir, a.off, a.s, Infinity);
     for (const h of a.route) seg(h.edge, h.dir, laneOffset(h.edge, h.lane, false, a.mo, side), 0, Infinity);
-    return { pts: new Float32Array(pts), nPast, info: { kind: KIND[a.T.id], kmh: a.v * 3.6, blk: a.blk | 0, wt: a.wt || 0, ahead: a.route.length, end: !!a.rEnd, pose: [a.x, a.y, a.z, a.yaw, a.g || 0, a.v, a.L] } };
+    return { pts: new Float32Array(pts), nPast, info: { kind: KIND[a.T.id], kmh: a.v * 3.6, blk: a.blk | 0, wt: a.wt || 0, ahead: a.route.length, end: !!a.rEnd, pose: [a.x, a.y, a.z, a.yaw, a.g || 0, a.v, a.L],
+      trip: a.trip ? { rem: a.trip.tot - a.trip.s, tot: a.trip.tot, s: a.trip.s, off: a.trip.off, done: a.trip.done } : null } };
   }
   // estado de cada semáforo (vermelho/amarelo/verde dos dois tempos) para acender as luzes
   sigCodes() {

@@ -11,7 +11,8 @@ import { toneLayer, vignetteLayer, flareLayer } from './layers/camera-fx.js';
 import { LayerManager } from './layers/manager.js';
 import { roadsLayer, roadMapLayer, trafficDebugLayer, roadTypeLayers, riverBedLayer, vegLayer, satGroundLayer } from './layers/roads.js';
 import { heightsLayer, overtureLayer } from './layers/buildings.js';
-import { lifeLayers, trafficSelectedPose, trafficDebugHide, trafficFollow } from './life/life.js';
+import { lifeLayers, trafficSelectedPose, trafficSelected, trafficDebugHide, trafficFollow, startTrip, cancelTrip } from './life/life.js';
+import { fetchRoute } from './life/trip.js';
 import { initTrafficPanel } from './life/traffic-panel.js';
 
 const $ = (id) => document.getElementById(id);
@@ -423,7 +424,7 @@ window.addEventListener('keydown', (e) => {
 // ---------------------------------------------------------------- câmera presa a um veículo
 // Clique num veículo e: F segue (câmera atrás, em órbita: botão direito gira, roda aproxima), C vai para dentro
 // dele (botão direito olha em volta). A mesma tecla, Esc, uma tecla de movimento ou perder o veículo solta.
-let vcam = null, vehHintKey = '';
+let vcam = null, vehHintKey = '', tripAuto = false;
 const vehHint = $('veh-hint');
 const VEH_EYE = { cars: [1.22, 0.04], motos: [1.45, -0.1], bus: [2.25, 0.38], trucks: [2.45, 0.34] }; // altura do olho e avanço (× comprimento)
 function stopVcam(back) { if (!vcam) return; if (back) { const b = vcam.back; cam.pos.copy(b.pos); cam.heading = b.h; cam.pitch = b.p; } vcam = null; camVel.set(0, 0, 0); camZoom.set(0, 0, 0); cam.pitch = Math.max(CAM_MIN_PITCH, Math.min(CAM_MAX_PITCH, cam.pitch)); }
@@ -452,14 +453,19 @@ function updateVcam(dt) {
   cam.heading = v.lh = heading; cam.pitch = v.lp = pitch;
   return true;
 }
+const fmtDist = (m) => (m >= 1000 ? (m / 1000).toFixed(1).replace('.', ',') + ' km' : Math.max(0, Math.round(m / 10) * 10) + ' m');
 function updateVehHint() {
-  const key = state !== 'exploring' || !trafficSelectedPose() ? '' : vcam ? vcam.mode : 'sel';
+  const on = state === 'exploring' && !!trafficSelectedPose(), tr = on ? trafficSelected()?.trip : null;
+  // viagem começando: assim que o veículo dela aparece, a câmera passa a segui-lo (modo F)
+  if (tripAuto && tr) { if (vcam?.mode !== 'follow') toggleVcam('follow'); if (vcam) tripAuto = false; }
+  const tripTxt = !tr ? '' : tr.done ? '🏁 Você chegou ao destino' : `🧭 Faltam ${fmtDist(tr.rem)} de ${fmtDist(tr.tot)}`;
+  const mode = !on ? '' : vcam ? vcam.mode : 'sel', key = mode && mode + '|' + tripTxt;
   trafficFollow(!!vcam); trafficDebugHide(!!vcam); // seguindo ou de dentro do veículo, sem os desenhos de depuração na frente
   if (key === vehHintKey) return;
   vehHintKey = key; vehHint.classList.toggle('hidden', !key);
-  vehHint.innerHTML = key === 'follow' ? 'Seguindo o veículo · <kbd>F</kbd> soltar · <kbd>C</kbd> câmera do veículo · <kbd>Esc</kbd> voltar · Botão direito: girar · Roda: distância'
-    : key === 'ride' ? 'Câmera do veículo · <kbd>C</kbd> soltar · <kbd>F</kbd> seguir · <kbd>Esc</kbd> voltar · Botão direito: olhar em volta'
-    : key ? 'Veículo selecionado · <kbd>F</kbd> seguir · <kbd>C</kbd> câmera do veículo' : '';
+  vehHint.innerHTML = (tripTxt ? `<b>${tripTxt}</b> · ` : '') + (mode === 'follow' ? 'Seguindo o veículo · <kbd>F</kbd> soltar · <kbd>C</kbd> câmera do veículo · <kbd>Esc</kbd> voltar · Botão direito: girar · Roda: distância'
+    : mode === 'ride' ? 'Câmera do veículo · <kbd>C</kbd> soltar · <kbd>F</kbd> seguir · <kbd>Esc</kbd> voltar · Botão direito: olhar em volta'
+    : mode ? 'Veículo selecionado · <kbd>F</kbd> seguir · <kbd>C</kbd> câmera do veículo' : '');
 }
 
 // ---------------------------------------------------------------- laço
@@ -545,7 +551,7 @@ function finishLoading() {
 }
 
 // ---------------------------------------------------------------- escolha do ponto
-function startPicking(place) {
+function startPicking(place, mode = null) {
   currentPlace = place;
   state = 'picking';
   hideMenu();
@@ -559,10 +565,12 @@ function startPicking(place) {
   document.body.classList.add('picking');
   $('pick-banner').classList.remove('hidden');
   $('viewer-ui').classList.add('hidden');
+  setPickMode(mode || pickMode);
 }
 function endPicking() {
   document.body.classList.remove('picking');
   $('pick-banner').classList.add('hidden');
+  $('trip-panel').classList.add('hidden');
 }
 let pointerDown = null;
 map.getCanvas().addEventListener('pointerdown', (e) => { pointerDown = [e.clientX, e.clientY]; });
@@ -573,8 +581,91 @@ map.getCanvas().addEventListener('pointerup', (e) => {
   if (moved > 6) return;
   const rect = map.getCanvas().getBoundingClientRect();
   const ll = map.unproject([e.clientX - rect.left, e.clientY - rect.top]);
-  openScene({ lng: ll.lng, lat: ll.lat });
+  if (pickMode === 'trip') tripClick({ lng: ll.lng, lat: ll.lat });
+  else { cancelTrip(); tripAuto = false; openScene({ lng: ll.lng, lat: ll.lat }); }
 });
+
+// ---------------------------------------------------------------- viagem (origem e destino no mapa)
+// No mapa de escolha, modo "Viagem": o 1º clique marca a origem (A), o 2º o destino (B); cliques seguintes trocam o
+// destino, e os marcadores podem ser arrastados. O caminho de carro é pedido a um roteador (life/trip.js) e desenhado.
+// "Iniciar viagem" monta o cenário na origem, põe o veículo no começo do caminho e a câmera passa a segui-lo (modo F).
+let pickMode = 'point';
+const trip = { a: null, b: null, ma: null, mb: null, route: null, seq: 0 };
+const TRIP_LAYER = { sedan: 'life-cars', suv: 'life-cars', moto: 'life-motos', bus: 'life-bus', truck: 'life-trucks' };
+function setPickMode(mode) {
+  pickMode = mode;
+  for (const b of $('pick-mode').children) b.classList.toggle('on', b.dataset.mode === mode);
+  $('pick-title').textContent = mode === 'trip' ? '🧭 Clique na origem e depois no destino da viagem' : '📍 Clique num ponto do mapa para montar a cidade em volta';
+  $('trip-panel').classList.toggle('hidden', mode !== 'trip' || state !== 'picking');
+}
+for (const b of $('pick-mode').children) b.addEventListener('click', (e) => { e.currentTarget.blur(); setPickMode(b.dataset.mode); });
+function tripLine(coords) {
+  const data = { type: 'Feature', geometry: { type: 'LineString', coordinates: coords || [] } };
+  const draw = () => {
+    const src = map.getSource('trip');
+    if (src) { src.setData(data); return; }
+    map.addSource('trip', { type: 'geojson', data });
+    map.addLayer({ id: 'trip-casing', type: 'line', source: 'trip', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': '#0b3fa8', 'line-width': 9, 'line-opacity': 0.9 } });
+    map.addLayer({ id: 'trip-line', type: 'line', source: 'trip', layout: { 'line-cap': 'round', 'line-join': 'round' }, paint: { 'line-color': '#4d8dff', 'line-width': 5.5 } });
+  };
+  if (map.isStyleLoaded()) draw(); else map.once('idle', draw);
+}
+function tripPoint(which, ll) {
+  const mk = 'm' + which;
+  trip[which] = ll;
+  if (!ll) { trip[mk]?.remove(); trip[mk] = null; }
+  else if (trip[mk]) trip[mk].setLngLat([ll.lng, ll.lat]);
+  else {
+    const el = Object.assign(document.createElement('i'), { className: 'trip-dot trip-marker ' + which, textContent: which.toUpperCase() });
+    el.addEventListener('pointerdown', (e) => e.stopPropagation()); // pegar o marcador não é clique no mapa
+    trip[mk] = new maplibregl.Marker({ element: el, draggable: true }).setLngLat([ll.lng, ll.lat]).addTo(map);
+    trip[mk].on('dragend', () => { const p = trip[mk].getLngLat(); trip[which] = { lng: p.lng, lat: p.lat }; tripLabel(which); tripRoute(); });
+  }
+  tripLabel(which);
+}
+function tripLabel(which) {
+  const ll = trip[which], el = $('trip-' + which);
+  el.classList.toggle('empty', !ll);
+  el.textContent = ll ? `${ll.lat.toFixed(5)}, ${ll.lng.toFixed(5)}` : which === 'a' ? 'Clique no mapa: origem' : trip.a ? 'Clique no mapa: destino' : 'Depois, o destino';
+}
+function tripClick(ll) {
+  tripPoint(trip.a ? 'b' : 'a', ll);
+  tripLabel('b');
+  tripRoute();
+}
+async function tripRoute() {
+  const seq = ++trip.seq, info = $('trip-info');
+  trip.route = null; $('trip-go').disabled = true; info.classList.remove('err');
+  if (!trip.a || !trip.b) { info.textContent = ''; tripLine(null); return; }
+  info.textContent = 'Calculando o caminho…';
+  try {
+    const r = await fetchRoute(trip.a, trip.b);
+    if (seq !== trip.seq) return;
+    if (r.dist < 60) throw new Error('origem e destino estão perto demais');
+    trip.route = r; tripLine(r.coords);
+    info.textContent = `${fmtDist(r.dist)} · cerca de ${Math.max(1, Math.round(r.dur / 60))} min`;
+    $('trip-go').disabled = false;
+    const bb = new maplibregl.LngLatBounds(); for (const c of r.coords) bb.extend(c);
+    map.fitBounds(bb, { padding: { top: 120, bottom: 60, left: 340, right: 60 }, maxZoom: 16.5, duration: 500 });
+  } catch (e) {
+    if (seq !== trip.seq) return;
+    tripLine(null); info.classList.add('err'); info.textContent = 'Sem caminho: ' + e.message;
+  }
+}
+function tripClear() { trip.seq++; trip.route = null; tripPoint('a', null); tripPoint('b', null); tripLine(null); $('trip-info').textContent = ''; $('trip-go').disabled = true; }
+$('trip-clear').addEventListener('click', tripClear);
+$('trip-swap').addEventListener('click', () => { const a = trip.a, b = trip.b; if (!a || !b) return; tripPoint('a', b); tripPoint('b', a); tripRoute(); });
+$('trip-go').addEventListener('click', () => {
+  const r = trip.route; if (!r) return;
+  const vt = $('trip-veh').value, o = r.coords[0];
+  layers.set('roads', true); layers.set(TRIP_LAYER[vt] || 'life-cars', true); // a viagem precisa das ruas e do tipo de veículo ligados
+  if (vcam) stopVcam();
+  currentPlace = { name: 'Viagem', lng: o[0], lat: o[1] };
+  tripAuto = true;
+  openScene({ lng: o[0], lat: o[1] });
+  startTrip(r.coords, vt);
+});
+$('trip-btn').addEventListener('click', () => startPicking(currentPlace || (sceneLL ? { name: '', ...sceneLL } : CITIES[0]), 'trip'));
 
 // ---------------------------------------------------------------- interface
 function showMenu() {

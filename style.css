@@ -135,3 +135,28 @@ body[data-cam="look"] #scene3d { cursor: move; }
 .tp-legend .tp-leg { display: flex; align-items: center; gap: 8px; padding: 2px 0; font-size: 12px; color: #c9d6ee; }
 .tp-legend .tp-sym { flex: none; display: inline-flex; gap: 2px; min-width: 20px; }
 .tp-legend .tp-sym svg { display: block; filter: drop-shadow(0 0 1px rgba(0, 0, 0, 0.8)); }
+
+/* viagem: origem e destino no mapa */
+#trip-btn { width: 100%; margin: 0 0 12px; background: #1f8a5b; }
+#trip-btn:hover { background: #27a56d; }
+#pick-mode { display: flex; gap: 6px; justify-content: center; margin-bottom: 4px; }
+#pick-mode button { padding: 5px 12px; font-size: 13px; background: rgba(255,255,255,.08); color: #c7d5f0; }
+#pick-mode button.on { background: #2f6fed; color: #fff; }
+#trip-panel { position: absolute; top: 16px; left: 16px; z-index: 6; width: 290px; background: rgba(14, 24, 44, 0.95); border: 1px solid rgba(140, 180, 255, 0.35); border-radius: 12px; padding: 14px; display: flex; flex-direction: column; gap: 9px; box-shadow: 0 8px 30px rgba(0,0,0,.45); color: #e8eefc; }
+#trip-panel h2 { margin: 0; font-size: 16px; }
+.trip-row { display: flex; align-items: center; gap: 9px; background: rgba(255,255,255,.07); border-radius: 8px; padding: 7px 9px; font-size: 13px; font-variant-numeric: tabular-nums; }
+.trip-row .empty { color: #8fa3c8; }
+.trip-dot { flex: none; width: 22px; height: 22px; border-radius: 50%; display: grid; place-items: center; font: 700 12px system-ui, sans-serif; color: #fff; border: 2px solid #fff; box-shadow: 0 1px 4px rgba(0,0,0,.5); }
+.trip-dot.a { background: #1f8a5b; }
+.trip-dot.b { background: #d9362b; }
+.trip-marker { cursor: grab; width: 26px; height: 26px; font-size: 13px; }
+#trip-info { font-size: 14px; min-height: 18px; color: #bfe0ff; }
+#trip-info.err { color: #ff9c8f; }
+.trip-veh { display: flex; align-items: center; justify-content: space-between; font-size: 13px; color: #9fb3d8; }
+.trip-veh select { padding: 5px 8px; border-radius: 6px; border: 1px solid rgba(140,180,255,.35); background: #16233f; color: #fff; font-size: 13px; }
+.trip-actions { display: flex; gap: 6px; }
+.trip-actions #trip-go { flex: 1; background: #1f8a5b; }
+.trip-actions #trip-go:hover { background: #27a56d; }
+.trip-actions #trip-go:disabled { background: #3a4660; color: #8a97b3; cursor: default; }
+.trip-actions .ghost { background: rgba(255,255,255,.1); padding: 10px 12px; }
+#trip-panel small { font-size: 11px; color: #7f92b6; line-height: 1.35; }

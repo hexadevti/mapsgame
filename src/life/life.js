@@ -13,6 +13,7 @@
 // muda é o painel de trânsito (life/traffic-panel.js).
 
 import * as THREE from 'three';
+import { fetchRoute } from './trip.js';
 import { MAXV, MAXC, TP_DEFS, tpDefaults, regionOf, VTYPES, RAILT, RAIL_KEYS, LAMP, GB as GB0 } from './common.js';
 
 const TP_STORE = 'mapsgame.traffic.v1';
@@ -458,6 +459,7 @@ function startWorker() {
     life.frame = m;
     life.furn?.apply(m.sig, m.furnVer, m.night);
     life.sel = m.sel || null;
+    tripWatch();
   };
   post({ type: 'init', tp: { ...TP } });
 }
@@ -501,6 +503,19 @@ function syncChunks(world, f) {
 // da rede e ficava sem saída.
 const AHEAD = 1500; // m de caminho adiantados
 function routeHot() {
+  const tr = life.trip, ti = life.sel?.info?.trip;
+  if (tr?.xz && ti) { // viagem: o caminho é conhecido até o destino — adianta por ele, seguindo ou não o veículo
+    const out = [], q = tr.xz, c = tr.cum, pp = life.sel.info.pose, n = c.length;
+    out.push({ x: pp[0], z: pp[2] });
+    let i = 1; while (i < n - 1 && c[i] < ti.s) i++;
+    for (let d = ti.s + 150; d <= ti.s + AHEAD; d += 150) {
+      while (i < n - 1 && c[i] < d) i++;
+      const u = c[i] > c[i - 1] ? Math.min(1, Math.max(0, (d - c[i - 1]) / (c[i] - c[i - 1]))) : 1;
+      out.push({ x: q[i * 2 - 2] + (q[i * 2] - q[i * 2 - 2]) * u, z: q[i * 2 - 1] + (q[i * 2 + 1] - q[i * 2 - 1]) * u });
+      if (d >= c[n - 1]) break;
+    }
+    return out;
+  }
   const s = life.follow ? life.sel : null, p = s?.info?.pose, out = [];
   if (!p) return out;
   let lx = p[0], lz = p[2], dx = Math.sin(p[3]), dz = Math.cos(p[3]), tot = 0;
@@ -539,7 +554,9 @@ function tick(kind, ctx, dt) {
     life.originKey = ok; life.region = regionOf(world.lat0, world.lng0); life.sent.clear(); life.furnMsg = null; life.stats = null; life.sel = null; life.syncT = 0; if (life.frame) { life.spare.push(life.frame.bufs); life.frame = null; }
     for (const p of ORDER) if (life[p]) { life[p].dispose(); life[p] = null; }
     post({ type: 'origin', lat: world.lat0, lng: world.lng0 });
+    if (life.trip?.sent) life.trip = null; // a viagem era do cenário anterior
   }
+  if (life.trip && !life.trip.sent) { const tr = life.trip; tr.sent = true; tripLine(tr, world); post({ type: 'trip', pts: tr.xz, vt: tr.vt }); }
   const scene = ctx.scene, on = (p) => life.parts.has(p);
   if (on('veh') && !life.veh) life.veh = new VehView(scene);
   if (on('furn') && !life.furn) { life.furn = new FurnView(scene, life.region); if (life.furnMsg) life.furn.load(life.furnMsg); }
@@ -604,6 +621,34 @@ export function respawnTraffic() { post({ type: 'respawn' }); }
 export function trafficDebugHide(on) { life.hideDbg = !!on; if (life.furn) life.furn.matDbg.visible = !on; }
 /** acompanhando o veículo escolhido (seguindo ou de dentro): o mapa carrega adiantado pelo caminho dele */
 export function trafficFollow(on) { life.follow = !!on; if (!on && life.ctx) life.ctx.world.hot = []; }
+// VIAGEM (origem → destino escolhidos no mapa; app.js). coords = [[lng, lat], ...] do roteador; vt = tipo do veículo.
+// O worker põe o veículo no começo do caminho, já escolhido, e ele o segue até o destino.
+export function startTrip(coords, vt) { life.trip = { coords, vt, sent: false, seen: false, xz: null, cum: null, offT: 0, reT: 0, busy: false }; }
+export function cancelTrip() { life.trip = null; }
+function tripLine(tr, world) {
+  const n = tr.coords.length, xz = new Float32Array(n * 2), cum = new Float32Array(n);
+  for (let i = 0; i < n; i++) {
+    const p = world.fromLngLat(tr.coords[i][0], tr.coords[i][1]); xz[i * 2] = p.x; xz[i * 2 + 1] = p.z;
+    if (i) cum[i] = cum[i - 1] + Math.hypot(p.x - xz[i * 2 - 2], p.z - xz[i * 2 - 1]);
+  }
+  tr.xz = xz; tr.cum = cum;
+}
+// a cada quadro do worker: a viagem acabou (chegou, ou o veículo se foi)? Está há tempo longe do caminho (a rua do
+// roteador não existe no jogo, ou está fechada nele)? Então pede um caminho novo de onde ele está até o destino.
+function tripWatch() {
+  const tr = life.trip; if (!tr || !tr.sent) return;
+  const info = life.sel?.info, ti = info?.trip, now = performance.now();
+  if (!ti) { if (tr.seen) life.trip = null; return; }
+  tr.seen = true;
+  if (ti.off < 80 || ti.done) { tr.offT = now; return; }
+  if (now - tr.offT < 20000 || now - tr.reT < 30000 || tr.busy || !life.ctx) return;
+  const world = life.ctx.world, a = world.toLngLat(info.pose[0], info.pose[2]), d = tr.coords[tr.coords.length - 1];
+  tr.busy = true; tr.reT = now;
+  fetchRoute(a, { lng: d[0], lat: d[1] }).then((r) => {
+    if (life.trip !== tr) return;
+    tr.coords = r.coords; tripLine(tr, world); post({ type: 'trip', pts: tr.xz, keep: true });
+  }).catch((e) => console.warn('[viagem] caminho novo:', e.message)).finally(() => { tr.busy = false; tr.offT = performance.now(); });
+}
 export function trafficSelected() { return life.sel?.info || null; }
 /** onde está agora o veículo escolhido, adiantado como o desenho dele: { x, y, z, yaw, g (rampa), v, L, kind } ou null */
 export function trafficSelectedPose() {
