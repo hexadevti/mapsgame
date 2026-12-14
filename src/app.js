@@ -9,13 +9,14 @@ import { atmo, makeSkyMaterial, skyLayer, fogLayer, cloudShadowLayer, reflectLay
 import { rainFx } from './layers/rain.js'; // chuva fora da lista de camadas por ora: só dia de sol
 import { toneLayer, vignetteLayer, flareLayer } from './layers/camera-fx.js';
 import { LayerManager } from './layers/manager.js';
-import { roadsLayer, roadMapLayer, trafficDebugLayer, roadTypeLayers, riverBedLayer, airportLayer, vegLayer, satGroundLayer } from './layers/roads.js';
+import { roadsLayer, roadMapLayer, trafficDebugLayer, roadTypeLayers, riverBedLayer, airportLayer, sidewalkLayer, vegLayer, satGroundLayer } from './layers/roads.js';
 import { heightsLayer, overtureLayer } from './layers/buildings.js';
 import { parkedLayer } from './life/parked.js';
 import { lightingLayer, powerLayer } from './layers/lighting.js';
 import { lifeLayers, trafficSelectedPose, trafficSelected, trafficDebugHide, trafficFollow, startTrip, cancelTrip } from './life/life.js';
 import { fetchRoutes, searchPlaces, reversePlace } from './life/trip.js';
 import { initTrafficPanel } from './life/traffic-panel.js';
+import { tag, initInspector } from './debug/inspect.js';
 
 const $ = (id) => document.getElementById(id);
 const DEG = Math.PI / 180;
@@ -95,6 +96,7 @@ const camera = new THREE.PerspectiveCamera(FOV, 1, 0.5, 30000);
 const sky = new THREE.Mesh(new THREE.SphereGeometry(1, 48, 24), makeSkyMaterial());
 sky.renderOrder = -1;
 sky.frustumCulled = false;
+tag(sky, 'sky');
 scene.add(sky);
 
 // luz: céu + sol (intensidades × π: o three r155+ divide o Lambert por π)
@@ -266,29 +268,52 @@ canvas.addEventListener('wheel', (e) => {
 
 const keys = new Set();
 const MOVE_KEYS = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE',
-  'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ShiftLeft', 'ShiftRight']);
+  'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ShiftLeft', 'ShiftRight', 'ControlLeft', 'ControlRight']);
 window.addEventListener('keydown', (e) => {
-  if (e.target instanceof HTMLInputElement || e.ctrlKey || e.metaKey || e.altKey) return;
+  if (e.target instanceof HTMLInputElement || e.metaKey || e.altKey) return;
   if (!MOVE_KEYS.has(e.code)) return;
+  // com Ctrl só valem as setas (giram a visão); outros atalhos Ctrl+tecla ficam livres
+  if (e.ctrlKey && !e.code.startsWith('Arrow') && !e.code.startsWith('Control')) return;
   keys.add(e.code);
   if (state === 'exploring') e.preventDefault();
 });
 window.addEventListener('keyup', (e) => keys.delete(e.code));
 window.addEventListener('blur', () => { keys.clear(); endCamDrag(); });
 
+let arrowAgl = null; // altura sobre o chão travada enquanto as setas andam
 function updateCam(dt) {
   const k = (c) => (keys.has(c) ? 1 : 0);
-  const fwd = k('KeyW') + k('ArrowUp') - k('KeyS') - k('ArrowDown');
-  const side = k('KeyD') + k('ArrowRight') - k('KeyA') - k('ArrowLeft');
+  const fwd = k('KeyW') - k('KeyS');
+  const side = k('KeyD') - k('KeyA');
   const up = k('KeyE') - k('KeyQ');
+  // setas: andam pelo mapa no plano horizontal (altura mantida), seguindo o rumo da câmera;
+  // com Ctrl, giram o ponto de visão (←/→ heading, ↑/↓ pitch)
+  const ax = k('ArrowRight') - k('ArrowLeft'), ay = k('ArrowUp') - k('ArrowDown');
+  const ctrl = keys.has('ControlLeft') || keys.has('ControlRight');
+  if (ctrl && (ax || ay)) {
+    const rate = 90 * (keys.has('ShiftLeft') || keys.has('ShiftRight') ? 2 : 1) * dt;
+    cam.heading = (cam.heading + ax * rate + 360) % 360;
+    cam.pitch = Math.max(CAM_MIN_PITCH, Math.min(CAM_MAX_PITCH, cam.pitch + ay * rate));
+  }
+  const flatFwd = ctrl ? 0 : ay, flatSide = ctrl ? 0 : ax;
   const speed = Math.max(8, Math.min(400, camHeight() * 0.9)) * (keys.has('ShiftLeft') || keys.has('ShiftRight') ? 3 : 1);
   const { f, r } = axes(cam.heading, cam.pitch);
-  const want = new THREE.Vector3().addScaledVector(f, fwd).addScaledVector(r, side).addScaledVector(UP, up).multiplyScalar(speed);
+  const { f: hf, r: hr } = axes(cam.heading, 0);
+  const want = new THREE.Vector3().addScaledVector(f, fwd).addScaledVector(r, side).addScaledVector(UP, up)
+    .addScaledVector(hf, flatFwd).addScaledVector(hr, flatSide).multiplyScalar(speed);
   camVel.lerp(want, 1 - Math.exp(-dt * 10));
   const zs = 1 - Math.exp(-dt * 14);
   const zoomStep = camZoom.clone().multiplyScalar(zs);
   camZoom.sub(zoomStep);
+  // setas mantêm a altura em relação ao chão (segue o relevo), inclusive no deslize ao soltar;
+  // qualquer outro comando (WASD/QE, zoom, arrasto) devolve o controle livre da altura
+  const arrows = flatFwd || flatSide;
+  const other = fwd || side || up || camDrag || camZoom.lengthSq() > 0.01;
+  if (other) arrowAgl = null;
+  else if (arrows && arrowAgl === null) arrowAgl = camHeight();
+  else if (!arrows && arrowAgl !== null && Math.hypot(camVel.x, camVel.z) < 0.05) arrowAgl = null;
   cam.pos.addScaledVector(camVel, dt).add(zoomStep);
+  if (arrowAgl !== null) { cam.pos.y = groundAt(cam.pos.x, cam.pos.z) + arrowAgl; camVel.y = 0; }
   const g = groundAt(cam.pos.x, cam.pos.z);
   if (cam.pos.y < g + EYE) { cam.pos.y = g + EYE; if (camVel.y < 0) camVel.y = 0; if (camZoom.y < 0) camZoom.y = 0; }
   if (cam.pos.y > g + MAX_ALT) cam.pos.y = g + MAX_ALT;
@@ -419,15 +444,19 @@ const layersPanel = $('layers-panel');
 const layers = new LayerManager({
   THREE, scene, renderer, camera, world, sky, sun, hemi, keys, cam, sunDir: SUN_DIR, lightDir: LIGHT_DIR,
   active: () => state === 'exploring', hour: () => timeH,
-}, layersPanel).add(roadsLayer, ...roadTypeLayers, roadMapLayer, riverBedLayer, airportLayer, vegLayer, satGroundLayer, heightsLayer, overtureLayer, skyLayer, fogLayer, cloudShadowLayer, reflectLayer, windowsLayer, toneLayer, vignetteLayer, flareLayer, ...lifeLayers, parkedLayer, lightingLayer, powerLayer, trafficDebugLayer);
+}, layersPanel).add(roadsLayer, ...roadTypeLayers, roadMapLayer, riverBedLayer, airportLayer, sidewalkLayer, vegLayer, satGroundLayer, heightsLayer, overtureLayer, skyLayer, fogLayer, cloudShadowLayer, reflectLayer, windowsLayer, toneLayer, vignetteLayer, flareLayer, ...lifeLayers, parkedLayer, lightingLayer, powerLayer, trafficDebugLayer);
 const toggleLayers = () => layersPanel.classList.toggle('hidden');
 const trafficPanel = initTrafficPanel($('traffic-panel'), [roadMapLayer, trafficDebugLayer].map((l) => ({ ...l, get: () => layers.on.has(l.id), set: (on) => layers.set(l.id, on) })));
 $('layers-btn').addEventListener('click', (e) => { e.currentTarget.blur(); toggleLayers(); });
 $('traffic-btn').addEventListener('click', (e) => { e.currentTarget.blur(); trafficPanel.toggle(); });
+// modo depuração: clique em qualquer elemento → origem dos dados, camada e ponto do código (debug/inspect.js)
+const inspector = initInspector({ scene, camera, canvas, world, layers, active: () => state === 'exploring', panel: $('inspect-panel'), button: $('inspect-btn') });
+$('inspect-btn').addEventListener('click', (e) => { e.currentTarget.blur(); inspector.toggle(); });
 window.addEventListener('keydown', (e) => {
   if (state !== 'exploring' || e.target instanceof HTMLInputElement || e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.code === 'KeyL') toggleLayers();
   else if (e.code === 'KeyT') trafficPanel.toggle();
+  else if (e.code === 'KeyI') inspector.toggle();
   else if (e.code === 'KeyF') toggleVcam('follow');
   else if (e.code === 'KeyC') toggleVcam('ride');
 });
@@ -495,8 +524,14 @@ renderer.setAnimationLoop(() => {
   }
   const g = groundAt(cam.pos.x, cam.pos.z);
   if (world.heightAt(cam.pos.x, cam.pos.z) != null) lastGround = g;
-  world.update(cam.pos, g, cam.heading);
+  applyCamera(); // a matriz da câmera em dia: o mundo monta só o que ela enxerga
+  world.update(cam.pos, g, cam.heading, cam.pitch, camera);
   world.pump();
+  if (now < safeUntil && now - safeT > 200) { // abertura: tira a câmera de dentro de prédio/morro enquanto os blocos chegam
+    safeT = now;
+    if (state === 'exploring' && (keys.size || camDrag || vcam || camZoom.lengthSq() > 0.01)) safeUntil = 0; // o usuário assumiu
+    else keepCameraClear();
+  }
   applyCamera(); updateVehHint();
   updateSunAndView(g);
   atmo.uTime.value += dt; updateClouds(dt); atmo.uFogBase.value = g; atmo.uFogFar.value = scene.fog.far;
@@ -509,15 +544,52 @@ renderer.setAnimationLoop(() => {
     const i = renderer.info.render;
     stats.textContent = `${fps} fps · ${i.calls} draws · ${(i.triangles / 1e6).toFixed(2)} M tri · px ${renderer.getPixelRatio().toFixed(2)} · blocos ${world.visible.size}/${world.chunks.size} · faltam ${world.missing}`;
   }
+  if (now - healthT > 500) { healthT = now; health = glLost ? { level: 'error', text: 'A placa de vídeo reiniciou o 3D (contexto WebGL perdido) — recarregue a página se a imagem não voltar' } : world.health(); }
   if (state === 'loading') {
     const done = world.stats.built, need = done + (world.nearMissing || 0);
     setProgress(need ? done / need : 0);
-    if ((world.nearMissing === 0 && done > 0) || now - loadT0 > 15000) finishLoading();
-  } else {
-    $('loading-more').classList.toggle('hidden', !world.missing);
-    if (world.missing) $('loading-more-text').textContent = `Carregando blocos… (${world.missing})`;
+    $('message-text').textContent = health ? `⚠ ${health.text}` : loadingText; // problema aparece no próprio quadro de carga
+    if (world.centerReady || (world.nearMissing === 0 && done > 0) || now - loadT0 > 15000) finishLoading(); // o resto carrega com a cena aberta
+  } else if (state === 'exploring') {
+    // aviso no canto: problema (com cor) tem precedência sobre o "carregando"
+    const box = $('loading-more');
+    box.classList.toggle('hidden', !world.missing && !health);
+    box.classList.toggle('warn', health?.level === 'warn');
+    box.classList.toggle('error', health?.level === 'error');
+    $('loading-more-text').textContent = health ? `⚠ ${health.text}${world.missing ? ` · faltam ${world.missing} blocos` : ''}` : `Carregando blocos… (${world.missing})`;
   }
 });
+// aviso de problema na carga (world.health) e WebGL perdido; checado a cada 0,5 s
+let health = null, healthT = 0, glLost = false, loadingText = '';
+canvas.addEventListener('webglcontextlost', (e) => { e.preventDefault(); glLost = true; console.error('[webgl] contexto perdido'); });
+canvas.addEventListener('webglcontextrestored', () => { glLost = false; });
+
+// ---------------------------------------------------------------- abertura segura
+// A câmera não pode nascer dentro de um prédio nem enterrada no relevo. Os prédios só existem depois que os
+// blocos chegam, então isto roda durante a carga e nos primeiros segundos (até o usuário mexer): olha o que há
+// na vertical da câmera e, se ela está dentro de algo, recua ao longo da visão (o ponto olhado fica no centro)
+// até ficar livre; sem saída assim, sobe.
+const ROOF_CLEAR = 8;               // folga acima do telhado
+let safeUntil = 0, safeT = 0;
+const downRay = new THREE.Raycaster(), DOWN = new THREE.Vector3(0, -1, 0), rayO = new THREE.Vector3();
+downRay.far = 40000;
+/** altura livre mínima para a câmera em (x, z): telhado + folga, ou chão + olho; null se o bloco ainda não chegou */
+function clearAt(x, z, objs) {
+  downRay.set(rayO.set(x, 20000, z), DOWN);
+  const hit = downRay.intersectObjects(objs, false)[0];
+  if (!hit) return null;
+  return hit.point.y + (hit.object.userData.solid ? ROOF_CLEAR : EYE);
+}
+function keepCameraClear() {
+  const objs = world.pickables(), p = cam.pos, need = clearAt(p.x, p.z, objs);
+  if (need == null || p.y >= need) return;
+  const { f } = axes(cam.heading, cam.pitch);
+  for (let d = 10; d <= 3000; d *= 1.35) {
+    const x = p.x - f.x * d, y = p.y - f.y * d, z = p.z - f.z * d, n = clearAt(x, z, objs);
+    if (n != null && y >= n) { p.set(x, y, z); camVel.set(0, 0, 0); return; }
+  }
+  p.y = need; camVel.set(0, 0, 0);
+}
 
 // ---------------------------------------------------------------- abrir cenário
 async function openScene(ll, restore = null) {
@@ -525,7 +597,8 @@ async function openScene(ll, restore = null) {
   sceneLL = ll;
   state = 'loading';
   endPicking();
-  showProgress('Montando o cenário', currentPlace?.name || `${ll.lat.toFixed(4)}, ${ll.lng.toFixed(4)}`);
+  loadingText = currentPlace?.name || `${ll.lat.toFixed(4)}, ${ll.lng.toFixed(4)}`;
+  showProgress('Montando o cenário', loadingText);
   canvas.classList.remove('hidden');
   attrib.classList.remove('hidden');
   $('map').style.visibility = 'hidden';
@@ -546,6 +619,7 @@ async function openScene(ll, restore = null) {
   cam.pos.set(-f.x * dist, h0 - f.y * dist, -f.z * dist);
   if (restore) { cam.pos.set(restore.x, restore.y, restore.z); cam.heading = restore.h; cam.pitch = restore.p; }
   camZoom.set(0, 0, 0); camVel.set(0, 0, 0);
+  safeUntil = Infinity; // ver keepCameraClear
   loadT0 = performance.now();
   last = loadT0;
   opened = true;
@@ -555,6 +629,7 @@ async function openScene(ll, restore = null) {
 }
 function finishLoading() {
   hideMessage();
+  safeUntil = performance.now() + 10000; // blocos detalhados (prédios altos) ainda chegam nos primeiros segundos
   state = 'exploring';
   $('place-name').textContent = currentPlace?.name || '';
   $('viewer-ui').classList.remove('hidden');

@@ -4,7 +4,7 @@ import { trafficDebug } from '../life/life.js';
 // Ligar/desligar refaz só os blocos próximos, aos poucos, sem apagar a tela.
 
 export const roadsLayer = {
-  id: 'roads', group: 'Mundo', name: 'Ruas realistas',
+  id: 'roads', group: 'Vias', name: 'Ruas realistas',
   desc: 'asfalto com faixas; pontes e viadutos com laje, guarda-corpo e pilares; rampas de acesso; túneis com trincheira e emboque',
   enable: ({ world }) => world.setOption('realRoads', true),
   disable: ({ world }) => world.setOption('realRoads', false),
@@ -44,7 +44,7 @@ export const roadTypeLayers = [
   ['tunnel', 'Túneis', 'trechos em túnel, de qualquer classe', '#00c8ff'],
   ['rail', 'Trilhos', 'trem e metrô (rail, transit)', '#7030c0'],
 ].map(([cat, name, desc, color]) => ({
-  id: 'roadtype-' + cat, group: 'Mundo', parent: 'roads', color, name, desc, // color = a do tipo no "Mapa das vias"
+  id: 'roadtype-' + cat, group: 'Vias', parent: 'roads', color, name, desc, // color = a do tipo no "Mapa das vias"
   enable: ({ world }) => world.setRoadType(cat, true),
   disable: ({ world }) => world.setRoadType(cat, false),
 }));
@@ -52,7 +52,7 @@ export const roadTypeLayers = [
 // Camada "Leito dos rios": o relevo afunda sob rios, canais e lagos (margem em rampa), então a água corre
 // abaixo do nível das ruas e as pontes passam por cima com vão livre de verdade. Refaz todos os blocos.
 export const riverBedLayer = {
-  id: 'riverbeds', group: 'Mundo', name: 'Leito dos rios',
+  id: 'riverbeds', group: 'Terreno e água', name: 'Leito dos rios',
   desc: 'rios, canais e lagos ficam num leito rebaixado, abaixo das ruas e das pontes',
   enable: ({ world }) => world.setOption('riverBeds', true),
   disable: ({ world }) => world.setOption('riverBeds', false),
@@ -61,17 +61,27 @@ export const riverBedLayer = {
 // Camada "Aeroportos": pistas, taxiways, pátios e helipontos do mapa (engine/airport.js), com a sinalização
 // horizontal da ICAO (cabeceira, números, eixo, ponto de visada, zona de toque) e o relevo aplainado sob a pista.
 export const airportLayer = {
-  id: 'airports', group: 'Mundo', name: 'Aeroportos',
+  id: 'airports', group: 'Vias', name: 'Aeroportos',
   desc: 'pistas de pouso com números e faixas, taxiways, pátios e helipontos',
   enable: ({ world }) => world.setOption('airports', true),
   disable: ({ world }) => world.setOption('airports', false),
+};
+
+// Camada "Calçada": por enquanto VAZIA — a construção antiga (faixa vermelha) foi retirada para ser refeita do zero.
+// O que for montado no worker dos blocos (engine/worker.js, ponto marcado CALÇADA, sob opts.sidewalk) em `walkM`
+// sai em result.walk e o motor desenha com matWalk (engine/world.js).
+export const sidewalkLayer = {
+  id: 'sidewalk', group: 'Vias', parent: 'roads', name: 'Calçada', default: true,
+  desc: 'calçada das ruas (vazia por enquanto: em reconstrução)',
+  enable: ({ world }) => world.setOption('sidewalk', true),
+  disable: ({ world }) => world.setOption('sidewalk', false),
 };
 
 // Camada "Vegetação (satélite)": nas áreas verdes do mapa, a foto de satélite (Esri World Imagery) diz onde há
 // copa de árvore, gramado, terra e trilha. O chão é pintado assim e as copas viram uma manta 3D na altura das
 // árvores (calombos do tamanho de copas, cor da foto). Refaz os blocos de z14 em diante.
 export const vegLayer = {
-  id: 'satveg', group: 'Mundo', name: 'Vegetação (satélite)',
+  id: 'satveg', group: 'Vegetação', name: 'Vegetação (satélite)',
   desc: 'áreas verdes pela foto de satélite: copas em 3D onde há árvores, gramado, terra e trilhas no chão',
   enable: ({ world }) => world.setOption('satVeg', true),
   disable: ({ world }) => world.setOption('satVeg', false),
@@ -81,7 +91,7 @@ export const vegLayer = {
 // terrenos) a foto de satélite só é lida, nunca estampada. Só o que é claramente planta vira gramado, com árvores e
 // arbustos 3D; o resto fica com a cor do mapa. Refaz z14+.
 export const satGroundLayer = {
-  id: 'satground', group: 'Mundo', name: 'Gramados pela foto',
+  id: 'satground', group: 'Vegetação', name: 'Gramados pela foto',
   desc: 'espaços livres entre prédios e ruas: gramado e plantas 3D onde a foto de satélite mostra verde',
   enable: ({ world }) => world.setOption('satGround', true),
   disable: ({ world }) => world.setOption('satGround', false),

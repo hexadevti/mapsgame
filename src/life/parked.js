@@ -11,6 +11,7 @@
 import * as THREE from 'three';
 import { VTYPES, CAR_COL, LOD_NEAR, hexLin, tab } from './common.js';
 import { vehicleGeo, shadowTex } from './life.js';
+import { tag } from '../debug/inspect.js';
 
 // fração das vagas ocupadas por hora (0–23 h): comércio e serviço enchem no horário comercial
 const FILL = [0.10, 0.08, 0.07, 0.07, 0.08, 0.12, 0.22, 0.42, 0.66, 0.82, 0.90, 0.94, 0.92, 0.92, 0.94, 0.92, 0.86, 0.76, 0.64, 0.52, 0.40, 0.28, 0.18, 0.13];
@@ -58,6 +59,7 @@ function build(c) {
   });
   const shadow = new THREE.InstancedMesh(st.plane, st.matShadow, n);
   shadow.instanceMatrix.array.set(sh); shadow.renderOrder = 2;
+  tag(shadow, 'parked:shadow');
   g.add(shadow);
   for (let ti = 0; ti < NT; ti++) {
     const ids = order.filter((i) => P[i * STRIDE + 6] === ti);
@@ -77,12 +79,14 @@ function build(c) {
     paint.instanceColor = new THREE.InstancedBufferAttribute(C, 3);
     detail.instanceMatrix = paint.instanceMatrix;
     paint.receiveShadow = detail.receiveShadow = true;
+    tag(paint, 'parked'); tag(detail, 'parked');
     g.add(paint, detail);
     sets.push({ paint, detail, rank: r });
   }
   // o bloco inteiro some de uma vez quando sai da vista
   const sphere = new THREE.Sphere(new THREE.Vector3(x0 + c.box.S / 2, P[1], z0 + c.box.S / 2), c.box.S);
   for (const m of g.children) { m.boundingSphere = sphere; m.matrixAutoUpdate = false; }
+  g.userData.chunk = c.key;
   st.group.add(g);
   return { src: P, g, sets, shadow, shRank: rank, sphere, fill: -1 };
 }
@@ -95,7 +99,7 @@ function drop(b) {
 }
 
 export const parkedLayer = {
-  id: 'life-parked', group: 'Vida', name: 'Carros estacionados', default: true,
+  id: 'life-parked', group: 'Trânsito', name: 'Carros estacionados', default: true,
   desc: 'carros parados nas vagas dos estacionamentos do mapa (áreas do Overture; os subterrâneos e edifícios-garagem ficam de fora), mais cheios no horário comercial',
   enable(ctx) { st ??= setup(ctx); st.group.visible = true; ctx.world.setOption('parking', true); },
   disable(ctx) {

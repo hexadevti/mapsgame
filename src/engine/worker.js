@@ -25,6 +25,30 @@ import { soft, softFail, chunkKey, loadChunk, saveChunk } from './chunkstore.js'
 import { regionOf } from '../life/common.js';
 import { satImage, classify, groundPaint, canopyMesh, singleTrees, freeGround, beachSand } from './vegetation.js';
 
+// rede sem resposta não prende o bloco: toda requisição feita no worker (tiles, relevo, satélite, Overture…)
+// desiste em FETCH_MS. Vira falha de rede comum — o cache que guardava a promessa a descarta e o bloco sai com o
+// dado reserva, sem ir para o disco.
+const FETCH_MS = 25000, fetch0 = globalThis.fetch.bind(globalThis);
+globalThis.fetch = (input, init) => (init?.signal ? fetch0(input, init) : fetch0(input, { ...init, signal: AbortSignal.timeout(FETCH_MS) }));
+
+// etapa do bloco em curso, para o painel de problemas (quanto tempo está em cada uma)
+const stages = new Map(); // id -> { t, name, acc: [[etapa, ms]] }
+const stage = (id, s) => {
+  const now = performance.now(); let r = stages.get(id);
+  if (!r) stages.set(id, (r = { t: now, name: s, acc: [] })); else { r.acc.push([r.name, now - r.t]); r.t = now; r.name = s; }
+  globalThis.postMessage?.({ type: 'stage', id, stage: s });
+};
+// fim do bloco: se passou de 4 s, o console mostra quanto ficou em cada etapa (as mais longas primeiro). Dois
+// blocos no mesmo worker se revezam: o tempo de uma etapa inclui a espera pelo outro.
+const stageEnd = (id, label) => {
+  const r = stages.get(id); stages.delete(id);
+  if (!r) return;
+  r.acc.push([r.name, performance.now() - r.t]);
+  const sum = new Map(); let tot = 0;
+  for (const [n, ms] of r.acc) { sum.set(n, (sum.get(n) || 0) + ms); tot += ms; }
+  if (tot > 4000) console.info(`[bloco] ${label}: ${(tot / 1000).toFixed(1)} s — ` + [...sum].sort((a, b) => b[1] - a[1]).slice(0, 5).map(([n, ms]) => `${n} ${(ms / 1000).toFixed(1)} s`).join(', '));
+};
+
 const MVT_MAX = 14;
 const LAYERS = new Set(['transportation', 'building', 'water', 'waterway', 'landcover', 'landuse', 'park', 'poi', 'aeroway']);
 
@@ -194,7 +218,7 @@ function skipRoads(layers, skip) {
   return { ...layers, transportation: { ...t, features: t.features.filter((ft) => ft.type !== 2 || keep(ft.props)) } };
 }
 
-async function buildChunk({ z, x, y, S, opts }, disk = false) {
+async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
   const lod = LOD[Math.min(16, Math.max(12, z))];
   const N = lod.N, d = S / N;
   const mz = Math.min(z, MVT_MAX), f = 2 ** (z - mz);
@@ -207,6 +231,7 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
   const powerP = opts?.lighting && lod.trees ? powerData(z, x, y).catch(softFail(null)) : null;
   const skip = opts?.roadSkip || '';
   const [H, base, ov, park, power] = await Promise.all([heightGrid(z, x, y, N), mvt(mz, px, py).then((l) => skipRoads(l, skip)).catch(softFail({})), ovP, parkP, powerP]);
+  stage(id, 'montagem');
   const layers = ov ? { ...base, building: ov } : base;
   const E = 4096;
   // unidades do tile vetorial -> unidades do bloco [0, E]
@@ -292,11 +317,13 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
       }
       return Promise.all(jobs);
     };
+    stage(id, 'modelo de ruas');
     model = await roadModel(`${mz}/${px}/${py}/${Math.round(mRaw * 1e4)}${skip && '/-' + skip}`, getTiles, mRaw, async () => {
       const dz = Math.min(mz, DEM_MAX), s = (2 ** dz * 256) / 2 ** mz, B = 1.1;
       const sample = await demSampler(dz, (px - B) * s - 0.5, (py - B) * s - 0.5, (px + 1 + B) * s - 0.5, (py + 1 + B) * s - 0.5);
       return (u, v) => sample((px + u / ext) * s - 0.5, (py + v / ext) * s - 0.5);
     });
+    stage(id, 'montagem');
     if (model.grade && !netOnly) {
       // folga de 1,5 célula: todo vértice de célula tocada pela pista fica na cota da plataforma
       const W = N + 1, pad = d * 1.5;
@@ -336,8 +363,9 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     roadsList.push({ key, st, w, geom: ft.geom, p });
   }
 
+  stage(id, 'ruas: malha do bloco');
   // ---- ruas realistas (camada): perfil por tile vetorial + malhas deste bloco
-  let real = null, rmReal = null, smReal = null, netArr = null;
+  let real = null, rmReal = null, smReal = null, netArr = null, walkM = null;
   if (model && netOnly) {
     // só os eixos: as malhas são descartadas (a pista desses blocos continua pintada na textura)
     netArr = buildRoads(model, { toChunk, E, m, gh, gh0, gn, L, net: true }, new Mesh(true), new Mesh(true)).net;
@@ -345,7 +373,7 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     rmReal = new Mesh(true); smReal = new Mesh(true);
     // área ocupada (prédio ou água): ali o aterro não cabe e a via elevada fica com muro de arrimo
     const occT = occupancy([...bldF, ...feats('water')], E / 8);
-    real = buildRoads(model, { toChunk, E, m, gh, gh0, gn, L, net: !!opts?.life, curb: !!opts?.parking, occ: (xm, zm) => occT(xm / m, zm / m) }, rmReal, smReal);
+    real = buildRoads(model, { toChunk, E, m, gh, gh0, gn, L, net: !!opts?.life, curb: !!opts?.parking, walk: !!opts?.sidewalk, occ: (xm, zm) => occT(xm / m, zm / m) }, rmReal, smReal);
     // F1 (validação de fluxo): estrutura dentro do gabarito de uma pista é erro de projeto; avisa onde
     if (real.blocks.length) {
       console.warn(`[ruas] fluxo: ${real.blocks.length} bloqueio(s) no bloco ${z}/${x}/${y}`);
@@ -357,6 +385,7 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     }
   }
 
+  stage(id, 'estacionamentos');
   // ---- camada "Carros estacionados" (engine/parking.js): piso liso de asfalto na área de cada estacionamento,
   // vagas demarcadas e os carros. O piso é pintado na textura e, por cima, recortado em malha (nítido de perto).
   const PARK_Y = 0.045, PARK_COL = ROAD.service.col; // a cor dos corredores: piso e corredor são um asfalto só
@@ -380,6 +409,7 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     if (parkLots) for (const g of parkLots) { c.beginPath(); for (const r of g) { c.moveTo(r[0][0], r[0][1]); for (let i = 1; i < r.length; i++) c.lineTo(r[i][0], r[i][1]); } c.fill('evenodd'); }
   };
 
+  stage(id, 'textura do chão');
   // ---- textura do chão
   const T = lod.tex;
   const cv = new OffscreenCanvas(T, T);
@@ -522,6 +552,7 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     ctx.strokeStyle = COL.rail; ctx.lineWidth = wU(3); path(r.geom); ctx.stroke();
   }
 
+  stage(id, 'prédios (planta)');
   // ---- prédios
   const blds = [];
   if (lod.bld) {
@@ -604,10 +635,12 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     ctx.restore();
   }
 
+  stage(id, 'malha do chão');
   // ---- malha do chão (grade + saia nas bordas para esconder emendas entre níveis)
   {
     const W = N + 1, skirt = 6 + S * 0.01;
     const g = new Mesh(false, true);
+    g.part('ground');
     for (let j = 0; j <= N; j++) {
       for (let i = 0; i <= N; i++) {
         const xm = i * d, zm = j * d, h = H[j * W + i];
@@ -642,6 +675,7 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     result.ground = g.out(transfer);
   }
 
+  stage(id, 'ruas em 3D');
   // ---- ruas em 3D (asfalto, pontes, faixas)
   if (lod.roads === 'mesh') {
     const rm = rmReal ?? new Mesh(true);
@@ -687,14 +721,18 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     for (const ft of feats('landcover')) {
       if (ft.type !== 3) continue;
       const p = ft.props;
-      if (p.class === 'wood') drape(ft.geom, 0.02, COL.wood);
-      else if (p.class === 'grass') drape(ft.geom, 0.025, p.subclass === 'park' || p.subclass === 'garden' ? COL.park : COL.grass);
+      if (p.class === 'wood') { rm.part('lc:wood'); drape(ft.geom, 0.02, COL.wood); }
+      else if (p.class === 'grass') { rm.part('lc:grass'); drape(ft.geom, 0.025, p.subclass === 'park' || p.subclass === 'garden' ? COL.park : COL.grass); }
     }
+    rm.part('park');
     for (const ft of feats('park')) if (ft.type === 3) drape(ft.geom, 0.03, COL.park);
+    rm.part('landuse');
     for (const ft of feats('landuse')) if (ft.type === 3 && (ft.props.class === 'pitch' || ft.props.class === 'playground' || ft.props.class === 'track')) drape(ft.geom, 0.035, COL.pitch);
-    if (aero) for (const [kind, col, yOff] of AERO) for (const g of aero[kind]) drape(g, yOff, col);
+    if (aero) for (const [kind, col, yOff] of AERO) { rm.part('aero:' + kind); for (const g of aero[kind]) drape(g, yOff, col); }
     if (parkLots) {
+      rm.part('parklot');
       for (const g of parkLots) drape(g, PARK_Y, PARK_COL);
+      rm.part('parkmark');
       // demarcação das vagas: linha de 10 cm, um retângulo por linha (no sentido dos anéis externos do tile)
       const hw = 0.05 / m;
       for (let i = 0; i < parkMarks.length; i += 4) {
@@ -705,7 +743,10 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
       }
     }
     const onEdge = (q) => q[0] <= 0.01 || q[1] <= 0.01 || q[0] >= E - 0.01 || q[1] >= E - 0.01;
+    // CALÇADA (camada "Calçada", opts.sidewalk): a construção foi retirada para ser refeita do zero. O que for
+    // montado aqui vai em `walkM` (malha própria, result.walk), que o motor desenha com matWalk (world.js).
     if (!real) for (const r of sorted) {
+      rm.part('simple:' + (r.p.class || 'via'));
       const col = L(r.st.col), yOff = 0.22 + r.st.rank * 0.035, half = r.w / 2;
       const bridge = r.p.brunnel === 'bridge';
       const marks = r.st.rank >= 2 && r.st.rank <= 5 && !r.p.ramp && r.p.oneway !== 1 && r.p.oneway !== -1 && r.w >= 7;
@@ -795,10 +836,12 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
       }
     }
     result.roads = rm.out(transfer);
+    if (walkM && !walkM.empty) result.walk = walkM.out(transfer);
     if (smReal) result.struct = smReal.out(transfer);
   } else if (flatBridges) {
     // pontes dos blocos distantes: faixa reta entre as cabeceiras (por cima do leito rebaixado)
     const bm = new Mesh(true), major = lod.roads === 'major';
+    bm.part('flatbridge');
     for (const r of roadsList) {
       if (r.p.brunnel !== 'bridge' || (major && !r.rail && !MAJOR.has(r.key)) || (r.rail && r.p.service)) continue;
       const col = L(r.rail ? COL.rail : r.st.col), half = (r.rail ? 3 : r.w) / 2 + minW * m * 0.25, yOff = 0.3;
@@ -825,11 +868,13 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     result.roads = bm.out(transfer);
   }
 
+  stage(id, 'água e mapa das vias');
   // ---- camada "Mapa das vias" (depuração): o dado de origem das ruas realistas — os eixos da camada
   // transportation do tile vetorial, como vêm — desenhado por cima do 3D. Fita na cor do tipo, quadrado escuro em
   // cada vértice do dado e seta a cada 15 m nas vias de mão única (no sentido do fluxo).
   if (opts?.roadMap && lod.roads === 'mesh') {
     const dm = new Mesh(true), HW = 0.35, UPY = 0.6, cV = L('#101010');
+    dm.part('roadmap');
     const DC = { motorway: '#e02020', trunk: '#e02020', primary: '#ff8c1a', secondary: '#ffd21a', tertiary: '#ffffff', minor: '#ffffff', service: '#9a9a9a', track: '#9a7a50', path: '#9a7a50' };
     const P = (x, z) => [x, gh(x, z) + UPY, z];
     const poly = (pts, c) => { const i = dm.v(...P(pts[0][0], pts[0][1]), 0, 1, 0, c); for (let k = 1; k < pts.length; k++) dm.v(...P(pts[k][0], pts[k][1]), 0, 1, 0, c); for (let k = 1; k < pts.length - 1; k++) dm.tri(i, i + k, i + k + 1, 0, 1, 0); };
@@ -876,6 +921,7 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
   // ---- água: superfície plana no nível da margem
   if (water) {
     const wm = new Mesh(true), col = L(COL.water), ext = water.ext;
+    wm.part('water');
     const toM = (q) => [((q[0] / ext) * f - ox) * S, ((q[1] / ext) * f - oy) * S];
     const lvl = (poly, xm, zm) => water.level(poly, ((xm / S + ox) / f) * ext, ((zm / S + oy) / f) * ext);
     for (const poly of water.polys) {
@@ -912,6 +958,7 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     result.water = wm.out(transfer);
   }
 
+  stage(id, 'prédios em 3D');
   // ---- prédios em 3D
   if (blds.length) {
     const bm = new Mesh(true);
@@ -948,6 +995,7 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
       const wH = top - gavg, wKind = wH < 2.6 || wWide < 7 || wH > wWide * 6 ? 0 : b.h >= 30 ? 2 : 1;
       const wFloor = wH / Math.max(1, Math.round(wH / 3.1)), wSeed = (hsh % 1000) / 1000, wBay = wKind === 2 ? 3.4 : 2.8;
       // paredes
+      bm.part('bld:wall');
       for (const r of rings) {
         for (let k = 0; k < r.length - 1; k++) {
           const [x0, z0] = r[k], [x1, z1] = r[k + 1];
@@ -968,6 +1016,7 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
         }
       }
       // telhado plano (e fundo, se a peça é suspensa)
+      bm.part('bld:roof');
       const flat = [], holes = [];
       for (let ri = 0; ri < rings.length; ri++) {
         if (ri > 0) holes.push(flat.length / 2);
@@ -987,6 +1036,7 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
   }
 
 
+  stage(id, 'árvores');
   // ---- árvores (parques e matas), longe de ruas, prédios e água
   // Com "Vegetação (satélite)" ligada (z14+), a foto decide onde há copa, gramado, terra e trilha; as árvores
   // avulsas ficam só como reserva quando a foto falha.
@@ -1022,6 +1072,7 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
           gc.getContext('2d').putImageData(gi, 0, 0);
           ctx.drawImage(gc, 0, 0, E, E);
           const cm = new Mesh();
+          cm.part('canopy');
           const tr = canopyMesh(cls, S, z >= 16 ? 3 : z === 15 ? 6 : 12, gh, (xm, zm) => green[Math.min(MS - 1, Math.floor((zm / S) * MS)) * MS + Math.min(MS - 1, Math.floor((xm / S) * MS))] === 2, cm, x * S, y * S, z >= 16);
           result.canopy = cm.out(transfer);
           if (result.canopy) {   // altura sobre o chão por vértice (desenho dos troncos no lado da mata)
@@ -1081,8 +1132,9 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
   if (real?.holes.length) {
     ctx.save();
     ctx.globalCompositeOperation = 'destination-out';
-    ctx.lineCap = 'butt'; ctx.lineJoin = 'round'; ctx.strokeStyle = '#000';
+    ctx.lineCap = 'butt'; ctx.lineJoin = 'round'; ctx.strokeStyle = ctx.fillStyle = '#000';
     for (const h of real.holes) {
+      if (h.poly) { path([h.poly]); ctx.fill(); continue; } // cantos e pontas arredondadas das pistas
       if (h.pts.length < 2) continue;
       ctx.lineWidth = h.hw * 2; path([h.pts]); ctx.stroke();
     }
@@ -1097,7 +1149,7 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     for (const p of feats('poi')) {
       if (p.type !== 1 || p.props.class !== 'bus' || p.props.subclass !== 'bus_stop') continue;
       const q = p.geom[0][0];
-      if (q[0] >= 0 && q[0] < E && q[1] >= 0 && q[1] < E) st.push(1, 20, 0, 0, 0, 0, 0, 0, q[0] * m, 0, q[1] * m, 1);
+      if (q[0] >= 0 && q[0] < E && q[1] >= 0 && q[1] < E) st.push(1, 20, 0, 0, 0, 0, 0, 0, q[0] * m, 0, q[1] * m, 1, 1, 0, 0);
     }
     if (st.length) { const a = new Float32Array(netArr.length + st.length); a.set(netArr); a.set(st, netArr.length); netArr = a; }
   }
@@ -1115,6 +1167,7 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     }
     result.parked = a; transfer.push(a.buffer);
   }
+  stage(id, 'iluminação');
   // ---- camada "Iluminação pública" (engine/lighting.js): postes [x, y, z, ax, az, tipo, H, nx, nz] e fios
   // [x0, y0, z0, x1, y1, z1, tipo, H] (y = chão no pé de cada apoio), em metros do bloco
   if (opts?.lighting && lod.trees) {
@@ -1173,17 +1226,20 @@ self.onmessage = async (e) => {
   const msg = e.data;
   try {
     if (msg.type === 'chunk') {
+      stage(msg.id, 'dados');
       // bloco já montado antes (mesmo código, mesmas opções) volta do disco
       const key = msg.opts?.disk === false ? null : await chunkKey(import.meta.url, msg), hit = key && await loadChunk(key);
       if (hit) { self.postMessage({ type: 'chunk', id: msg.id, ok: true, disk: true, ...hit.result }, hit.transfer); return; }
       const s0 = soft.n, { result, transfer, texBlob } = await buildChunk(msg, !!key);
       if (key && texBlob && soft.n === s0) await saveChunk(key, result, texBlob); // montado com dado faltando não é guardado
-      self.postMessage({ type: 'chunk', id: msg.id, ok: true, ...result }, transfer);
+      self.postMessage({ type: 'chunk', id: msg.id, ok: true, soft: soft.n - s0, ...result }, transfer);
     } else if (msg.type === 'height') {
       self.postMessage({ type: 'height', id: msg.id, ok: true, h: await heightAt(msg.lng, msg.lat) });
     }
   } catch (err) {
     self.postMessage({ type: msg.type, id: msg.id, ok: false, error: String(err?.stack || err) });
+  } finally {
+    if (msg.type === 'chunk') stageEnd(msg.id, `${msg.z}/${msg.x}/${msg.y}`);
   }
 };
 

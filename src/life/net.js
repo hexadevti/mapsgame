@@ -23,6 +23,8 @@ export function sample(e, sA, ag) {
   let tx = e.tx[k] * u + e.tx[k + 1] * t, tz = e.tz[k] * u + e.tz[k + 1] * t; const tl = Math.hypot(tx, tz) || 1;
   SMP.vl = e.vk[k] * u + e.vk[k + 1] * t;                                // velocidade que a curva do eixo permite ali
   SMP.sc = e.sc[k] * u + e.sc[k + 1] * t;                                // fração da seção nominal que a pista tem ali
+  SMP.pv = e.pv[k] * u + e.pv[k + 1] * t;
+  SMP.dp = e.dp[k] * u + e.dp[k + 1] * t; SMP.dm = e.dm[k] * u + e.dm[k + 1] * t; // cota das bordas do asfalto acima do eixo (+normal / −normal)                                // fração que o ASFALTO tem ali (sem a faixa de estacionamento onde ela some)
   SMP.tx = tx / tl; SMP.tz = tz / tl; SMP.g = (e.y[k + 1] - e.y[k]) / l;
   return SMP;
 }
@@ -54,6 +56,8 @@ function curveSpeed(e) {
   for (let k = n - 2; k >= 0; k--) e.vk[k] = Math.min(e.vk[k], Math.sqrt(e.vk[k + 1] ** 2 + 4 * (e.cum[k + 1] - e.cum[k])));
 }
 
+const ST = 7; // valores por ponto no pacote da rede (roads.js → packNet): x, y, z, seção, leito, caimento +, caimento −
+
 export class Net {
   constructor(tune = () => {}) { this.tune = tune; this.P = { zebraBack: 0, sigBack: 0 }; /* recuos dos cruzamentos (painel de trânsito); quem muda chama relink() */ this.chunks = new Map(); this.edges = []; this.nodes = []; this.ctls = []; this.rails = []; this.rsrc = []; this.ver = 0; this.eid = 0; this.welds = new Map(); }
 
@@ -72,34 +76,34 @@ export class Net {
     const A = c.net, ox = c.box.x0, oz = c.box.z0, S = c.box.S, pieces = [];
     for (let i = 0; i < A.length;) {
       const n = A[i];
-      if (A[i + 1] === 20) { stops.push({ x: A[i + 8] + ox, z: A[i + 10] + oz }); i += 8 + n * 4; continue; }   // ponto de ônibus (ver linkStops)
+      if (A[i + 1] === 20) { stops.push({ x: A[i + 8] + ox, z: A[i + 10] + oz }); i += 8 + n * ST; continue; }   // ponto de ônibus (ver linkStops)
       pieces.push({ n, cls: A[i + 1], lanes: A[i + 2], lw: A[i + 3], w: A[i + 4], ow: A[i + 5], kind: A[i + 6], ramp: A[i + 7], o: i + 8 });
-      i += 8 + n * 4;
+      i += 8 + n * ST;
     }
     // nó = ponta de pedaço, ou vértice interno em comum com outro pedaço QUE SE SEPARA dele ali: a ponta de outra
     // via (entroncamento) ou uma via que cruza (rumos diferentes). Dois eixos que correm juntos não se cruzam: a
     // alça chega tangente ao eixo da via principal e os dois ficam colados por metros antes do nó de verdade —
     // cada vértice coincidente virava um cruzamento, com trechos de 20 cm entre eles, e os carros trocavam de via
     // (e de faixa) ali, aos trancos.
-    const dirOf = (q, k) => { const a = q.o + Math.max(0, k - 1) * 4, b = q.o + Math.min(q.n - 1, k + 1) * 4, dx = A[b] - A[a], dz = A[b + 2] - A[a + 2], l = Math.hypot(dx, dz) || 1; return [dx / l, dz / l]; };
+    const dirOf = (q, k) => { const a = q.o + Math.max(0, k - 1) * ST, b = q.o + Math.min(q.n - 1, k + 1) * ST, dx = A[b] - A[a], dz = A[b + 2] - A[a + 2], l = Math.hypot(dx, dz) || 1; return [dx / l, dz / l]; };
     const near = (o, x, z) => Math.abs(A[o] - x) < 0.35 && Math.abs(A[o + 2] - z) < 0.35;
     const grid = new Map(), cell = (x, z) => Math.floor(x * 2) * 73856 + Math.floor(z * 2);
-    pieces.forEach((p, pi) => { for (let k = 0; k < p.n; k++) { const c2 = cell(A[p.o + k * 4], A[p.o + k * 4 + 2]); let l = grid.get(c2); if (!l) grid.set(c2, (l = [])); l.push(pi, k); } });
+    pieces.forEach((p, pi) => { for (let k = 0; k < p.n; k++) { const c2 = cell(A[p.o + k * ST], A[p.o + k * ST + 2]); let l = grid.get(c2); if (!l) grid.set(c2, (l = [])); l.push(pi, k); } });
     const edges = [];
     // via que dá a volta e encosta NELA MESMA (laço de uma ilha, retorno em gota): também é entroncamento — sem o
     // corte, a ponta do laço virava um toco sem saída colado na própria via, e quem entrava nele travava a ilha.
     // Só vale longe ao longo do eixo (vértices vizinhos de um canto arredondado não contam) e não no anel fechado.
-    const path = (q, a, b) => { let d = 0; for (let k = Math.min(a, b); k < Math.max(a, b) && d < 3; k++) d += Math.hypot(A[q.o + k * 4 + 4] - A[q.o + k * 4], A[q.o + k * 4 + 6] - A[q.o + k * 4 + 2]); return d; };
+    const path = (q, a, b) => { let d = 0; for (let k = Math.min(a, b); k < Math.max(a, b) && d < 3; k++) d += Math.hypot(A[q.o + k * ST + ST] - A[q.o + k * ST], A[q.o + k * ST + ST + 2] - A[q.o + k * ST + 2]); return d; };
     pieces.forEach((p, pi) => {
-      const cuts = [0], pe = p.o + (p.n - 1) * 4, ring = near(p.o, A[pe], A[pe + 2]);
+      const cuts = [0], pe = p.o + (p.n - 1) * ST, ring = near(p.o, A[pe], A[pe + 2]);
       for (let k = 1; k < p.n - 1; k++) {
-        const x = A[p.o + k * 4], y = A[p.o + k * 4 + 1], z = A[p.o + k * 4 + 2]; let hit = false;
+        const x = A[p.o + k * ST], y = A[p.o + k * ST + 1], z = A[p.o + k * ST + 2]; let hit = false;
         for (let dx = -0.5; dx <= 0.5 && !hit; dx += 0.5) for (let dz = -0.5; dz <= 0.5 && !hit; dz += 0.5) {
           const l = grid.get(cell(x + dx, z + dz)); if (!l) continue;
           for (let j = 0; j < l.length; j += 2) {
             const self = l[j] === pi;
             if (self && (ring || path(p, k, l[j + 1]) < 3)) continue;
-            const q = pieces[l[j]], o = q.o + l[j + 1] * 4;
+            const q = pieces[l[j]], o = q.o + l[j + 1] * ST;
             if ((q.cls >= 10) !== (p.cls >= 10)) continue;                    // trilho só emenda com trilho, via com via
             if (!near(o, x, z) || Math.abs(A[o + 1] - y) >= 1.5) continue;
             if (!self && (near(p.o, A[o], A[o + 2]) || near(pe, A[o], A[o + 2]))) continue; // esse nó é a minha ponta
@@ -114,10 +118,10 @@ export class Net {
       for (let ci = 0; ci < cuts.length - 1; ci++) {
         const k0 = cuts[ci], n = cuts[ci + 1] - k0 + 1;
         const e = { id: this.eid++, cls: p.cls, rank: RANK[p.cls] ?? 0, lanes: Math.max(1, Math.round(p.lanes)), lw: p.lw, w: p.w, ow: p.ow, kind: p.kind, ramp: p.ramp, n,
-          x: new Float32Array(n), y: new Float32Array(n), z: new Float32Array(n), sc: new Float32Array(n), vk: new Float32Array(n), tx: new Float32Array(n), tz: new Float32Array(n), cum: new Float32Array(n), len: 0,
+          x: new Float32Array(n), y: new Float32Array(n), z: new Float32Array(n), sc: new Float32Array(n), pv: new Float32Array(n), dp: new Float32Array(n), dm: new Float32Array(n), vk: new Float32Array(n), tx: new Float32Array(n), tz: new Float32Array(n), cum: new Float32Array(n), len: 0,
           na: null, nb: null, ena: null, enb: null, q: [[], []], dead: false };
         for (let k = 0; k < n; k++) {
-          const o = p.o + (k0 + k) * 4; e.x[k] = A[o] + ox; e.y[k] = A[o + 1]; e.z[k] = A[o + 2] + oz; e.sc[k] = A[o + 3] || 1;
+          const o = p.o + (k0 + k) * ST; e.x[k] = A[o] + ox; e.y[k] = A[o + 1]; e.z[k] = A[o + 2] + oz; e.sc[k] = A[o + 3] || 1; e.pv[k] = A[o + 4] || e.sc[k]; e.dp[k] = A[o + 5]; e.dm[k] = A[o + 6];
           if (k) e.cum[k] = e.cum[k - 1] + Math.hypot(e.x[k] - e.x[k - 1], e.z[k] - e.z[k - 1]);
         }
         e.len = e.cum[n - 1];
@@ -253,10 +257,10 @@ export class Net {
       if (!W) {
         const n = ch.reduce((a, c) => a + c.n - 1, 1);
         W = { id: this.eid++, cls: e.cls, rank: e.rank, lanes: e.lanes, lw: e.lw, w: e.w, ow: e.ow, kind: e.kind, ramp: e.ramp, n,
-          x: new Float32Array(n), y: new Float32Array(n), z: new Float32Array(n), sc: new Float32Array(n), vk: new Float32Array(n), tx: new Float32Array(n), tz: new Float32Array(n), cum: new Float32Array(n), len: 0,
+          x: new Float32Array(n), y: new Float32Array(n), z: new Float32Array(n), sc: new Float32Array(n), pv: new Float32Array(n), dp: new Float32Array(n), dm: new Float32Array(n), vk: new Float32Array(n), tx: new Float32Array(n), tz: new Float32Array(n), cum: new Float32Array(n), len: 0,
           na: null, nb: null, ena: null, enb: null, q: [[], []], dead: false, parts: [], openA: e.openA, openB: ch[ch.length - 1].openB, nd: e.nd, lwd: e.lwd, th: e.th, mx: 0, mz: 0 };
         let o = 0;
-        for (const c of ch) { const k0 = o ? 1 : 0; for (let k = k0; k < c.n; k++, o++) { W.x[o] = c.x[k]; W.y[o] = c.y[k]; W.z[o] = c.z[k]; W.sc[o] = c.sc[k]; } }
+        for (const c of ch) { const k0 = o ? 1 : 0; for (let k = k0; k < c.n; k++, o++) { W.x[o] = c.x[k]; W.y[o] = c.y[k]; W.z[o] = c.z[k]; W.sc[o] = c.sc[k]; W.pv[o] = c.pv[k]; W.dp[o] = c.dp[k]; W.dm[o] = c.dm[k]; } }
         retan(W); curveSpeed(W);
         let off = 0; for (const c of ch) { W.parts.push({ e: c, off }); off += c.len; }
         this.welds.set(key, W);
@@ -629,11 +633,80 @@ export class Net {
       retan(e); const L = e.n - 1;
       e.ena.dx = e.tx[0]; e.ena.dz = e.tz[0]; e.enb.dx = -e.tx[L]; e.enb.dz = -e.tz[L];
     }
-    // faixa de pedestres e linha de retenção;
-    // pontos de entrada e de saída de cada braço na área do cruzamento (conflito entre movimentos)
+    // FAIXA DE PEDESTRES (CTB / MBST vol. IV): atravessa a pista do braço onde ela já é só dela — depois da borda
+    // de TODA outra pista que chega ao nó, pelo ângulo real entre as duas (em cruzamento oblíquo ou em "Y" a borda
+    // da outra pista fica bem mais longe que meia largura) — e o trecho tem de comportar, de ponta a ponta, as
+    // faixas, as linhas de retenção e um carro entre elas. Assim ela nunca cai dentro de outra pista, sobre a ilha
+    // ou a calçada entre dois braços, nem sobre a faixa de outro braço ou da outra ponta do mesmo trecho.
+    const zb = +this.P.zebraBack || 0, ZMAX = 22;
+    const chord = (en) => {                                                    // rumo do braço nos primeiros metros (o 1º segmento pode ser ruído)
+      const e = en.edge, d = Math.min(12, e.len * 0.5), s = en.end === 0 ? d : e.len - d; let k = 0;
+      while (k < e.n - 2 && e.cum[k + 1] < s) k++;
+      const t = Math.min(1, Math.max(0, (s - e.cum[k]) / (e.cum[k + 1] - e.cum[k] || 1))), L = en.end === 0 ? 0 : e.n - 1;
+      const x = e.x[k] + (e.x[k + 1] - e.x[k]) * t - e.x[L], z = e.z[k] + (e.z[k + 1] - e.z[k]) * t - e.z[L], l = Math.hypot(x, z) || 1;
+      return [x / l, z / l];
+    };
     for (const n of this.nodes) {
       for (const en of n.e) en.ang = Math.atan2(en.dz, en.dx);
       n.e.sort((a, b) => a.ang - b.ang);
+      const ve = n.e.filter((en) => en.edge.cls <= BUSWAY), dir = new Map(ve.map((en) => [en, chord(en)]));
+      for (const en of n.e) {
+        const e = en.edge;
+        en.zebra = n.ve >= 3 && e.cls <= BUSWAY && !e.kind && !e.ramp && e.rank < 5 && (n.ctl ? en.ph >= 0 : en.stop > 0 || n.r0 <= 2);
+        en.xd = en.sd; if (!en.zebra) continue;
+        // distância ao nó a partir da qual a pista deste braço (meia largura h) não toca a de outro braço: a borda do
+        // lado do outro braço, a h do eixo, sai da pista dele (meia largura ho, +1,2 m de folga) em (ho + 1,2 + h·cosθ) / senθ
+        const [ax, az] = dir.get(en), h = e.w / 2; let zc = en.sd;
+        for (const o of ve) {
+          if (o === en) continue;
+          const [bx, bz] = dir.get(o), c = ax * bx + az * bz; if (c < -0.87) continue;   // a mesma via seguindo em frente
+          zc = Math.max(zc, (o.edge.w / 2 + 1.2 + h * c) / Math.max(0.05, Math.sqrt(Math.max(0, 1 - c * c))));
+        }
+        if (zc > ZMAX) { en.zebra = false; continue; }                         // braços quase paralelos / pista duplicada: não há onde pôr
+        const zd = zb > 0 ? Math.min(zb, Math.max(0, e.len * 0.45 - zc - 4.4)) : Math.max(-1.5, zb);   // o que cabe do recuo pedido
+        en.xd = zc + 1.7 + zd;                                                 // eixo da faixa (ela ocupa xd ± 1,5 m)
+      }
+    }
+    // o trecho reparte o comprimento entre as duas pontas: faixa + retenção (xd + 3,2) ou só a retenção (sd), e um
+    // carro (6 m) entre elas. Não cabe: sai a faixa da ponta menos importante (sem semáforo, via menor), e se ainda
+    // não couber, a outra também
+    const occ = (en) => (en.zebra ? en.xd + 3.2 : en.edge.na === en.edge.nb ? 0 : (en.end === 0 ? en.edge.na : en.edge.nb).ve >= 3 ? en.sd : 0);
+    for (const e of this.edges) {
+      const a = e.ena, b = e.enb;
+      while ((a.zebra || b.zebra) && occ(a) + occ(b) + 6 > e.len) {
+        if (!(a.zebra && b.zebra)) { (a.zebra ? a : b).zebra = false; break; }
+        const pa = (e.na.ctl ? 100 : 0) + e.na.r0, pb = (e.nb.ctl ? 100 : 0) + e.nb.r0;
+        (pa > pb || (pa === pb && a.xd <= b.xd) ? b : a).zebra = false;
+      }
+    }
+    // nós próximos (cruzamentos a poucos metros, em ângulo): uma faixa nunca sobre outra — fica a do nó mais
+    // importante (com semáforo, via maior), e entre iguais a mais perto do seu nó
+    {
+      const Z = [], ag = { k: 0 }, prio = (en) => ((en.end === 0 ? en.edge.na : en.edge.nb).ctl ? 100 : 0) + (en.end === 0 ? en.edge.na : en.edge.nb).r0;
+      for (const e of this.edges) for (const en of [e.ena, e.enb]) {
+        if (!en.zebra) continue;
+        const p = sample(e, en.end === 0 ? en.xd : e.len - en.xd, ag), h = (e.w / 2) * (p.pv || 1), C = [];
+        for (const [c, s] of [[-h, -1.5], [h, -1.5], [h, 1.5], [-h, 1.5]]) C.push([p.x - p.tz * c + p.tx * s, p.z + p.tx * c + p.tz * s]);
+        Z.push({ en, C, x: p.x, z: p.z, r: Math.hypot(h, 1.5), p: prio(en) });
+      }
+      const sep = (A, B) => { for (const P of [A, B]) for (let i = 0; i < 4; i++) {
+        const a = P[i], b = P[(i + 1) % 4], ax = a[1] - b[1], az = b[0] - a[0]; let a0 = Infinity, a1 = -Infinity, b0 = Infinity, b1 = -Infinity;
+        for (const q of A) { const d = q[0] * ax + q[1] * az; a0 = Math.min(a0, d); a1 = Math.max(a1, d); }
+        for (const q of B) { const d = q[0] * ax + q[1] * az; b0 = Math.min(b0, d); b1 = Math.max(b1, d); }
+        if (a1 <= b0 || b1 <= a0) return true;
+      } return false; };
+      Z.sort((a, b) => b.p - a.p || a.en.xd - b.en.xd);
+      const grid = new Map(), G = 32;
+      for (const z of Z) {
+        const gx = Math.floor(z.x / G), gz = Math.floor(z.z / G); let hit = false;
+        for (let i = -1; i <= 1 && !hit; i++) for (let j = -1; j <= 1 && !hit; j++) for (const o of grid.get((gx + i) * 65536 + gz + j) || [])
+          if (Math.hypot(o.x - z.x, o.z - z.z) < o.r + z.r && !sep(o.C, z.C)) { hit = true; break; }
+        if (hit) { z.en.zebra = false; continue; }
+        const k = gx * 65536 + gz; let l = grid.get(k); if (!l) grid.set(k, (l = [])); l.push(z);
+      }
+    }
+    // linha de retenção; pontos de entrada e de saída de cada braço na área do cruzamento (conflito entre movimentos)
+    for (const n of this.nodes) {
       n.e.forEach((en) => {
         const e = en.edge;
         // pistas que chegam quase paralelas (junção em ângulo fechado): as duas se sobrepõem antes do nó, numa zona de entrelaçamento
@@ -648,10 +721,8 @@ export class Net {
         }
         // recuos configuráveis: zb afasta a faixa de pedestres da via cruzada; sb afasta a retenção (e o semáforo)
         // da faixa, só nos braços com semáforo. O trecho curto limita os dois, e a retenção nunca fica sobre a faixa.
-        const zb = +this.P.zebraBack || 0, sb = n.ctl && en.ph >= 0 ? +this.P.sigBack || 0 : 0;
-        en.zebra = n.ve >= 3 && e.cls <= BUSWAY && !e.kind && !e.ramp && e.rank < 5 && e.len > 2 * en.sd + 16 && (n.ctl ? en.ph >= 0 : en.stop > 0 || n.r0 <= 2);
-        const zd = !en.zebra ? 0 : zb > 0 ? Math.min(zb, Math.max(0, e.len * 0.45 - en.sd - 4.4)) : Math.max(-1.5, zb);   // o que cabe do recuo pedido
-        en.xd = Math.min(en.sd + 1.7 + zd, e.len / 2);       // eixo da faixa de pedestres
+        const sb = n.ctl && en.ph >= 0 ? +this.P.sigBack || 0 : 0;
+        if (!en.zebra) en.xd = en.sd;                         // eixo da faixa de pedestres (calculado acima)
         const base = en.zebra ? en.xd + 2.7 : en.sd, lim = Math.max(base, e.len * 0.45);
         en.sl = Math.max(Math.min(base + sb, lim), en.zebra ? en.xd + 1.9 : Math.min(en.sd, 2), en.yd || 0);   // linha de retenção: onde para a frente do carro
         // braço pelo qual se chega a este trecho vindo "em frente" (para enxergar quem vem mais atrás na mesma via)

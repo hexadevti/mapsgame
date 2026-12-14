@@ -14,6 +14,7 @@
 
 import * as THREE from 'three';
 import { fetchRoute } from './trip.js';
+import { tag } from '../debug/inspect.js';
 import { MAXV, MAXC, TP_DEFS, tpDefaults, regionOf, VTYPES, RAILT, RAIL_KEYS, LAMP, GB as GB0 } from './common.js';
 
 const TP_STORE = 'mapsgame.traffic.v1';
@@ -295,7 +296,8 @@ class VehView {
       const T = { ...t, geo: GEO[t.id]() };
       const mk = (geo, mat) => { const m = new THREE.InstancedMesh(geo, mat, MAXV); m.count = 0; m.frustumCulled = false; m.visible = false; this.group.add(m); return m; };
       T.paint = mk(T.geo[0], this.matPaint); T.detail = mk(T.geo[1], this.matDetail); T.glow = mk(T.kp ? glowGeo(T.L, T.W, false, T.part ? 2 : 1).translate(0, 0, -T.kp) : glowGeo(T.L, T.W, T.moto), this.matGlow);
-      if (T.geo[2]) { T.body = mk(T.geo[2], this.matDetail); T.body.instanceMatrix = T.paint.instanceMatrix; T.body.receiveShadow = true; }   // sem cor por veículo, em todos (perto e longe)
+      tag(T.paint, 'veh:' + t.id); tag(T.detail, 'veh:' + t.id); tag(T.glow, 'veh:glow');
+      if (T.geo[2]) { T.body = mk(T.geo[2], this.matDetail); tag(T.body, 'veh:' + t.id); T.body.instanceMatrix = T.paint.instanceMatrix; T.body.receiveShadow = true; }   // sem cor por veículo, em todos (perto e longe)
       T.paint.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(MAXV * 3), 3);
       T.detail.instanceMatrix = T.paint.instanceMatrix; T.glow.instanceMatrix = T.paint.instanceMatrix;
       T.paint.receiveShadow = true; T.detail.receiveShadow = true; T.glow.renderOrder = 3;
@@ -303,6 +305,7 @@ class VehView {
     });
     this.shadow = new THREE.InstancedMesh(new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2), this.matShadow, MAXV);
     this.shadow.count = 0; this.shadow.frustumCulled = false; this.shadow.renderOrder = 2; this.shadow.visible = false; this.group.add(this.shadow);
+    tag(this.shadow, 'veh:shadow');
   }
   dispose() {
     this.scene.remove(this.group);
@@ -340,6 +343,7 @@ class TrainView {
       const T = RAILT[k], geo = railCarGeo(T);
       const mk = (g) => { const m = new THREE.InstancedMesh(g, this.mat, MAXC); m.count = 0; m.frustumCulled = false; m.receiveShadow = true; m.visible = false; this.group.add(m); return m; };
       const paint = mk(geo[0]), detail = mk(geo[1]);
+      tag(paint, 'train:' + k); tag(detail, 'train:' + k);
       paint.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(MAXC * 3), 3); detail.instanceMatrix = paint.instanceMatrix;
       return { geo, paint, detail };
     });
@@ -384,12 +388,12 @@ class FurnView {
   load(f) {
     this.clear(); this.ver = f.ver; this.heads = f.heads; this.dheads = f.dheads; this.codes = new Int16Array(f.nCtl).fill(-1); this.dcodes = new Int16Array(f.nCtl).fill(-1); this.count = f.count;
     if (!f.geo) return;
-    const add = (a, mat, shadow) => { if (!a) return null; const m = new THREE.Mesh(toGeo(a), mat); m.frustumCulled = false; m.receiveShadow = shadow; this.group.add(m); this.meshes.push(m); return m; };
-    add(f.geo.poles, this.matPole, true); add(f.geo.marks, this.matMark, true); add(f.geo.signs, this.matSign, true);
-    this.lamps = add(f.geo.lamps, this.matLamp, false); this.halo = add(f.geo.halo, this.matHalo, false);
+    const add = (a, mat, shadow, key) => { if (!a) return null; const m = new THREE.Mesh(toGeo(a), mat); tag(m, key); m.frustumCulled = false; m.receiveShadow = shadow; this.group.add(m); this.meshes.push(m); return m; };
+    add(f.geo.poles, this.matPole, true, 'furn:poles'); add(f.geo.marks, this.matMark, true, 'furn:marks'); add(f.geo.signs, this.matSign, true, 'furn:signs');
+    this.lamps = add(f.geo.lamps, this.matLamp, false, 'furn:lamps'); this.halo = add(f.geo.halo, this.matHalo, false, 'furn:halo');
     if (this.halo) this.halo.renderOrder = 3;
-    const dbg = add(f.geo.dbg, this.matDbg, false); if (dbg) dbg.renderOrder = 1000;
-    this.dlive = add(f.geo.dlive, this.matDbg, false); if (this.dlive) this.dlive.renderOrder = 1001;
+    const dbg = add(f.geo.dbg, this.matDbg, false, 'furn:dbg'); if (dbg) dbg.renderOrder = 1000;
+    this.dlive = add(f.geo.dlive, this.matDbg, false, 'furn:dlive'); if (this.dlive) this.dlive.renderOrder = 1001;
   }
   // acende as luzes conforme o estado de cada semáforo (só os que mudaram)
   apply(sig, ver, night) {
@@ -434,6 +438,7 @@ class PathView {
     g.setAttribute('position', new THREE.BufferAttribute(this.pos, 3).setUsage(THREE.DynamicDrawUsage)); g.setAttribute('color', new THREE.BufferAttribute(this.col, 3).setUsage(THREE.DynamicDrawUsage));
     this.mat = new THREE.MeshBasicMaterial({ vertexColors: true, depthTest: false, depthWrite: false, fog: false, toneMapped: false, side: THREE.DoubleSide, transparent: true, opacity: 0.9 });
     this.mesh = new THREE.Mesh(g, this.mat); this.mesh.frustumCulled = false; this.mesh.renderOrder = 1002; this.mesh.visible = false; scene.add(this.mesh);
+    tag(this.mesh, 'path');
   }
   dispose() { this.scene.remove(this.mesh); this.mesh.geometry.dispose(); this.mat.dispose(); }
   tri(a, b, c, col) { if (this.n + 3 > PATH_MAX) return; for (const p of [a, b, c]) { const o = this.n++ * 3; this.pos[o] = p[0]; this.pos[o + 1] = p[1]; this.pos[o + 2] = p[2]; this.col[o] = col[0]; this.col[o + 1] = col[1]; this.col[o + 2] = col[2]; } }
@@ -628,7 +633,7 @@ function tick(kind, ctx, dt) {
 // estado inicial de um item novo: o da camada antiga que ele substitui, se o navegador tiver guardado
 let old = {};
 try { old = JSON.parse(localStorage.getItem('mapsgame.layers.v1') || '{}'); } catch { /* sem armazenamento */ }
-const mk = (kind, was, name, desc) => ({ id: 'life-' + kind, group: 'Vida', name, desc, default: old[was] ?? true, enable: (ctx) => enable(kind, ctx), disable: () => disable(kind), update: (ctx, dt) => tick(kind, ctx, dt) });
+const mk = (kind, was, name, desc, group = 'Trânsito') => ({ id: 'life-' + kind, group, name, desc, default: old[was] ?? true, enable: (ctx) => enable(kind, ctx), disable: () => disable(kind), update: (ctx, dt) => tick(kind, ctx, dt) });
 
 export const lifeLayers = [
   mk('cars', 'life-veh', 'Carros', 'carros, SUVs, picapes e vans nas faixas, na mão do país; volume pela hora do dia, faróis à noite (precisa de "Ruas realistas")'),
@@ -636,9 +641,9 @@ export const lifeLayers = [
   mk('bus', 'life-veh', 'Ônibus', 'ônibus nas avenidas e nos corredores exclusivos'),
   mk('trucks', 'life-veh', 'Caminhões', 'caminhões e carretas, mais fora do horário de pico'),
   mk('rail', 'life-rail', 'Trens e metrôs', 'trens, metrôs e bondes andando nos trilhos de superfície e elevados (o trecho subterrâneo não aparece)'),
-  mk('sig', 'life-furn', 'Semáforos', 'semáforos funcionando nos cruzamentos importantes (desligado, os carros continuam obedecendo o sinal)'),
-  mk('signs', 'life-furn', 'Placas', 'placas de PARE, de preferência e de velocidade do país'),
-  mk('marks', 'life-furn', 'Faixas de pedestres', 'faixas de pedestres e linhas de retenção pintadas no asfalto'),
+  mk('sig', 'life-furn', 'Semáforos', 'semáforos funcionando nos cruzamentos importantes (desligado, os carros continuam obedecendo o sinal)', 'Sinalização e iluminação'),
+  mk('signs', 'life-furn', 'Placas', 'placas de PARE, de preferência e de velocidade do país', 'Sinalização e iluminação'),
+  mk('marks', 'life-furn', 'Faixas de pedestres', 'faixas de pedestres e linhas de retenção pintadas no asfalto', 'Sinalização e iluminação'),
 ];
 
 /** depuração do trânsito por cima do 3D (semáforos ao vivo, PARE, preferência…): ligada pela camada "Mapa das vias" */

@@ -10,6 +10,7 @@
 import * as THREE from 'three';
 import { GB, hexLin } from '../life/common.js';
 import { POST, WIRE } from '../engine/lighting.js';
+import { tag } from '../debug/inspect.js';
 
 const PS = 9, WS = 8; // por poste: [x, y, z, ax, az, tipo, H, nx, nz]; por fio: [x0, y0, z0, x1, y1, z1, tipo, H]
 const COLUMN_H = 10, TOWER_H = 30; // altura em que a coluna e a torre são modeladas (a instância escala para a H dela)
@@ -162,8 +163,9 @@ function build(c) {
     body.castShadow = body.receiveShadow = true;
     body.userData.tower = type === POST.TOWER || type === POST.BARE; // apoio só de rede: some com ela
     if (type === POST.POLE || type === POST.POLE_TR) body.userData.net = m[0];
+    tag(body, type === POST.TOWER || type === POST.BARE ? 'light:tower' : 'light:post');
     g.add(body);
-    if (m[1]) { const lens = new THREE.InstancedMesh(m[1], st.matLens, ids.length); lens.instanceMatrix = body.instanceMatrix; g.add(lens); }
+    if (m[1]) { const lens = new THREE.InstancedMesh(m[1], st.matLens, ids.length); lens.instanceMatrix = body.instanceMatrix; tag(lens, 'light:lens'); g.add(lens); }
   }
   let pool = null, halo = null;
   if (lit.length) {
@@ -187,6 +189,7 @@ function build(c) {
     pool.renderOrder = 3;
     const hg = new THREE.BufferGeometry(); hg.setAttribute('position', new THREE.BufferAttribute(hp, 3));
     halo = new THREE.Points(hg, st.matHalo); halo.renderOrder = 4;
+    tag(pool, 'light:pool'); tag(halo, 'light:halo');
     g.add(pool, halo);
   }
   let wires = null;
@@ -198,12 +201,14 @@ function build(c) {
       const wg = new THREE.BufferGeometry(); wg.setAttribute('position', new THREE.BufferAttribute(new Float32Array(out), 3));
       wires = new THREE.LineSegments(wg, st.matWire);
       wires.frustumCulled = false; // um vão de transmissão passa longe da borda do bloco; o bloco já some inteiro quando sai da vista
+      tag(wires, 'light:wires');
       g.add(wires);
     }
   }
   // o bloco inteiro some de uma vez quando sai da vista (a folga cobre torre e fio que passam da borda)
   const sphere = new THREE.Sphere(new THREE.Vector3(x0 + c.box.S / 2, yMid, z0 + c.box.S / 2), c.box.S * 1.6);
   for (const m of g.children) { if (m.geometry) m.geometry.boundingSphere = sphere; m.boundingSphere = sphere; m.matrixAutoUpdate = false; }
+  g.userData.chunk = c.key;
   st.group.add(g);
   return { lights: P, wiresSrc: W, g, pool, halo, wires, own: [halo?.geometry, wires?.geometry].filter(Boolean) };
 }
@@ -215,7 +220,7 @@ function drop(b) {
 }
 
 export const lightingLayer = {
-  id: 'lighting', group: 'Mundo', name: 'Iluminação pública', default: true,
+  id: 'lighting', group: 'Sinalização e iluminação', name: 'Iluminação pública', default: true,
   desc: 'postes de luz nas ruas, acesos à noite: as luminárias mapeadas (Overture/OpenStreetMap) e, onde o mapa não tem, uma a cada ~35 m pela norma de iluminação viária. Onde a rede é aérea (Brasil, Japão, parte dos EUA…) o poste leva os fios; onde é enterrada (Europa), só a luminária',
   enable(ctx) { st ??= setup(ctx); st.group.visible = true; ctx.world.setOption('lighting', true); },
   disable(ctx) {
@@ -253,7 +258,7 @@ export const lightingLayer = {
 };
 
 export const powerLayer = {
-  id: 'lighting-wires', group: 'Mundo', parent: 'lighting', name: 'Rede elétrica aérea', default: true,
+  id: 'lighting-wires', group: 'Sinalização e iluminação', parent: 'lighting', name: 'Rede elétrica aérea', default: true,
   desc: 'os fios entre os postes (onde a distribuição é aérea) e as linhas de transmissão com as torres, que vêm do mapa (Overture/OpenStreetMap)',
   enable() { wiresOn = true; },
   disable() { wiresOn = false; },

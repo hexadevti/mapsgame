@@ -5,6 +5,7 @@
 // Coordenadas do mundo: metros a partir da origem escolhida; x = leste, y = altura, z = sul.
 
 import * as THREE from 'three';
+import { tag } from '../debug/inspect.js';
 
 const C = 40075016.686;
 const DEG = Math.PI / 180;
@@ -13,8 +14,12 @@ const SPLIT = 1.25;          // divide o tile quando a câmera está a menos de 
 const HOT_K = 3;             // um ponto de interesse (world.hot) pesa como a câmera HOT_K× mais longe: detalhe máximo até ~450 m dele
 const MAX_CACHED = 80;      // blocos guardados (visíveis ou não) antes de descartar os mais antigos
 const BUILD_BUDGET_MS = 6;   // tempo por quadro para transformar blocos recebidos em malhas
+const STALL_MS = 20000;      // bloco montando há mais que isso: avisa na tela
+const HUNG_MS = 180000;      // e há mais que isso: o worker é dado como travado e reiniciado
 
 const key = (z, x, y) => `${z}/${x}/${y}`;
+// compara chaves de ordem de carga ([trecho, desempate, substituto/detalhe, bloco]) em ordem lexicográfica
+const cmpOrder = (a, b) => (a[0] - b[0]) || (a[1] - b[1]) || (a[2] - b[2]);
 
 export class World {
   constructor(scene, renderer) {
@@ -31,13 +36,8 @@ export class World {
     this.changed = false;        // conjunto visível mudou (para refazer sombra)
 
     const n = Math.max(2, Math.min(4, (navigator.hardwareConcurrency || 4) - 2));
-    this.workers = Array.from({ length: n }, () => {
-      const w = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
-      w.onmessage = (e) => this.onMessage(e.data);
-      w.onerror = (e) => console.error('[worker]', e.message);
-      w.busy = 0;
-      return w;
-    });
+    this.events = [];            // [{ t, kind, text }] problemas recentes (ver health())
+    this.workers = Array.from({ length: n }, (_, i) => this.makeWorker(i));
 
     const aniso = Math.min(8, renderer.capabilities.getMaxAnisotropy());
     this.aniso = aniso;
@@ -53,9 +53,11 @@ export class World {
     this.matWater.defines = { A_WATER: 1, A_WATER_FLAT: 1 };
     // pontes, pilares, muros e emboques (camada "Ruas realistas"): projetam sombra
     this.matStruct = new THREE.MeshLambertMaterial({ vertexColors: true });
+    // calçada: decalque do chão — desenhada logo depois dele e sem gravar profundidade, para tudo o mais ficar por cima
+    this.matWalk = new THREE.MeshLambertMaterial({ vertexColors: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 });
     // camada "Mapa das vias" (depuração): eixos do dado de origem, sempre por cima do 3D
     this.matDbg = new THREE.MeshBasicMaterial({ vertexColors: true, depthTest: false, depthWrite: false, fog: false, toneMapped: false, side: THREE.DoubleSide, transparent: true, opacity: 0.9 });
-    this.opts = { realRoads: false, riverBeds: false, estHeights: false, overture: false, satVeg: false, satGround: false, airports: false, roadMap: false, roadSkip: '', life: false, lifeZ: 16, parking: false, lighting: false,
+    this.opts = { realRoads: false, riverBeds: false, estHeights: false, overture: false, satVeg: false, satGround: false, airports: false, roadMap: false, roadSkip: '', life: false, lifeZ: 16, parking: false, lighting: false, sidewalk: false,
       disk: typeof location === 'undefined' || !new URLSearchParams(location.search).has('nodisk') }; // blocos montados em disco (?nodisk desliga)
     // manta das copas (vegetação pela foto de satélite): facetada, cor por vértice
     this.matCanopy = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
@@ -87,13 +89,23 @@ export class World {
       if (old.life) for (const c of this.chunks.values()) if (c.z >= Math.min(old.lifeZ, v) && c.z < Math.max(old.lifeZ, v)) c.stale = true;
       return;
     }
+    // calçada: é uma malha só dela (decalque do chão), então desligar é só esconder e religar é só mostrar;
+    // só é refeito o bloco que foi montado sem ela
+    if (k === 'sidewalk') {
+      for (const c of this.chunks.values()) {
+        if (c.walk) c.walk.visible = v;
+        if (v && c.z === MAX_Z && !(c.loading ? c.reqWalk : c.walkOpt)) c.stale = true;
+      }
+      this.changed = true;
+      return;
+    }
     for (const c of this.chunks.values()) if (k === 'riverBeds' || k === 'estHeights' || k === 'overture' || k === 'satVeg' || k === 'satGround' || k === 'airports' || k === 'roadSkip' || c.z === MAX_Z || (k === 'life' && c.z >= this.opts.lifeZ)) c.stale = true; // leito dos rios muda o relevo, e a altura estimada os prédios, de todos os níveis
   }
   /** opções que valem para o bloco z (a rede do trânsito só até o zoom mínimo dela): o que vai para o worker e para a chave do disco */
   optsFor(z) {
     const { lifeZ, ...o } = this.opts;
     if (o.life && z < lifeZ) o.life = false;
-    if (z < MAX_Z) o.parking = o.lighting = false; // carros estacionados e postes só no bloco detalhado
+    if (z < MAX_Z) o.parking = o.lighting = o.sidewalk = false; // carros estacionados, postes e calçada só no bloco detalhado
     return o;
   }
 
@@ -120,6 +132,60 @@ export class World {
   }
 
   // ------------------------------------------------------------ workers
+  makeWorker(i) {
+    const w = new Worker(new URL('./worker.js', import.meta.url), { type: 'module' });
+    w.onmessage = (e) => this.onMessage(e.data);
+    w.onerror = (e) => { console.error('[worker]', e.message); this.restartWorker(w, `um montador de blocos quebrou (${e.message || 'erro'})`); };
+    w.onmessageerror = () => this.note('fail', 'resposta ilegível de um montador de blocos');
+    w.busy = 0; w.slot = i;
+    return w;
+  }
+  /** Troca um worker quebrado ou travado por um novo; os blocos que estavam com ele voltam para a fila. */
+  restartWorker(w, why) {
+    if (this.workers[w.slot] !== w) return; // já trocado
+    this.note('worker', `${why} — reiniciado`);
+    try { w.terminate(); } catch { /* já morto */ }
+    for (const [id, c] of this.byId ?? []) {
+      if (c.worker !== w) continue;
+      this.byId.delete(id);
+      c.loading = false;
+      if (c.state !== 'ready') { c.state = 'failed'; c.retryAt = performance.now() + 500; }
+    }
+    this.workers[w.slot] = this.makeWorker(w.slot);
+  }
+  note(kind, text) {
+    const now = performance.now();
+    this.events.push({ t: now, kind, text });
+    while (this.events.length > 50 || (this.events.length && now - this.events[0].t > 60000)) this.events.shift();
+  }
+  /**
+   * Situação da carga para a interface: null se está tudo andando, senão { level: 'warn' | 'error', text }.
+   * Olha: conexão, worker reiniciado, bloco montando há muito tempo, blocos que falharam, dados de rede que faltaram.
+   */
+  health() {
+    const now = performance.now(), recent = (kind, ms) => this.events.filter((e) => e.kind === kind && now - e.t < ms);
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return { level: 'error', text: 'Sem conexão com a internet — os blocos novos não carregam' };
+    const wk = recent('worker', 15000);
+    if (wk.length) return { level: 'error', text: wk[wk.length - 1].text };
+    // bloco preso: montando há mais de STALL_MS. Passou de HUNG_MS, o worker é dado como travado e reiniciado
+    // conta do momento em que o worker COMEÇOU o bloco (mensagem 'stage'), não do pedido: o que espera na fila
+    // atrás de outro não está lento
+    let oldest = null;
+    for (const c of this.byId?.values() ?? []) if (c.startAt && (!oldest || c.startAt < oldest.startAt)) oldest = c;
+    const age = oldest ? Math.round((now - oldest.startAt) / 1000) : 0;
+    if (oldest && now - oldest.startAt > HUNG_MS) { this.restartWorker(oldest.worker, `bloco ${oldest.key} parado há ${age} s em ${oldest.stage}`); return this.health(); }
+    const fails = recent('fail', 10000);
+    if (fails.length) return { level: 'error', text: `Falha ao montar ${fails.length} bloco(s): ${fails[fails.length - 1].text} — tentando de novo` };
+    if (oldest && now - oldest.startAt > STALL_MS) return { level: 'warn', text: `Montagem lenta: bloco ${oldest.key} há ${age} s (${oldest.stage}${oldest.stage === 'modelo de ruas' ? ' — o tile z14 inteiro é montado uma vez, depois os vizinhos saem rápido' : ''})` };
+    const soft = recent('soft', 15000);
+    if (soft.length) return { level: 'warn', text: `Dados da rede faltaram em ${soft.length} bloco(s) — montados incompletos (sem esses dados)` };
+    return null;
+  }
+  /** o bloco deste nível monta a malha de ruas com o modelo do tile z14 (ver buildChunk no worker) */
+  needsModel(z) {
+    const o = this.opts;
+    return !!o.realRoads && (z === MAX_Z || (!!o.life && z >= o.lifeZ));
+  }
   workerFor(z, x, y, alt = 0) {
     // irmãos do mesmo tile vetorial z14 vão para o mesmo worker: o modelo de ruas do tile (~150 MB) é montado
     // e guardado num worker só. Em grade (x + 2y): tiles vizinhos caem em workers diferentes.
@@ -134,16 +200,19 @@ export class World {
     }
     const c = this.byId?.get(msg.id);
     if (!c) { msg.tex?.close?.(); return; }
+    if (msg.type === 'stage') { c.startAt ||= performance.now(); c.stage = msg.stage; return; }
     this.byId.delete(msg.id);
     c.worker.busy--;
-    c.loading = false;
+    c.loading = false; c.reqAt = c.startAt = 0;
     if (msg.disk) this.stats.disk++;
     if (!msg.ok) {
       console.warn('[bloco]', c.key, msg.error);
+      this.note('fail', `${c.key}: ${String(msg.error).split('\n')[0].slice(0, 120)}`);
       if (c.state === 'ready') return; // refazendo: fica o que já estava
       c.state = 'failed'; c.retryAt = performance.now() + 4000; this.stats.failed++;
       return;
     }
+    if (msg.soft) this.note('soft', c.key);
     this.arrived.push({ c, msg });
   }
   queryHeight(lng, lat) {
@@ -155,19 +224,50 @@ export class World {
   }
 
   // ------------------------------------------------------------ quadtree
-  update(cam, groundY, heading = null) {
+  update(cam, groundY, heading = null, pitch = null, camera = null) {
     if (this.K == null) return;
     const now = performance.now();
+    // o que a câmera enxerga: só isso é montado enquanto faltar bloco na tela; o resto (atrás e aos lados) espera
+    // a vista ficar completa. Sem câmera (ferramentas), tudo conta como à vista.
+    let inView = () => true;
+    if (camera) {
+      const fr = (this.frustum ??= new THREE.Frustum()), m4 = (this.viewM ??= new THREE.Matrix4()), bx = (this.viewBox ??= new THREE.Box3());
+      fr.setFromProjectionMatrix(m4.copy(camera.matrixWorld).invert().premultiply(camera.projectionMatrix));
+      inView = (b) => {
+        bx.min.set(b.x0, groundY - 400, b.z0); bx.max.set(b.x0 + b.S, groundY + 600, b.z0 + b.S);
+        if (fr.intersectsBox(bx)) return true;
+        for (const h of this.hot) if (Math.hypot(Math.max(b.x0 - h.x, 0, h.x - (b.x0 + b.S)), Math.max(b.z0 - h.z, 0, h.z - (b.z0 + b.S))) < 300) return true; // veículo acompanhado
+        return false;
+      };
+    }
     const cx = cam.x, cz = cam.z, hy = Math.max(0, cam.y - groundY);
-    // ordem de carga: do ponto de vista para fora. Prioridade = distância, com peso maior para o que fica
-    // atrás da câmera (até 1,8× bem atrás), para a frente da vista encher primeiro.
+    // ordem de carga: do centro da visão para fora. O centro é o ponto do chão no meio da tela (o raio
+    // central da câmera); com a câmera quase horizontal ele é limitado a uma distância razoável.
+    // Prioridade = distância do bloco a esse ponto, com peso maior para o que fica atrás da câmera
+    // (fora da tela), para a vista encher antes do que não se vê.
     const fx = heading == null ? 0 : Math.sin(heading * Math.PI / 180), fz = heading == null ? 0 : -Math.cos(heading * Math.PI / 180);
-    const prio = (b, dist) => {
+    let lookD = 0;
+    if (heading != null) {
+      const down = -(pitch ?? -35) * Math.PI / 180, far = Math.max(600, hy * 6);
+      lookD = down > 0.01 ? Math.min(far, hy / Math.tan(down)) : far;
+    }
+    const px = cx + fx * lookD, pz = cz + fz * lookD;
+    const prio = (b) => {
+      const d = Math.hypot(Math.max(b.x0 - px, 0, px - (b.x0 + b.S)), Math.max(b.z0 - pz, 0, pz - (b.z0 + b.S)));
       const ox = b.x0 + b.S / 2 - cx, oz = b.z0 + b.S / 2 - cz, l = Math.hypot(ox, oz);
-      if (l < b.S * 0.75) return dist; // bloco em volta da câmera
-      return dist * (1 + 0.4 * (1 - (ox * fx + oz * fz) / l));
+      if (heading == null || l < b.S * 0.75) return d; // bloco em volta da câmera
+      return d * (1 + 0.6 * Math.max(0, -(ox * fx + oz * fz) / l)); // atrás da câmera: até 1,6×
     };
-    this.camXZ = [cx, cz, prio];
+    // ordem por trecho: o trecho é o bloco z15 (≈1 km). Os blocos de um trecho vêm juntos, do centro da visão
+    // para fora; cada bloco chega do worker COMPLETO (prédios, ruas, árvores, iluminação numa resposta só) e só
+    // aparece assim — não há versão simplificada antes. Bloco grosso (z<15) é o próprio trecho.
+    // Chave: [prioridade do trecho, distância do centro do trecho (desempate entre trechos), prioridade do bloco]
+    const order = (z, x, y) => {
+      const own = this.tileBox(z, x, y);
+      const g = z === MAX_Z ? this.tileBox(z - 1, x >> 1, y >> 1) : own;
+      return [prio(g), Math.hypot(g.x0 + g.S / 2 - px, g.z0 + g.S / 2 - pz), prio(own)];
+    };
+    this.camXZ = [cx, cz, order];
     const wantLeaves = [];
     const touched = new Set();
     const self = this;
@@ -188,7 +288,7 @@ export class World {
         if (c?.state === 'ready') return { list: [c], complete: true };
         return { list: parts.flatMap((p) => p.list), complete: false };
       }
-      wantLeaves.push({ z, x, y, k, dist, pri: prio(b, dist) });
+      wantLeaves.push({ z, x, y, k, dist, pri: order(z, x, y), view: inView(b) });
       if (c?.state === 'ready') return { list: [c], complete: true };
       // afastando: os 4 filhos ainda prontos cobrem enquanto este carrega
       const kids = [[2 * x, 2 * y], [2 * x + 1, 2 * y], [2 * x, 2 * y + 1], [2 * x + 1, 2 * y + 1]].map(([a, bb]) => self.chunks.get(key(z + 1, a, bb)));
@@ -214,6 +314,8 @@ export class World {
     for (const c of this.visible) if (!nextVis.has(c)) { c.group.visible = false; this.changed = true; }
     for (const c of nextVis) { if (!c.group.visible) { c.group.visible = true; this.changed = true; } c.used = now; }
     this.visible = nextVis;
+    // o centro da visão já tem bloco pronto na tela (app.js libera o quadro de carga com isso)
+    this.centerReady = [...nextVis].some((c) => { const b = c.box; return px >= b.x0 && px < b.x0 + b.S && pz >= b.z0 && pz < b.z0 + b.S; });
     for (const k of touched) { const c = this.chunks.get(k); if (c) c.used = now; }
 
     // pedidos: os que faltam, mais perto primeiro (fora da vista conta como mais longe)
@@ -221,17 +323,27 @@ export class World {
       const c = this.chunks.get(l.k);
       return !c || (c.state === 'failed' && now > c.retryAt) || (c.stale && c.state === 'ready' && !c.loading);
     });
-    missing.sort((a, b) => a.pri - b.pri);
+    missing.sort((a, b) => (b.view - a.view) || cmpOrder(a.pri, b.pri));
+    // enquanto houver bloco da vista faltando ou em montagem, nada de fora da vista é pedido: os workers ficam
+    // inteiros para a tela. Vista completa → segue com o entorno, do centro para fora.
+    const viewPending = wantLeaves.some((l) => { if (!l.view) return false; const c = this.chunks.get(l.k); return !c || c.loading || c.state !== 'ready'; });
+    if (viewPending) { let n = 0; while (n < missing.length && missing[n].view) n++; missing.length = n; }
     this.missing = missing.length;
-    this.nearMissing = wantLeaves.filter((l) => l.z >= 15 && this.chunks.get(l.k)?.state !== 'ready').length;
+    this.nearMissing = wantLeaves.filter((l) => l.view && l.z >= 15 && this.chunks.get(l.k)?.state !== 'ready').length;
     // só a frente da fila: um bloco longe não pula na frente de um perto. Se o worker preferido (o que já tem
     // o tile vetorial decodificado) estiver ocupado, o bloco perto vai para outro worker livre.
-    const ahead = this.workers.length * 2;
+    // A janela é larga (6 por worker) para worker nenhum ficar parado quando a frente da fila é toda de um tile
+    // z14 só (zoom fechado): os livres adiantam os blocos seguintes.
+    const ahead = this.workers.length * 6;
     for (let i = 0; i < missing.length && i < ahead; i++) {
       const l = missing[i];
+      // bloco que usa o modelo de ruas do tile z14 vai para o worker dono do tile ou para UM reserva: o modelo
+      // (segundos de CPU, centenas de MB) fica em no máximo dois workers. Os outros blocos vão para o mais livre.
       let w = this.workerFor(l.z, l.x, l.y);
-      if (w.busy >= 2) w = this.workerFor(l.z, l.x, l.y, 1); // um único reserva: o modelo de ruas não se espalha por todos
-      if (w.busy >= 2) continue;
+      if (w.busy >= 2) {
+        w = this.needsModel(l.z) ? this.workerFor(l.z, l.x, l.y, 1) : this.workers.reduce((a, b) => (b.busy < a.busy ? b : a));
+        if (w.busy >= 2) continue;
+      }
       this.request(l, w);
     }
 
@@ -249,20 +361,22 @@ export class World {
       this.chunks.set(l.k, c);
     }
     if (c.state !== 'ready') c.state = 'loading';
-    c.loading = true; c.stale = false; c.worker = w; c.gen = this.generation;
+    c.loading = true; c.stale = false; c.worker = w; c.gen = this.generation; c.reqAt = performance.now(); c.startAt = 0; c.stage = 'na fila';
     (this.byId ??= new Map()).set(id, c);
     w.busy++;
     this.stats.requested++;
-    w.postMessage({ type: 'chunk', id, z: l.z, x: l.x, y: l.y, S: b.S, opts: this.optsFor(l.z) });
+    const opts = this.optsFor(l.z);
+    c.reqWalk = opts.sidewalk; // o bloco pedido vem com a calçada? (ver setOption)
+    w.postMessage({ type: 'chunk', id, z: l.z, x: l.x, y: l.y, S: b.S, opts });
   }
 
   // transforma respostas em malhas, com limite de tempo por quadro
   pump() {
     const t0 = performance.now();
     if (this.arrived.length > 1 && this.camXZ) { // monta primeiro o que está mais perto da vista
-      const [cx, cz, prio] = this.camXZ;
-      const p = (c) => { const b = c.box; return prio(b, Math.hypot(Math.max(b.x0 - cx, 0, cx - b.x0 - b.S), Math.max(b.z0 - cz, 0, cz - b.z0 - b.S))); };
-      this.arrived.sort((a, b) => p(a.c) - p(b.c));
+      const order = this.camXZ[2], o = new Map();
+      for (const { c } of this.arrived) o.set(c, order(c.z, c.x, c.y));
+      this.arrived.sort((a, b) => cmpOrder(o.get(a.c), o.get(b.c)));
     }
     while (this.arrived.length && performance.now() - t0 < BUILD_BUDGET_MS) {
       const { c, msg } = this.arrived.shift();
@@ -273,10 +387,12 @@ export class World {
 
   buildMeshes(c, msg) {
     const g = c.group;
+    g.userData.chunk = c.key;
     if (g.children.length) { // bloco refeito: troca as malhas antigas
       for (const o of [...g.children]) { this.disposeObj(o); g.remove(o); }
-      c.bld = c.ground = null;
+      c.bld = c.ground = c.walk = null;
     }
+    c.walkOpt = c.reqWalk;
     const geo = (o) => {
       const bg = new THREE.BufferGeometry();
       bg.setAttribute('position', new THREE.BufferAttribute(o.pos, 3));
@@ -298,36 +414,50 @@ export class World {
     const ground = new THREE.Mesh(geo(msg.ground), groundMat);
     ground.receiveShadow = true;
     ground.userData.ground = true;
+    ground.renderOrder = -2;
+    tag(ground, 'ground', msg.ground);
     g.add(ground);
     c.N = msg.N; c.S = msg.S; c.heights = msg.ground.pos;
     c.net = msg.net || null; // camada "Vida" (life/life.js)
     c.parked = msg.parked || null; // camada "Carros estacionados" (life/parked.js)
     c.lights = msg.lights || null; c.wires = msg.wires || null; // camada "Iluminação pública" (layers/lighting.js)
     c.ground = ground;
+    if (msg.walk) {
+      const w = new THREE.Mesh(geo(msg.walk), this.matWalk);
+      w.receiveShadow = true; w.renderOrder = -1;
+      w.visible = this.opts.sidewalk; // montada com a camada ligada, mas desligada no meio do caminho
+      tag(w, 'walk', msg.walk);
+      g.add(w); c.walk = w;
+    }
     if (msg.roads) {
       const r = new THREE.Mesh(geo(msg.roads), this.matRoad);
       r.receiveShadow = true;
+      tag(r, 'roads', msg.roads);
       g.add(r);
     }
     if (msg.struct) {
       const s = new THREE.Mesh(geo(msg.struct), this.matStruct);
       s.castShadow = true; s.receiveShadow = true;
+      tag(s, 'struct', msg.struct);
       g.add(s);
     }
     if (msg.dbg) {
       const dg = new THREE.Mesh(geo(msg.dbg), this.matDbg);
       dg.renderOrder = 999;
+      tag(dg, 'roadmap', msg.dbg);
       g.add(dg);
     }
     if (msg.water) {
       const w = new THREE.Mesh(geo(msg.water), this.matWater);
       w.receiveShadow = true;
+      tag(w, 'water', msg.water);
       g.add(w);
     }
     if (msg.bld) {
       const b = new THREE.Mesh(geo(msg.bld), this.matBld);
       b.castShadow = true; b.receiveShadow = true;
       b.userData.solid = true;
+      tag(b, 'bld', msg.bld);
       g.add(b);
       c.bld = b;
     }
@@ -336,6 +466,7 @@ export class World {
       cg.setAttribute('aCanH', new THREE.BufferAttribute(msg.canopy.ah, 1));
       const cp = new THREE.Mesh(cg, this.matCanopy);
       cp.castShadow = true; cp.receiveShadow = true;
+      tag(cp, 'canopy', msg.canopy);
       g.add(cp);
     }
     if (msg.trunks) {
@@ -344,6 +475,7 @@ export class World {
       for (let i = 0; i < n; i++) { const k = i * 5; im.setMatrixAt(i, mtx.compose(p.set(t[k], t[k + 1], t[k + 2]), q, s.set(t[k + 4], t[k + 3], t[k + 4]))); }
       im.computeBoundingSphere();
       im.castShadow = true; im.receiveShadow = true;
+      tag(im, 'trunks');
       g.add(im);
     }
     if (msg.trees) {
@@ -361,6 +493,7 @@ export class World {
       }
       im.computeBoundingSphere();
       im.castShadow = true; im.receiveShadow = true;
+      tag(im, 'trees');
       g.add(im);
       if (c.z >= 15) {
         const ao = new THREE.InstancedMesh(this.aoGeo, this.matAO, n);
@@ -371,6 +504,7 @@ export class World {
         }
         ao.computeBoundingSphere();
         ao.renderOrder = 1;
+        tag(ao, 'treeao');
         g.add(ao);
       }
     }
@@ -388,6 +522,7 @@ export class World {
       }
       im.computeBoundingSphere();
       im.castShadow = true; im.receiveShadow = true;
+      tag(im, 'shrubs');
       g.add(im);
     }
     if (!g.parent) this.root.add(g);
@@ -407,7 +542,7 @@ export class World {
   }
   disposeObj(o) {
     if (o.geometry && o.geometry !== this.treeGeo && o.geometry !== this.shrubGeo && o.geometry !== this.aoGeo && o.geometry !== this.trunkGeo) o.geometry.dispose();
-    if (o.material && o.material !== this.matRoad && o.material !== this.matBld && o.material !== this.matTree && o.material !== this.matAO && o.material !== this.matStruct && o.material !== this.matDbg && o.material !== this.matWater && o.material !== this.matCanopy && o.material !== this.matTrunk) {
+    if (o.material && o.material !== this.matRoad && o.material !== this.matWalk && o.material !== this.matBld && o.material !== this.matTree && o.material !== this.matAO && o.material !== this.matStruct && o.material !== this.matDbg && o.material !== this.matWater && o.material !== this.matCanopy && o.material !== this.matTrunk) {
       o.material.map?.dispose(); o.material.dispose();
     }
     if (o.isInstancedMesh) o.dispose();

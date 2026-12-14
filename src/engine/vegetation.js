@@ -17,7 +17,9 @@ function satTile(z, x, y) {
   const k = `${z}/${x}/${y}`;
   let p = tiles.get(k);
   if (!p) {
-    p = fetch(SAT_URL(z, x, y)).then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? createImageBitmap(b) : null)).catch(softFail(null));
+    // falha de rede não fica guardada: o próximo bloco que precisar do tile pede de novo
+    p = fetch(SAT_URL(z, x, y)).then((r) => (r.ok ? r.blob() : null)).then((b) => (b ? createImageBitmap(b) : null))
+      .catch((e) => { if (tiles.get(k) === p) tiles.delete(k); return softFail(null)(e); });
     tiles.set(k, p);
     if (tiles.size > 96) { const old = tiles.keys().next().value; tiles.get(old).then((b) => b?.close?.()); tiles.delete(old); }
   }

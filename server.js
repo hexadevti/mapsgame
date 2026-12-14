@@ -17,6 +17,8 @@ const TYPES = {
 
 http.createServer((req, res) => {
   const urlPath = decodeURIComponent(req.url.split('?')[0]);
+  // pasta do projeto, para o inspetor (src/debug/inspect.js) abrir o arquivo:linha no VS Code
+  if (urlPath === '/__root') { res.writeHead(200, { 'Content-Type': 'text/plain; charset=utf-8' }); return res.end(ROOT); }
   const file = path.join(ROOT, urlPath === '/' ? 'index.html' : urlPath);
   if (!file.startsWith(ROOT)) { res.writeHead(403); return res.end(); }
   fs.readFile(file, (err, data) => {

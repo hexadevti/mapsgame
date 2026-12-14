@@ -1130,10 +1130,27 @@ function buildFurniture(net, R, kinds, cx, cz, rad) {
         if (e.dead) continue;
         if (en.zebra && kMark) {
           // faixa de pedestres (listras ao longo da via) e, para quem chega, a linha de retenção antes dela
-          const half = e.w / 2 - 0.25, band = (d, hw, c0, c1) => {
-            const p = sample(e, en.end === 0 ? d : e.len - d, ag), s = en.end === 0 ? 1 : -1, tx = p.tx * s, tz = p.tz * s, y = p.y + 0.05;
-            const P = (c, t) => [p.x - tz * c + tx * t, y, p.z + tx * c + tz * t];
-            marks.quad(P(c0, -hw), P(c1, -hw), P(c1, hw), P(c0, hw), [0, 1, 0], WHITE);
+          // largura do ASFALTO ali (pv: onde a faixa de estacionamento some, C1, o leito estreita e a calçada avança), não a nominal
+          // A pintura é assentada NO asfalto: cada listra é uma malha que segue o eixo (curva e greide, amostrado a cada
+          // ≤0,75 m ao longo do braço) e a seção (cota da borda = eixo + caimento DP/DM, reta do eixo a cada borda, a
+          // mesma regra de roads.js → yAt), com uma quebra no eixo, onde a seção muda de caimento. Um quadrilátero plano
+          // na cota do eixo afundava no lado alto da seção e flutuava no baixo, e cortava a curva pela corda.
+          const s = en.end === 0 ? 1 : -1;
+          const half = (e.w / 2) * (sample(e, en.end === 0 ? en.xd : e.len - en.xd, ag).pv || 1) - 0.25, band = (d, hw, c0, c1) => {
+            const nt = Math.max(1, Math.ceil((2 * hw) / 0.75)), R = [];
+            for (let j = 0; j <= nt; j++) {
+              const t = -hw + (2 * hw * j) / nt, p = sample(e, en.end === 0 ? d + t : e.len - d - t, ag);
+              // c é medido na normal do braço (tangente virada na ponta b): na do trecho é c·s, e é ela que diz o lado (DP/DM)
+              R.push({ x: p.x, y: p.y, z: p.z, tx: p.tx * s, tz: p.tz * s, dp: p.dp || 0, dm: p.dm || 0, hb: (e.w / 2) * (p.pv || 1) });
+            }
+            const cs = [c0];
+            const cut = (a, b) => { const k = Math.max(1, Math.ceil((b - a) / 1)); for (let i = 1; i <= k; i++) cs.push(a + ((b - a) * i) / k); };
+            if (c0 < 0 && c1 > 0) { cut(c0, 0); cut(0, c1); } else cut(c0, c1);
+            const P = (r, c) => { const ce = c * s, y = r.y + (ce >= 0 ? r.dp : r.dm) * Math.min(1.3, Math.abs(c) / r.hb) + 0.045; return [r.x - r.tz * c, y, r.z + r.tx * c]; };
+            for (let j = 0; j < nt; j++) {
+              const a = R[j], b = R[j + 1];
+              for (let i = 0; i + 1 < cs.length; i++) marks.quad(P(a, cs[i]), P(a, cs[i + 1]), P(b, cs[i + 1]), P(b, cs[i]), [0, 1, 0], WHITE);
+            }
           };
           const ns = Math.max(2, Math.floor((2 * half) / 0.95)), step = (2 * half) / ns;
           for (let i = 0; i < ns; i++) band(en.xd, 1.5, -half + (i + 0.5) * step - 0.25, -half + (i + 0.5) * step + 0.25);
@@ -1241,7 +1258,7 @@ function buildFurniture(net, R, kinds, cx, cz, rad) {
         for (const en of n.e) {
           const e = en.edge;
           if (e.dead || e.cls > BUSWAY) continue;
-          if (en.zebra) { const f = fr(en, en.xd), h = e.w / 2 - 0.25; for (const t of [-1.5, 1.5]) bar(dbg, f, -h, h, t - 0.08, t + 0.08, MAG); for (const c of [-h, h]) bar(dbg, f, c - 0.08, c + 0.08, -1.5, 1.5, MAG); }
+          if (en.zebra) { const f = fr(en, en.xd), h = (e.w / 2) * (sample(e, en.end === 0 ? en.xd : e.len - en.xd, { k: 0 }).pv || 1) - 0.25; for (const t of [-1.5, 1.5]) bar(dbg, f, -h, h, t - 0.08, t + 0.08, MAG); for (const c of [-h, h]) bar(dbg, f, c - 0.08, c + 0.08, -1.5, 1.5, MAG); }
           if (!en.arr) continue;
           const f = fr(en, en.sl), cm = (f.c0 + f.c1) / 2;
           if (n.ctl && en.ph >= 0) {

@@ -55,11 +55,12 @@ function build() {
   });
   const m = new THREE.LineSegments(geo, mat);
   m.frustumCulled = false; m.renderOrder = 10;
+  m.userData.noInspect = true; // o inspetor (debug/inspect.js) não clica na chuva
   return m;
 }
 
 export const rainLayer = {
-  id: 'rain', group: 'Atmosfera', name: 'Chuva', desc: 'quando o céu fecha, chove: gotas inclinadas pelo vento, chão molhado e mais escuro com reflexo, respingos na água e o ar mais fechado',
+  id: 'rain', group: 'Céu e ar', name: 'Chuva', desc: 'quando o céu fecha, chove: gotas inclinadas pelo vento, chão molhado e mais escuro com reflexo, respingos na água e o ar mais fechado',
   enable: (ctx) => { rainFx.on = true; mesh = build(); ctx.scene.add(mesh); },
   disable: (ctx) => {
     rainFx.on = false; atmo.uRain.value = 0;

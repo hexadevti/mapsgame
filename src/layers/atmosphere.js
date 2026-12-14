@@ -521,7 +521,7 @@ function applyPhysicalSky(ctx, force) {
 }
 
 export const skyLayer = {
-  id: 'sky', group: 'Atmosfera', name: 'Céu físico', desc: 'céu calculado pela luz do sol espalhada no ar: azul no alto, claro no horizonte, brilho em volta do sol; nuvens iluminadas e cirros; a cor do sol e da luz do céu seguem a mesma conta',
+  id: 'sky', group: 'Céu e ar', name: 'Céu físico', desc: 'céu calculado pela luz do sol espalhada no ar: azul no alto, claro no horizonte, brilho em volta do sol; nuvens iluminadas e cirros; a cor do sol e da luz do céu seguem a mesma conta',
   enable: (ctx) => {
     const { sun, hemi } = ctx;
     // referência: sol a 52° (meio da manhã) ao nível do chão = claridade original da cena
@@ -545,22 +545,22 @@ export const skyLayer = {
   },
 };
 export const fogLayer = {
-  id: 'aerial', group: 'Atmosfera', name: 'Perspectiva atmosférica', desc: 'o ar entre você e o objeto apaga as cores (o azul some primeiro) e acrescenta a cor do céu; mais densa perto do chão',
+  id: 'aerial', group: 'Céu e ar', name: 'Perspectiva atmosférica', desc: 'o ar entre você e o objeto apaga as cores (o azul some primeiro) e acrescenta a cor do céu; mais densa perto do chão',
   enable: () => { atmo.uAtmoFog.value = 1; },
   disable: () => { atmo.uAtmoFog.value = 0; },
 };
 export const cloudShadowLayer = {
-  id: 'cloudShadow', group: 'Atmosfera', name: 'Sombra das nuvens', desc: 'manchas de sombra que passam pela cidade, alinhadas com as nuvens do céu',
+  id: 'cloudShadow', group: 'Céu e ar', name: 'Sombra das nuvens', desc: 'manchas de sombra que passam pela cidade, alinhadas com as nuvens do céu',
   enable: () => { atmo.uCloudShadow.value = 0.6; },
   disable: () => { atmo.uCloudShadow.value = 0; },
 };
 export const reflectLayer = {
-  id: 'reflect', group: 'Atmosfera', name: 'Reflexos na água', desc: 'a água reflete o céu, as nuvens e o sol por um raio espelhado em cada ponto; o brilho do sol respeita as sombras',
+  id: 'reflect', group: 'Terreno e água', name: 'Reflexos na água', desc: 'a água reflete o céu, as nuvens e o sol por um raio espelhado em cada ponto; o brilho do sol respeita as sombras',
   enable: () => { atmo.uReflect.value = 1; },
   disable: () => { atmo.uReflect.value = 0; },
 };
 export const windowsLayer = {
-  id: 'windows', group: 'Atmosfera', name: 'Janelas à noite', desc: 'do pôr do sol em diante aparecem as janelas dos prédios, na medida de cada parede e de cada andar; parte delas acesa',
+  id: 'windows', group: 'Prédios', name: 'Janelas à noite', desc: 'do pôr do sol em diante aparecem as janelas dos prédios, na medida de cada parede e de cada andar; parte delas acesa',
   enable: () => { atmo.uWin.value = 1; },
   disable: () => { atmo.uWin.value = 0; },
 };

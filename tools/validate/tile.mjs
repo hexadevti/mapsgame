@@ -104,7 +104,7 @@ export async function buildChunk(t, i, j) {
     rm, sm, ox, oz, net: real.net, curb: real.curb, // curb: vagas da faixa de estacionamento [x, y, z, rumo, nx, nz], metros do BLOCO
  // net: eixos das vias para o trânsito (life/net.js), em metros do BLOCO
     gh: (x, z) => gh(x - ox, z - oz),
-    holes: real.holes.map((h) => ({ hw: h.hw * m, pts: h.pts.map((q) => [q[0] * m + ox, q[1] * m + oz]) })),
+    holes: real.holes.filter((h) => h.pts).map((h) => ({ hw: h.hw * m, pts: h.pts.map((q) => [q[0] * m + ox, q[1] * m + oz]) })),
     blocks: real.blocks.map((b) => ({ ...b, x: b.x + ox, z: b.z + oz })),
   };
 }
