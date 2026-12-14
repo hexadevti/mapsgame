@@ -28,15 +28,13 @@
 // Tudo sai do dado do tile, sem depender do bloco: blocos vizinhos calculam as mesmas vagas na emenda e cada um
 // fica com as que têm o centro dentro dele.
 
-import { decodeTile } from './tiles.js';
-import { overtureArchive } from './overture.js';
+import { overtureInfra } from './overture.js';
 
 const SW = 2.5, SL = 5.0, AISLE = 6.0, MODULE = 2 * SL + AISLE; // vaga a 90°, corredor, módulo
 const PAR_L = 6.0, PAR_W = 2.3, NARROW = 4.2;                   // vaga paralela ao meio-fio
 const SPACE_MAX = 40;                                           // m²: acima disso a "vaga" é um estacionamento
 const MARGIN = 30;                                              // m além do bloco em que as vagas são calculadas
 const COVERED = new Set(['underground', 'multi-storey', 'rooftop', 'carports', 'garage_boxes', 'garage', 'sheds']);
-const WANTED = new Set(['infrastructure']);
 const MIX = [0.4, 0.65, 0.87, 0.95, 1]; // hatch, sedã, SUV, picape, van (os 5 primeiros de VTYPES), acumulado
 
 /** Tile do Overture -> { extent, lots: [{ rings, space }] } só com o que fica a céu aberto, no chão. */
@@ -54,18 +52,13 @@ export function adaptParking(layers) {
   return { extent: ly.extent, lots };
 }
 
-const cache = new Map();
+const cache = new WeakMap();
 /** Estacionamentos do tile do Overture que cobre o tile z/x/y: { z, x, y, extent, lots } (z, x, y do tile lido). */
 export async function parkingLots(z, x, y) {
-  const a = await overtureArchive('base'), h = await a.header();
-  const bz = Math.min(z, h.maxZoom), s = z - bz, bx = x >> s, by = y >> s, key = `${bz}/${bx}/${by}`;
-  let p = cache.get(key);
-  if (p) { cache.delete(key); cache.set(key, p); return p; }
-  p = a.tile(bz, bx, by).then((buf) => ({ z: bz, x: bx, y: by, ...adaptParking(buf ? decodeTile(buf, WANTED) : {}) }));
-  p.catch(() => cache.delete(key));
-  cache.set(key, p);
-  while (cache.size > 6) cache.delete(cache.keys().next().value);
-  return p;
+  const t = await overtureInfra(z, x, y);
+  let r = cache.get(t);
+  if (!r) cache.set(t, (r = { z: t.z, x: t.x, y: t.y, ...adaptParking({ infrastructure: t }) }));
+  return r;
 }
 
 function rng(seed) { // mulberry32

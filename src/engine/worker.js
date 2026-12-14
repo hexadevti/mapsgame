@@ -18,9 +18,11 @@ import { roadModel, buildRoads } from './roads.js';
 import { estimateHeights } from './heights.js';
 import { overtureBuildings } from './overture.js';
 import { parkingLots, parkedCars } from './parking.js';
+import { powerData, overhead, lightModel, streetLights, powerGrid, WIRE, POLE_H } from './lighting.js';
 import { waterModel, inside, edgeDist } from './water.js';
 import { airportModel } from './airport.js';
 import { soft, softFail, chunkKey, loadChunk, saveChunk } from './chunkstore.js';
+import { regionOf } from '../life/common.js';
 import { satImage, classify, groundPaint, canopyMesh, singleTrees, freeGround, beachSand } from './vegetation.js';
 
 const MVT_MAX = 14;
@@ -201,8 +203,10 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
   const ovP = opts?.overture && lod.bld ? overtureBuildings(mz, px, py).catch(softFail(null)) : null;
   // camada "Carros estacionados": áreas de estacionamento do Overture (tema base), só no bloco detalhado
   const parkP = opts?.parking && lod.trees ? parkingLots(z, x, y).catch(softFail(null)) : null;
+  // camada "Iluminação pública": luminárias e linhas de energia do Overture (o mesmo tile dos estacionamentos)
+  const powerP = opts?.lighting && lod.trees ? powerData(z, x, y).catch(softFail(null)) : null;
   const skip = opts?.roadSkip || '';
-  const [H, base, ov, park] = await Promise.all([heightGrid(z, x, y, N), mvt(mz, px, py).then((l) => skipRoads(l, skip)).catch(softFail({})), ovP, parkP]);
+  const [H, base, ov, park, power] = await Promise.all([heightGrid(z, x, y, N), mvt(mz, px, py).then((l) => skipRoads(l, skip)).catch(softFail({})), ovP, parkP, powerP]);
   const layers = ov ? { ...base, building: ov } : base;
   const E = 4096;
   // unidades do tile vetorial -> unidades do bloco [0, E]
@@ -1106,6 +1110,45 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
       a[o + 4] = n[0]; a[o + 5] = n[2]; a[o + 6] = parkCars[i + 3]; a[o + 7] = parkCars[i + 4];
     }
     result.parked = a; transfer.push(a.buffer);
+  }
+  // ---- camada "Iluminação pública" (engine/lighting.js): postes [x, y, z, ax, az, tipo, H, nx, nz] e fios
+  // [x0, y0, z0, x1, y1, z1, tipo, H] (y = chão no pé de cada apoio), em metros do bloco
+  if (opts?.lighting && lod.trees) {
+    const TM = S * f, X0 = ox * S, Z0 = oy * S, n = 2 ** mz;
+    const lat = Math.atan(Math.sinh(Math.PI * (1 - (2 * (py + 0.5)) / n))) * 180 / Math.PI, lng = ((px + 0.5) / n) * 360 - 180;
+    const over = overhead(lat, lng, power?.poles || 0);
+    // ponto do tile do Overture -> metros do tile do mapa
+    const fb = power ? 2 ** (mz - power.z) : 1, pk = power ? fb / power.extent : 0;
+    const toTile = (q) => [(q[0] * pk - (px - power.x * fb)) * TM, (q[1] * pk - (py - power.y * fb)) * TM];
+    const lm = lightModel(`${mz}/${px}/${py}/${skip}/${opts.overture ? 1 : 0}/${Math.round(TM)}`, () => {
+      const lamps = [];
+      if (power) for (const q of power.lamps) { const t = toTile(q); if (t[0] > -20 && t[0] < TM + 20 && t[1] > -20 && t[1] < TM + 20) lamps.push(t); }
+      const tr = layers.transportation, bl = layers.building;
+      return streetLights({ transportation: tr, building: bl, k: TM / (tr?.extent || E), kb: TM / (bl?.extent || E), lamps, over, left: regionOf(lat, lng).left });
+    });
+    // chão fora do bloco (a outra ponta de um fio): o do bloco na borda + o desnível do relevo dali até o ponto
+    const dz = Math.min(z, DEM_MAX), ds = (2 ** dz * 256) / 2 ** z;
+    const dem = await demSampler(dz, (x - 1) * ds - 0.5, (y - 1) * ds - 0.5, (x + 2) * ds + 0.5, (y + 2) * ds + 0.5), demAt = (xm, zm) => dem((x + Math.min(2, Math.max(-1, xm / S))) * ds - 0.5, (y + Math.min(2, Math.max(-1, zm / S))) * ds - 0.5); // vão de transmissão mais longo que isso: relevo da borda do que foi lido
+    const ghFar = (xm, zm) => {
+      const cx = Math.min(S, Math.max(0, xm)), cz = Math.min(S, Math.max(0, zm));
+      return cx === xm && cz === zm ? gh(xm, zm) : gh(cx, cz) + demAt(xm, zm) - demAt(cx, cz);
+    };
+    const P = [], Wr = [];
+    const post = (xm, zm, ax, az, type, h) => { const nn = gn(xm, zm); P.push(xm, gh(xm, zm), zm, ax, az, type, h, nn[0], nn[2]); };
+    const wire = (x0, z0, x1, z1, type, h) => Wr.push(x0, ghFar(x0, z0), z0, x1, ghFar(x1, z1), z1, type, h);
+    const A = lm.posts, own = (i) => A[i * 6] >= X0 && A[i * 6] < X0 + S && A[i * 6 + 1] >= Z0 && A[i * 6 + 1] < Z0 + S;
+    for (let i = 0; i < A.length / 6; i++) if (own(i)) post(A[i * 6] - X0, A[i * 6 + 1] - Z0, A[i * 6 + 2], A[i * 6 + 3], A[i * 6 + 4], A[i * 6 + 5]);
+    for (let s = 0; s < lm.spans.length; s += 2) {
+      const i = lm.spans[s], j = lm.spans[s + 1];
+      if (own(i)) wire(A[i * 6] - X0, A[i * 6 + 1] - Z0, A[j * 6] - X0, A[j * 6 + 1] - Z0, WIRE.STREET, POLE_H);
+    }
+    if (power?.lines.length) {
+      const g = powerGrid({ lines: power.lines, extent: power.extent, S, map: (q) => { const t = toTile(q); return [t[0] - X0, t[1] - Z0]; } });
+      for (let i = 0; i < g.posts.length; i += 6) post(g.posts[i], g.posts[i + 1], g.posts[i + 2], g.posts[i + 3], g.posts[i + 4], g.posts[i + 5]);
+      for (let i = 0; i < g.wires.length; i += 6) wire(g.wires[i], g.wires[i + 1], g.wires[i + 2], g.wires[i + 3], g.wires[i + 4], g.wires[i + 5]);
+    }
+    if (P.length) { result.lights = new Float32Array(P); transfer.push(result.lights.buffer); }
+    if (Wr.length) { result.wires = new Float32Array(Wr); transfer.push(result.wires.buffer); }
   }
   let texBlob = null; // pixels da textura do chão, para guardar o bloco em disco (crus: codificar PNG leva ~1 s)
   if (disk) try { texBlob = ctx.getImageData(0, 0, cv.width, cv.height); } catch { /* sem leitura: não guarda */ }

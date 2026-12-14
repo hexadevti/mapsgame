@@ -12,6 +12,7 @@ import { LayerManager } from './layers/manager.js';
 import { roadsLayer, roadMapLayer, trafficDebugLayer, roadTypeLayers, riverBedLayer, airportLayer, vegLayer, satGroundLayer } from './layers/roads.js';
 import { heightsLayer, overtureLayer } from './layers/buildings.js';
 import { parkedLayer } from './life/parked.js';
+import { lightingLayer, powerLayer } from './layers/lighting.js';
 import { lifeLayers, trafficSelectedPose, trafficSelected, trafficDebugHide, trafficFollow, startTrip, cancelTrip } from './life/life.js';
 import { fetchRoutes, searchPlaces, reversePlace } from './life/trip.js';
 import { initTrafficPanel } from './life/traffic-panel.js';
@@ -418,7 +419,7 @@ const layersPanel = $('layers-panel');
 const layers = new LayerManager({
   THREE, scene, renderer, camera, world, sky, sun, hemi, keys, cam, sunDir: SUN_DIR, lightDir: LIGHT_DIR,
   active: () => state === 'exploring', hour: () => timeH,
-}, layersPanel).add(roadsLayer, ...roadTypeLayers, roadMapLayer, riverBedLayer, airportLayer, vegLayer, satGroundLayer, heightsLayer, overtureLayer, skyLayer, fogLayer, cloudShadowLayer, reflectLayer, windowsLayer, toneLayer, vignetteLayer, flareLayer, ...lifeLayers, parkedLayer, trafficDebugLayer);
+}, layersPanel).add(roadsLayer, ...roadTypeLayers, roadMapLayer, riverBedLayer, airportLayer, vegLayer, satGroundLayer, heightsLayer, overtureLayer, skyLayer, fogLayer, cloudShadowLayer, reflectLayer, windowsLayer, toneLayer, vignetteLayer, flareLayer, ...lifeLayers, parkedLayer, lightingLayer, powerLayer, trafficDebugLayer);
 const toggleLayers = () => layersPanel.classList.toggle('hidden');
 const trafficPanel = initTrafficPanel($('traffic-panel'), [roadMapLayer, trafficDebugLayer].map((l) => ({ ...l, get: () => layers.on.has(l.id), set: (on) => layers.set(l.id, on) })));
 $('layers-btn').addEventListener('click', (e) => { e.currentTarget.blur(); toggleLayers(); });

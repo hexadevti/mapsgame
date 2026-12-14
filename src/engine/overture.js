@@ -80,3 +80,24 @@ export function overtureBuildings(z, x, y) {
   while (cache.size > 24) cache.delete(cache.keys().next().value);
   return p;
 }
+
+const INFRA = new Set(['infrastructure']), infraCache = new Map();
+/**
+ * Camada `infrastructure` do tema `base` (base.pmtiles, zoom até 13) no tile do Overture que cobre z/x/y:
+ * { z, x, y, extent, features } (z, x, y do tile lido). Estacionamentos (parking.js) e iluminação (lighting.js)
+ * leem o mesmo tile, baixado e decodificado uma vez.
+ */
+export async function overtureInfra(z, x, y) {
+  const a = await overtureArchive('base'), h = await a.header();
+  const bz = Math.min(z, h.maxZoom), s = z - bz, bx = x >> s, by = y >> s, key = `${bz}/${bx}/${by}`;
+  let p = infraCache.get(key);
+  if (p) { infraCache.delete(key); infraCache.set(key, p); return p; }
+  p = a.tile(bz, bx, by).then((buf) => {
+    const ly = buf ? decodeTile(buf, INFRA).infrastructure : null;
+    return { z: bz, x: bx, y: by, extent: ly?.extent || 4096, features: ly?.features || [] };
+  });
+  p.catch(() => infraCache.delete(key));
+  infraCache.set(key, p);
+  while (infraCache.size > 6) infraCache.delete(infraCache.keys().next().value);
+  return p;
+}

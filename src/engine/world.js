@@ -55,7 +55,7 @@ export class World {
     this.matStruct = new THREE.MeshLambertMaterial({ vertexColors: true });
     // camada "Mapa das vias" (depuração): eixos do dado de origem, sempre por cima do 3D
     this.matDbg = new THREE.MeshBasicMaterial({ vertexColors: true, depthTest: false, depthWrite: false, fog: false, toneMapped: false, side: THREE.DoubleSide, transparent: true, opacity: 0.9 });
-    this.opts = { realRoads: false, riverBeds: false, estHeights: false, overture: false, satVeg: false, satGround: false, airports: false, roadMap: false, roadSkip: '', life: false, lifeZ: 16, parking: false,
+    this.opts = { realRoads: false, riverBeds: false, estHeights: false, overture: false, satVeg: false, satGround: false, airports: false, roadMap: false, roadSkip: '', life: false, lifeZ: 16, parking: false, lighting: false,
       disk: typeof location === 'undefined' || !new URLSearchParams(location.search).has('nodisk') }; // blocos montados em disco (?nodisk desliga)
     // manta das copas (vegetação pela foto de satélite): facetada, cor por vértice
     this.matCanopy = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
@@ -93,7 +93,7 @@ export class World {
   optsFor(z) {
     const { lifeZ, ...o } = this.opts;
     if (o.life && z < lifeZ) o.life = false;
-    if (z < MAX_Z) o.parking = false; // carros estacionados só no bloco detalhado
+    if (z < MAX_Z) o.parking = o.lighting = false; // carros estacionados e postes só no bloco detalhado
     return o;
   }
 
@@ -302,6 +302,7 @@ export class World {
     c.N = msg.N; c.S = msg.S; c.heights = msg.ground.pos;
     c.net = msg.net || null; // camada "Vida" (life/life.js)
     c.parked = msg.parked || null; // camada "Carros estacionados" (life/parked.js)
+    c.lights = msg.lights || null; c.wires = msg.wires || null; // camada "Iluminação pública" (layers/lighting.js)
     c.ground = ground;
     if (msg.roads) {
       const r = new THREE.Mesh(geo(msg.roads), this.matRoad);

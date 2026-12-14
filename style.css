@@ -34,6 +34,8 @@ kbd { background: #24365e; border-radius: 4px; padding: 1px 6px; font-family: in
 
 /* ---------- Escolha do ponto ---------- */
 .picking .maplibregl-canvas { cursor: default; }
+/* ponto azul e círculo de precisão ficam por cima do canvas: deixam o clique passar para o mapa */
+.maplibregl-user-location-dot, .maplibregl-user-location-accuracy-circle { pointer-events: none; }
 
 /* ---------- Barra do visualizador ---------- */
 #viewer-ui { position: absolute; left: 50%; bottom: 18px; transform: translateX(-50%); z-index: 6; display: flex; align-items: center; gap: 8px; background: rgba(14, 24, 44, 0.88); border: 1px solid rgba(140, 180, 255, 0.3); border-radius: 12px; padding: 8px 10px; box-shadow: 0 8px 30px rgba(0,0,0,.4); }
