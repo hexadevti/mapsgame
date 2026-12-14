@@ -374,7 +374,7 @@ export class World {
         g.add(ao);
       }
     }
-    if (msg.shrubs) {   // plantas baixas do chão livre (camada "Chão pela foto")
+    if (msg.shrubs) {   // plantas baixas do chão livre (camada "Gramados pela foto")
       const t = msg.shrubs, n = t.length / 5;
       const im = new THREE.InstancedMesh(this.shrubGeo, this.matTree, n);
       const mtx = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), p = new THREE.Vector3(), col = new THREE.Color();

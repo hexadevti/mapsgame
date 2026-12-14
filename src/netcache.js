@@ -184,7 +184,7 @@ if ('caches' in window) {
     <div class="cd-row">
       <select id="nc-region"></select>
       <label><input type="checkbox" id="nc-ov" /> Prédios Overture</label>
-      <label title="Usada pelas camadas Vegetação (satélite) e Chão pela foto. É a maior parte do download, e os termos da Esri não permitem distribuir cópia."><input type="checkbox" id="nc-sat" /> Foto de satélite</label>
+      <label title="Usada pelas camadas Vegetação (satélite) e Gramados pela foto. É a maior parte do download, e os termos da Esri não permitem distribuir cópia."><input type="checkbox" id="nc-sat" /> Foto de satélite</label>
     </div>
     <p class="cd-note" id="nc-est">…</p>
     <div class="cd-row" style="margin-top:8px">

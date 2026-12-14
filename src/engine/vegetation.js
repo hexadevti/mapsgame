@@ -333,30 +333,22 @@ export function singleTrees(cls, S, gh) {
 }
 
 /**
- * Chão livre (camada "Chão pela foto"): onde não há prédio, via, água nem área verde do mapa (free[i] = 1), a foto
- * de satélite só serve para ler o que há ali; nada da foto vai para o chão.
- *  - verde de planta: árvores avulsas onde a foto mostra copa, plantas baixas (arbustos) no resto; por baixo,
- *    calçada cinza;
- *  - outras cores: cada mancha vira um piso de cor lisa da paleta (concreto, piso claro, cimento, cerâmica
- *    vermelha, pedra bege, terra), escolhido pela cor média da foto em volta e limpo por voto da vizinhança.
+ * Chão livre (camada "Gramados pela foto"): onde não há prédio, via, água nem área verde do mapa (free[i] = 1), a
+ * foto de satélite só serve para achar o que é claramente planta; nada da foto vai para o chão.
+ *  - verde de planta, em mancha de ~3 m ou mais: pintado de gramado, com árvores avulsas onde a foto mostra copa e
+ *    plantas baixas (arbustos) no resto;
+ *  - todo o resto (telhado, sombra, piso, terra) fica transparente: vale a cor do mapa por baixo.
  * S = lado do bloco (m); gh(x,z) = chão; plants = pôr árvores e arbustos (só nos blocos perto).
- * Devolve { img (ImageData, transparente fora do chão livre), trees, shrubs } ou null se quase nada é livre.
+ * Devolve { img (ImageData, transparente fora do gramado), trees, shrubs } ou null se não há gramado.
  * trees/shrubs: [x, y, z, escala, variação] por planta.
  */
-const FLOOR = [
-  [196, 194, 188],   // 0 concreto / calçada (base)
-  [226, 223, 214],   // 1 piso claro
-  [146, 145, 141],   // 2 cimento escuro, pátio
-  [176, 116, 92],    // 3 cerâmica vermelha
-  [204, 186, 152],   // 4 pedra / areia bege
-  [150, 122, 94],    // 5 terra batida
-];
+const GRASS = [191, 216, 162];   // = COL.grass do worker
 export function freeGround(sat, free, S, gh, plants) {
   const { data, W } = sat, n = W * W, mpp = S / W;
   let cnt = 0;
   for (let i = 0; i < n; i++) cnt += free[i];
   if (cnt < n * 0.02) return null;
-  // planta: verde dominante na foto (~1,5 m em volta)
+  // planta: verde dominante na foto (~1,5 m em volta), com folga para não pegar telhado esverdeado nem sombra
   const F = new Float32Array(n), V = new Float32Array(n);
   for (let i = 0; i < n; i++) {
     if (!free[i]) continue;
@@ -364,71 +356,27 @@ export function freeGround(sat, free, S, gh, plants) {
     F[i] = 1; V[i] = clamp01((2 * g - r - b - 4) / 30);
   }
   const rv = Math.max(1, Math.round(1.5 / mpp)), Fv = blur(F, W, rv), Vv = blur(V, W, rv);
-  const veg = new Uint8Array(n);
+  const veg = new Uint8Array(n), G0 = new Float32Array(n);
+  for (let i = 0; i < n; i++) if (free[i] && Vv[i] > 0.5 * Fv[i]) G0[i] = 1;
+  // "claramente": maioria verde num raio de ~3 m (some o pixel solto e a faixa fina de borda)
+  const rm = Math.max(1, Math.round(3 / mpp)), Gb = blur(G0, W, rm), Fb = blur(F, W, rm);
   let nveg = 0;
-  for (let i = 0; i < n; i++) if (free[i] && Vv[i] > 0.38 * Fv[i]) { veg[i] = 1; nveg++; }
-
-  // pisos: cor média (~1 m) só entre pixels livres sem planta; sombra sobe ao claro típico da área
-  const P = new Float32Array(n), R = new Float32Array(n), G = new Float32Array(n), B = new Float32Array(n), hist = new Uint32Array(256);
-  let np = 0;
-  for (let i = 0; i < n; i++) {
-    if (!free[i] || veg[i]) continue;
-    const r = data[i * 4], g = data[i * 4 + 1], b = data[i * 4 + 2];
-    P[i] = 1; R[i] = r; G[i] = g; B[i] = b; np++;
-    hist[Math.round(0.3 * r + 0.59 * g + 0.11 * b)]++;
-  }
-  const pct = (p) => { let s = 0; for (let v = 0; v < 256; v++) { s += hist[v]; if (s >= np * p) return v; } return 255; };
-  const med = Math.max(40, np ? pct(0.5) : 128);
-  const rc = Math.max(1, Math.round(1 / mpp)), Pb = blur(P, W, rc), Rb = blur(R, W, rc), Gb = blur(G, W, rc), Bb = blur(B, W, rc);
-  const K = FLOOR.length, vote = Array.from({ length: K }, () => new Float32Array(n));
-  for (let i = 0; i < n; i++) {
-    if (!free[i]) continue;
-    let k = 0;
-    if (!veg[i] && Pb[i] > 0.05) {
-      let r = Rb[i] / Pb[i], g = Gb[i] / Pb[i], b = Bb[i] / Pb[i];
-      const l = Math.max(1, 0.3 * r + 0.59 * g + 0.11 * b);
-      // brilho relativo à mediana da área (a foto de cada lugar tem exposição diferente), levado à escala da paleta
-      const lt = 196 * Math.min(1.25, Math.max(0.7, l / med)), f = lt / l;
-      r *= f; g *= f; b *= f;
-      let best = 1e9;
-      for (let c = 0; c < K; c++) {
-        const q = FLOOR[c], dr = r - q[0], dg = g - q[1], db = b - q[2];
-        // matiz pesa mais que brilho: a foto varia muito em claro/escuro, pouco no tom
-        const dl = 0.3 * dr + 0.59 * dg + 0.11 * db, d = 0.35 * dl * dl + (dr - dl) ** 2 + (dg - dl) ** 2 + (db - dl) ** 2 + (c ? 120 : 0);
-        if (d < best) { best = d; k = c; }
-      }
-    }
-    vote[k][i] = 1;
-  }
-  // limpeza por voto (~2,5 m), duas rodadas: manchas pequenas e as faixas finas da borda (cor misturada de dois
-  // pisos, que cai num terceiro) são engolidas pelos vizinhos
-  const rm = Math.max(1, Math.round(2.5 / mpp));
-  let vb = vote.map((v) => blur(v, W, rm));
-  for (let i = 0; i < n; i++) {
-    if (!free[i]) continue;
-    let k = 0, bv = -1;
-    for (let c = 0; c < K; c++) { if (vb[c][i] > bv) { bv = vb[c][i]; k = c; } vote[c][i] = 0; }
-    vote[k][i] = 1;
-  }
-  vb = vote.map((v) => blur(v, W, rm));
-  // saída no dobro da resolução, sem borrado: os campos de voto (suaves) são interpolados e cada pixel fica com o
-  // piso que vence ali; a borda sai nítida mas segue a curva da mancha (sem degraus de pixel da foto)
-  const Ff = blur(F, W, 1), U = 2, WO = W * U, img = new ImageData(WO, WO), o = img.data;
+  for (let i = 0; i < n; i++) if (G0[i] && Gb[i] > 0.6 * Fb[i]) { veg[i] = 1; nveg++; }
+  if (nveg < 20) return null;
+  // saída no dobro da resolução, sem borrado: borda nítida que segue a curva da mancha
+  const Vg = blur(veg, W, 1), U = 2, WO = W * U, img = new ImageData(WO, WO), o = img.data;
   const at = (A, fx, fy) => {
     const x0 = Math.min(W - 1, Math.max(0, Math.floor(fx))), y0 = Math.min(W - 1, Math.max(0, Math.floor(fy)));
     const x1 = Math.min(W - 1, x0 + 1), y1 = Math.min(W - 1, y0 + 1), tx = clamp01(fx - x0), ty = clamp01(fy - y0);
     return (A[y0 * W + x0] * (1 - tx) + A[y0 * W + x1] * tx) * (1 - ty) + (A[y1 * W + x0] * (1 - tx) + A[y1 * W + x1] * tx) * ty;
   };
   for (let y = 0; y < WO; y++) for (let x = 0; x < WO; x++) {
-    const fx = (x + 0.5) / U - 0.5, fy = (y + 0.5) / U - 0.5;
-    if (at(Ff, fx, fy) < 0.5) continue;
-    let k = 0, bv = -1;
-    for (let c = 0; c < K; c++) { const v = at(vb[c], fx, fy); if (v > bv) { bv = v; k = c; } }
-    const q = FLOOR[k], i = (y * WO + x) * 4;
-    o[i] = q[0]; o[i + 1] = q[1]; o[i + 2] = q[2]; o[i + 3] = 255;
+    if (at(Vg, (x + 0.5) / U - 0.5, (y + 0.5) / U - 0.5) < 0.5) continue;
+    const i = (y * WO + x) * 4;
+    o[i] = GRASS[0]; o[i + 1] = GRASS[1]; o[i + 2] = GRASS[2]; o[i + 3] = 255;
   }
   const res = { img, trees: [], shrubs: [] };
-  if (!plants || nveg < 20) return res;
+  if (!plants) return res;
 
   // árvores: copa (escura/texturizada) pela leitura da foto já usada nas áreas verdes; todas avulsas
   const cls = classify(sat, veg);

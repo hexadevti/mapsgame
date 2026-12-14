@@ -421,9 +421,9 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     if (ft.type !== 2 || !w || ft.props.brunnel === 'tunnel') continue;
     ctx.strokeStyle = COL.water; ctx.lineWidth = wU(w); path(ft.geom); ctx.stroke();
   }
-  // chão livre (camada "Chão pela foto"): onde não há prédio, via, água nem área verde, a foto de satélite diz o
-  // que há (planta ou piso); o chão ganha pisos de cor lisa e calçada cinza sob as plantas, e as plantas viram
-  // árvores e arbustos 3D (só perto). Vem antes das vias e calçadas pintadas, que ficam por cima.
+  // chão livre (camada "Gramados pela foto"): onde não há prédio, via, água nem área verde, a foto de satélite diz
+  // onde há claramente planta; ali o chão vira gramado e as plantas viram árvores e arbustos 3D (só perto). O resto
+  // fica com a cor do mapa. Vem antes das vias e calçadas pintadas, que ficam por cima.
   let freeTrees = null, freeShrubs = null;
   let satP = null;
   const getSat = () => (satP ??= satImage(z, x, y, z + 1).catch(softFail(null)));
@@ -1073,7 +1073,7 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     if (out.length) { result.trees = new Float32Array(out); transfer.push(result.trees.buffer); }
   }
 
-  // plantas do chão livre (camada "Chão pela foto") somam às árvores das áreas verdes
+  // plantas do chão livre (camada "Gramados pela foto") somam às árvores das áreas verdes
   if (freeTrees) { const t = result.trees ? [...result.trees, ...freeTrees] : freeTrees; result.trees = new Float32Array(t); transfer.push(result.trees.buffer); }
   if (freeShrubs) { result.shrubs = new Float32Array(freeShrubs); transfer.push(result.shrubs.buffer); }
 
