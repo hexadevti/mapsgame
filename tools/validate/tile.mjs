@@ -9,7 +9,7 @@ import { Mesh, occupancy } from '../../src/engine/mesh.js';
 
 const TILEJSON = 'https://tiles.openfreemap.org/planet';
 export const MZ = 14, CZ = 16, F = 2 ** (CZ - MZ), NGRID = 64, EARTH = 40075016.686;
-const WANTED = new Set(['transportation', 'transportation_name', 'building', 'water', 'waterway']);
+const WANTED = new Set(['transportation', 'transportation_name', 'building', 'water', 'waterway', 'poi']);
 
 let templateP = null;
 const template = () => (templateP ??= fetch(TILEJSON).then((r) => r.json()).then((j) => j.tiles[0]));
@@ -98,10 +98,11 @@ export async function buildChunk(t, i, j) {
   const occT = occupancy([...feats('building'), ...feats('water')], E / 8);
   const rm = new Rec(), sm = new Rec();
   // "Leito dos rios" desligado (gh0 = gh): o rebaixamento usa canvas 2D, que o Node não tem
-  const real = buildRoads(model, { toChunk, E, m, gh, gh0: gh, gn, L, net: true, occ: (xm, zm) => occT(xm / m, zm / m) }, rm, sm);
+  const real = buildRoads(model, { toChunk, E, m, gh, gh0: gh, gn, L, net: true, curb: true, occ: (xm, zm) => occT(xm / m, zm / m) }, rm, sm);
   const ox = i * S, oz = j * S;
   return {
-    rm, sm, ox, oz, net: real.net, // net: eixos das vias para o trânsito (life/net.js), em metros do BLOCO
+    rm, sm, ox, oz, net: real.net, curb: real.curb, // curb: vagas da faixa de estacionamento [x, y, z, rumo, nx, nz], metros do BLOCO
+ // net: eixos das vias para o trânsito (life/net.js), em metros do BLOCO
     gh: (x, z) => gh(x - ox, z - oz),
     holes: real.holes.map((h) => ({ hw: h.hw * m, pts: h.pts.map((q) => [q[0] * m + ox, q[1] * m + oz]) })),
     blocks: real.blocks.map((b) => ({ ...b, x: b.x + ox, z: b.z + oz })),

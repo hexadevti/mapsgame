@@ -135,6 +135,8 @@ export class Net {
         e.openA = edgeOf(0); e.openB = edgeOf(n - 1);
         e.nd = e.ow ? e.lanes : Math.max(1, e.lanes >> 1);                // faixas por sentido
         e.lwd = e.ow ? e.lw : Math.min(e.lw, e.w / 2 / e.nd);
+        // meia largura das PISTAS (onde o trânsito anda): `w` é o leito todo, com a faixa de estacionamento de cada lado
+        e.th = Math.min(e.w / 2, (e.lanes * e.lw) / 2 + 0.3);
         e.mx = (e.x[0] + e.x[n - 1]) / 2; e.mz = (e.z[0] + e.z[n - 1]) / 2;
         if (p.cls >= 10) rails.push(e); else edges.push(e);
       }
@@ -252,7 +254,7 @@ export class Net {
         const n = ch.reduce((a, c) => a + c.n - 1, 1);
         W = { id: this.eid++, cls: e.cls, rank: e.rank, lanes: e.lanes, lw: e.lw, w: e.w, ow: e.ow, kind: e.kind, ramp: e.ramp, n,
           x: new Float32Array(n), y: new Float32Array(n), z: new Float32Array(n), sc: new Float32Array(n), vk: new Float32Array(n), tx: new Float32Array(n), tz: new Float32Array(n), cum: new Float32Array(n), len: 0,
-          na: null, nb: null, ena: null, enb: null, q: [[], []], dead: false, parts: [], openA: e.openA, openB: ch[ch.length - 1].openB, nd: e.nd, lwd: e.lwd, mx: 0, mz: 0 };
+          na: null, nb: null, ena: null, enb: null, q: [[], []], dead: false, parts: [], openA: e.openA, openB: ch[ch.length - 1].openB, nd: e.nd, lwd: e.lwd, th: e.th, mx: 0, mz: 0 };
         let o = 0;
         for (const c of ch) { const k0 = o ? 1 : 0; for (let k = k0; k < c.n; k++, o++) { W.x[o] = c.x[k]; W.y[o] = c.y[k]; W.z[o] = c.z[k]; W.sc[o] = c.sc[k]; } }
         retan(W); curveSpeed(W);
@@ -656,7 +658,7 @@ export class Net {
         en.up = null;
         if (en.arr) { const fe = en.end === 0 ? e.enb : e.ena, fn = en.end === 0 ? e.nb : e.na; let bd = 0.7;
           for (const u of fn.e) { if (u.edge === e || !u.arr || u.edge.cls > BUSWAY) continue; const c = -(u.dx * fe.dx + u.dz * fe.dz); if (c > bd) { bd = c; en.up = u; } } }
-        const off = e.ow ? 0 : e.w / 4, rx = en.dz * side, rz = -en.dx * side; // direita de quem chega ao nó
+        const off = e.ow ? 0 : e.th / 2, rx = en.dz * side, rz = -en.dx * side; // direita de quem chega ao nó
         en.inX = n.x + en.dx * en.sd + rx * off; en.inZ = n.z + en.dz * en.sd + rz * off;
         en.outX = n.x + en.dx * en.sd - rx * off; en.outZ = n.z + en.dz * en.sd - rz * off;
       });

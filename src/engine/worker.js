@@ -14,10 +14,10 @@ import earcut from 'https://unpkg.com/earcut@3.0.1/src/earcut.js';
 import { decodeTile, clipLine, polygons, TILEJSON } from './tiles.js';
 import { DEM_MAX, demSampler, heightGrid, groundSampler } from './terrain.js';
 import { Mesh, occupancy } from './mesh.js';
-import { roadModel, buildRoads } from './roads.js';
+import { roadModel, buildRoads, parkLane } from './roads.js';
 import { estimateHeights } from './heights.js';
 import { overtureBuildings } from './overture.js';
-import { parkingLots, parkedCars } from './parking.js';
+import { parkingLots, parkedCars, streetCars } from './parking.js';
 import { powerData, overhead, lightModel, streetLights, powerGrid, WIRE, POLE_H } from './lighting.js';
 import { waterModel, inside, edgeDist } from './water.js';
 import { airportModel } from './airport.js';
@@ -331,7 +331,8 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     if (key === 'rail' || key === 'transit') { roadsList.push({ rail: true, geom: ft.geom, p }); continue; }
     const st = key && ROAD[key];
     if (!st) continue;
-    const w = st.w * (p.ramp ? 0.65 : 1);
+    // + a faixa de estacionamento de cada lado (roads.js, parkLane): a rua pintada tem a largura da realista
+    const w = st.w * (p.ramp ? 0.65 : 1) + 2 * parkLane(key, p);
     roadsList.push({ key, st, w, geom: ft.geom, p });
   }
 
@@ -344,7 +345,7 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     rmReal = new Mesh(true); smReal = new Mesh(true);
     // área ocupada (prédio ou água): ali o aterro não cabe e a via elevada fica com muro de arrimo
     const occT = occupancy([...bldF, ...feats('water')], E / 8);
-    real = buildRoads(model, { toChunk, E, m, gh, gh0, gn, L, net: !!opts?.life, occ: (xm, zm) => occT(xm / m, zm / m) }, rmReal, smReal);
+    real = buildRoads(model, { toChunk, E, m, gh, gh0, gn, L, net: !!opts?.life, curb: !!opts?.parking, occ: (xm, zm) => occT(xm / m, zm / m) }, rmReal, smReal);
     // F1 (validação de fluxo): estrutura dentro do gabarito de uma pista é erro de projeto; avisa onde
     if (real.blocks.length) {
       console.warn(`[ruas] fluxo: ${real.blocks.length} bloqueio(s) no bloco ${z}/${x}/${y}`);
@@ -1101,10 +1102,13 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     if (st.length) { const a = new Float32Array(netArr.length + st.length); a.set(netArr); a.set(st, netArr.length); netArr = a; }
   }
   if (netArr) { result.net = netArr; transfer.push(result.net.buffer); } // camada "Vida": eixos das vias
-  if (parkCars?.length) {
-    // camada "Carros estacionados": [x, y, z, rumo, nx, nz, tipo, ordem] por carro, em cima do piso
-    const a = new Float32Array((parkCars.length / 5) * 8);
-    for (let i = 0, o = 0; i < parkCars.length; i += 5, o += 8) {
+  // camada "Carros estacionados": [x, y, z, rumo, nx, nz, tipo, ordem] por carro, em cima do piso do
+  // estacionamento ou, na faixa de estacionamento da rua, do pavimento (a cota já vem da pista)
+  const street = real?.curb?.length ? streetCars(real.curb, hash2(x, y)) : [];
+  if (parkCars?.length || street.length) {
+    const nl = parkCars ? parkCars.length / 5 : 0, a = new Float32Array((nl + street.length / 8) * 8);
+    a.set(street, nl * 8);
+    for (let i = 0, o = 0; i < nl * 5; i += 5, o += 8) {
       const n = gn(parkCars[i], parkCars[i + 1]);
       a[o] = parkCars[i]; a[o + 1] = gh(parkCars[i], parkCars[i + 1]) + PARK_Y; a[o + 2] = parkCars[i + 1]; a[o + 3] = parkCars[i + 2];
       a[o + 4] = n[0]; a[o + 5] = n[2]; a[o + 6] = parkCars[i + 3]; a[o + 7] = parkCars[i + 4];

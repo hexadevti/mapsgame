@@ -158,14 +158,14 @@ async function runTile(tx, ty) {
     const P = ln.pts, yOff = 0.22 + ln.st.rank * 0.035, last = P.length - 1;
     // amostras a cada 0,5 m; cada "run" é um pedaço contínuo dentro do tile
     const runs = []; let run = null, any = false;
-    const put = (x, z, lift, G, sc, end) => {
+    const put = (x, z, lift, G, sc, pf, end) => {
       if (!inside(x, z)) { if (run) { run.cut1 = true; run = null; } any = true; return; }
       if (!run) runs.push(run = { s: [], cut0: any, cut1: false });
-      run.s.push({ x, z, lift, G, sc, end }); any = true;
+      run.s.push({ x, z, lift, G, sc, end, ls: ln.pk ? sc / (1 - (1 - pf) * (2 * ln.pk) / ln.w) : sc }); // ls: seção das pistas de rolamento (sem o recuo da faixa de estacionamento, C1) any = true;
     };
     for (let i = 0; i < last; i++) {
       const a = P[i], b = P[i + 1], len = Math.hypot(b[0] - a[0], b[1] - a[1]) * k, n = Math.max(1, Math.ceil(len / STEP));
-      for (let j = i ? 1 : 0; j <= n; j++) { const u = j / n; put((a[0] + (b[0] - a[0]) * u) * k, (a[1] + (b[1] - a[1]) * u) * k, a[2] + (b[2] - a[2]) * u, a[4] + (b[4] - a[4]) * u, (a[6] || 1) + ((b[6] || 1) - (a[6] || 1)) * u, i === 0 && j === 0 ? 0 : i === last - 1 && j === n ? 1 : -1); }
+      for (let j = i ? 1 : 0; j <= n; j++) { const u = j / n; put((a[0] + (b[0] - a[0]) * u) * k, (a[1] + (b[1] - a[1]) * u) * k, a[2] + (b[2] - a[2]) * u, a[4] + (b[4] - a[4]) * u, (a[6] || 1) + ((b[6] || 1) - (a[6] || 1)) * u, (a[7] ?? 1) + ((b[7] ?? 1) - (a[7] ?? 1)) * u, i === 0 && j === 0 ? 0 : i === last - 1 && j === n ? 1 : -1); }
     }
     totals.lines++;
     for (const { s, cut0, cut1 } of runs) {
@@ -227,7 +227,7 @@ async function runTile(tx, ty) {
       const thin = agg(2, (b, len) => add('afunilamento', b.d > LANE_MIN - 2.2 ? 'erro' : 'aviso', b.s.x, b.s.z, b.d, ln, `faixa de ${(LANE_MIN - b.d).toFixed(2)} m por ${len.toFixed(1)} m`));
       for (let i = 0; i < n; i++) {
         const q = s[i], yc = y[i];
-        thin.feed(ln.lw * q.sc < LANE_MIN, LANE_MIN - ln.lw * q.sc, q);
+        thin.feed(ln.lw * q.ls < LANE_MIN, LANE_MIN - ln.lw * q.ls, q);
         if (yc !== yc) { wall.end(); bury.end(); edge.end(); continue; }
         const half = Math.max(0.9, ln.w * q.sc / 2 - 0.6), lx = q.x - q.nx * half, lz = q.z - q.nz * half, rx = q.x + q.nx * half, rz = q.z + q.nz * half;
         const lat = inside(lx, lz) && inside(rx, rz);

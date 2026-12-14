@@ -1206,7 +1206,7 @@ function buildFurniture(net, R, kinds, cx, cz, rad) {
       };
       // aproximação: ponto a `d` m do nó, eixo (ux, uz) para LONGE do nó, e a faixa lateral [c0, c1] de quem chega
       const fr = (en, d) => {
-        const e = en.edge, dd = Math.min(d, e.len * 0.48), p = sample(e, en.end === 0 ? dd : e.len - dd, ag), s = en.end === 0 ? 1 : -1, half = e.w / 2;
+        const e = en.edge, dd = Math.min(d, e.len * 0.48), p = sample(e, en.end === 0 ? dd : e.len - dd, ag), s = en.end === 0 ? 1 : -1, half = e.th;
         const f = { x: p.x, y: p.y + DY, z: p.z, ux: p.tx * s, uz: p.tz * s, c0: -half, c1: half };
         if (!e.ow) { if (side > 0) f.c1 = 0; else f.c0 = 0; }
         f.P = (c, t) => [f.x - f.uz * c + f.ux * t, f.y, f.z + f.ux * c + f.uz * t];
@@ -1219,7 +1219,7 @@ function buildFurniture(net, R, kinds, cx, cz, rad) {
         if (!e.stops || e.dead) continue;
         for (const s of e.stops) {
           if (far(s.x, s.z)) continue;
-          const p = sample(e, s.u, ag), y = p.y + DY, h = e.w / 2, sg = s.dir * side, c0 = e.ow ? -h : sg > 0 ? 0 : -h, c1 = e.ow ? h : sg > 0 ? h : 0;
+          const p = sample(e, s.u, ag), y = p.y + DY, h = e.th, sg = s.dir * side, c0 = e.ow ? -h : sg > 0 ? 0 : -h, c1 = e.ow ? h : sg > 0 ? h : 0;
           const P = (c, t) => [p.x - p.tz * c + p.tx * t, y, p.z + p.tx * c + p.tz * t];
           dbg.quad(P(c0 + 0.15, -0.35), P(c1 - 0.15, -0.35), P(c1 - 0.15, 0.35), P(c0 + 0.15, 0.35), UP, YEL);
           line(dbg, s.x, y, s.z, p.x, y, p.z, 0.12, YEL);
@@ -1394,10 +1394,10 @@ export class Sim {
   signPath() {
     const s = this.selSign, en = s.en, e = en.edge;
     if (e.dead) { this.selSign = null; return null; }
-    const side = this.region.side, dir = en.end === 0 ? -1 : 1, off = e.ow ? 0 : (side * e.w) / 4, pts = [], ag = { k: dir > 0 ? 0 : e.n - 2 };
+    const side = this.region.side, dir = en.end === 0 ? -1 : 1, off = e.ow ? 0 : (side * e.th) / 2, pts = [], ag = { k: dir > 0 ? 0 : e.n - 2 };
     const s1 = e.len - Math.min(s.t === 'speed' ? 0 : en.sl || en.sd, e.len * 0.45), n = Math.max(1, Math.ceil(s1 / 4));
     for (let i = 0; i <= n; i++) { const q = (s1 * i) / n, p = sample(e, dir > 0 ? q : e.len - q, ag); pts.push(p.x - p.tz * dir * off * p.sc, p.y, p.z + p.tx * dir * off * p.sc); }
-    return { pts: new Float32Array(pts), nPast: 0, hw: e.ow ? e.w / 2 : e.w / 4, ring: [s.x, s.y, s.z],
+    return { pts: new Float32Array(pts), nPast: 0, hw: e.ow ? e.th : e.th / 2, ring: [s.x, s.y, s.z],
       info: { sign: s.t, limit: this.region.limits[e.cls], mph: !!this.region.mph, lanes: e.nd, len: e.len, ow: !!e.ow, ph: en.ph } };
   }
   /** caminho do veículo escolhido: pontos [x,y,z] dos trechos já percorridos (os `nPast` primeiros, até o veículo)

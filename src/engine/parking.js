@@ -81,6 +81,23 @@ const ringArea = (r) => { let s = 0; for (let a = 0, b = r.length - 1; a < r.len
  *   blocked(x, z)                                     há prédio no ponto?
  * Devolve { cars, marks }: marks = [x0, z0, x1, z1] por linha de demarcação (regra 6); cars = [x, z, rumo, tipo, ordem] por carro (rumo como o dos veículos: frente = (sen, cos); ordem: regra 7).
  */
+/**
+ * Carros nas vagas da faixa de estacionamento das ruas (roads.js, buildRoads → curb: [x, y, z, rumo, nx, nz] por
+ * vaga). Devolve [x, y, z, rumo, nx, nz, tipo, ordem] por carro, já no formato da camada. A mistura de tipos é a
+ * dos estacionamentos; 1 vaga em 10 fica sempre livre (quem chega e sai, carga e descarga).
+ */
+export const STREET_FILL = 0.9;
+export function streetCars(slots, seed) {
+  const rand = rng(seed ^ 0x5bd1e995), out = [];
+  for (let i = 0; i < slots.length; i += 6) {
+    const order = rand() / STREET_FILL;
+    if (order >= 1) continue;
+    const u = rand(), type = MIX.findIndex((m) => u < m);
+    out.push(slots[i], slots[i + 1], slots[i + 2], slots[i + 3], slots[i + 4], slots[i + 5], type, order);
+  }
+  return out;
+}
+
 export function parkedCars({ lots, roads, blocked, S, seed }) {
   const lo = -MARGIN, hi = S + MARGIN, rand = rng(seed), out = [], marks = [], seen = new Set();
   const line = (x0, z0, x1, z1) => {
