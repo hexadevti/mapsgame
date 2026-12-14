@@ -86,7 +86,7 @@ export const STYLE = {
 export const TUNNEL_OK = new Set(['motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'minor', 'busway', 'rail']);
 const C = {
   white: '#eeebe2', yellow: '#e2b93b', steel: '#55524e',
-  shoulder: '#e9e5dc', concrete: '#bdb9b0', concreteDark: '#8f8c86', pier: '#aaa69e', retain: '#b3aea4', fill: '#a9c48c',
+  concrete: '#bdb9b0', concreteDark: '#8f8c86', pier: '#aaa69e', retain: '#b3aea4', fill: '#a9c48c',
   tunRoad: '#3d3f42', tunWall: '#3b3c3e', tunCeil: '#2c2d2f', portal: '#a29e96',
 };
 
@@ -2459,21 +2459,19 @@ function markings(ln) {
 /**
  * Monta as vias deste bloco. env: { toChunk, E, m, gh, gh0 (relevo antes do leito dos rios), gn, L (cor linear) }.
  * rm = malha das superfícies (recebe sombra), sm = estruturas (projetam sombra).
- * Devolve { holes, paint, blocks } (holes/paint em unidades do bloco, para a textura do chão).
+ * Devolve { holes, blocks } (holes em unidades do bloco, para a textura do chão).
  */
 export function buildRoads(model, env, rm, sm) {
   const { E, m, gh, gn, L } = env, gh0 = env.gh0 || gh, toChunk = env.toChunk(model.ext);
   const occ = env.occ || (() => false); // (x, z) em metros do bloco cai em prédio ou água
-  const holes = [], paint = [];
+  const holes = [];
   // SUPERFÍCIE DE PROJETO (regra única da cota do pavimento): a pista assenta na plataforma terraplenada do
   // modelo (model.G: greide suave no eixo, seção nivelada), NÃO na malha do chão. A malha é uma grade de ~9 m:
   // não representa uma plataforma de 7 m de largura em encosta nem duas ruas a 10 m uma da outra em cotas
   // diferentes; quando a pista seguia a malha herdava caimento lateral e quebras de greide que não existem no
-  // projeto. Como na obra, quem se ajusta é o terreno: sob a pista o chão é furado (textura) e, de cada lado, um
-  // ACOSTAMENTO EM TALUDE liga a borda do pavimento ao terreno vizinho (corte ou aterro raso).
+  // projeto. Como na obra, quem se ajusta é o terreno: sob a pista o chão é furado (textura).
   const tc0 = toChunk([0, 0]), tc1 = toChunk([1, 1]), tcx = (tc1[0] - tc0[0]) * m, tcz = (tc1[1] - tc0[1]) * m;
   const Gd = model.G ? (x, z) => model.G((x - tc0[0] * m) / tcx, (z - tc0[1] * m) / tcz) : gh;
-  const SH_IN = 0.3, SH_OUT = 2.4; // m além da borda: onde se decide o acostamento / onde ele chega ao terreno
   const col = (h, k = 1) => { const c = L(h); return k === 1 ? c : [c[0] * k, c[1] * k, c[2] * k]; };
   const UP = [0, 1, 0];
   // quadrilátero a,b,c,d ([x,y,z]) com a frente para n
@@ -2486,30 +2484,6 @@ export function buildRoads(model, env, rm, sm) {
   };
   const cConc = col(C.concrete), cConcD = col(C.concreteDark), cPier = col(C.pier), cRet = col(C.retain);
   const cFill = col(C.fill), cSteel = col(C.steel);
-  const cSh = col(env.shoulder || C.shoulder);
-  // TALUDE SUAVE: a seção da borda do pavimento ao terreno não é uma rampa reta, é uma curva (Hermite) que sai
-  // tangente ao pavimento (caimento m0) e chega tangente ao terreno (caimento m1), em SH_N degraus, com a normal
-  // de cada ponto tirada da própria curva — a luz não quebra nem na borda do asfalto nem no encontro com o chão.
-  // rib: uma seção (e = borda, o = fim, [x,y,z]; m0/m1 em m/m, positivo subindo para fora); shStrip: liga duas.
-  const SH_N = 5;
-  const rib = (e, o, m0 = 0, m1 = 0) => {
-    const dx = o[0] - e[0], dz = o[2] - e[2], W = Math.hypot(dx, dz) || 1e-6, D = o[1] - e[1], lim = 3 * Math.abs(D) + 0.25;
-    const a = Math.max(-lim, Math.min(lim, m0 * W)), b = Math.max(-lim, Math.min(lim, m1 * W)), r = [];
-    for (let i = 0; i <= SH_N; i++) {
-      const u = i / SH_N, u2 = u * u, u3 = u2 * u;
-      const y = e[1] + (u3 - 2 * u2 + u) * a + (3 * u2 - 2 * u3) * D + (u3 - u2) * b;
-      const sl = ((3 * u2 - 4 * u + 1) * a + (6 * u - 6 * u2) * D + (3 * u2 - 2 * u) * b) / W, nl = Math.hypot(sl, 1);
-      r.push([e[0] + dx * u, y, e[2] + dz * u, (-dx / W) * sl / nl, 1 / nl, (-dz / W) * sl / nl]);
-    }
-    return r;
-  };
-  const shStrip = (M, A, B) => {
-    const i0 = M.p.length / 3;
-    for (const R of [A, B]) for (const q of R) M.v(q[0], q[1], q[2], q[3], q[4], q[5], cSh);
-    for (let i = 0; i < SH_N; i++) { const a = i0 + i, b = i0 + SH_N + 1 + i; M.tri(a, b, b + 1, 0, 1, 0); M.tri(a, b + 1, a + 1, 0, 1, 0); }
-  };
-  const ghSlope = (x, z, dx, dz) => { const l = Math.hypot(dx, dz) || 1; return gh(x + dx / l, z + dz / l) - gh(x, z); }; // caimento do terreno no rumo (dx, dz), m/m // talude da borda ao terreno: na cor do chão (quem chama passa a cor)
-  const ANY = { ln: null }; // "self" de quem não é pista (canto de cruzamento): toda pista conta como vizinha
   const cTunR = col(C.tunRoad), cTunW = col(C.tunWall), cTunC = col(C.tunCeil), cPortal = col(C.portal);
 
   // 1ª passada: eixo de cada pedaço em metros do bloco, com a altura final da pista
@@ -3021,8 +2995,7 @@ export function buildRoads(model, env, rm, sm) {
       fTag = null;
       // PISTA NO CHÃO: furo no chão sob o pavimento (um pouco mais estreito que ele: a borda do furo, na
       // resolução da textura, fica sempre coberta). Vale também para o trecho de ponte rente ao chão (perto do
-      // encontro): a regra é o nível, não a etiqueta. A calçada (talude da borda ao terreno) sai depois, da borda
-      // do pavimento PRONTO (ver CALÇADA, depois dos cantos dos cruzamentos).
+      // encontro): a regra é o nível, não a etiqueta.
       if (!tunnel) {
         const low = (k) => Math.abs(LF[k]) < 0.3;
         let run = null;
@@ -3031,8 +3004,7 @@ export function buildRoads(model, env, rm, sm) {
         }
         if (run && run.length > 1) holes.push({ pts: run, hw: Math.max(0.3, half - 0.3) / m });
       }
-      // furo no chão da trincheira (também no trecho de ponte que o greide leva para baixo do chão), e calçada
-      // pintada: só onde a via está no nível do chão
+      // furo no chão da trincheira (também no trecho de ponte que o greide leva para baixo do chão)
       {
         let run = null;
         // túnel: só o trecho a céu aberto fura o chão (o ponto coberto que fecha o trecho entra, para o furo chegar à
@@ -3043,13 +3015,6 @@ export function buildRoads(model, env, rm, sm) {
           if (sunkK(k) || (!tunnel && LF[k] < 0.3 && ((k > 0 && sunkK(k - 1)) || (k < n - 1 && sunkK(k + 1))))) { (run ??= []).push([X[k] / m, Z[k] / m]); } else if (run) { holes.push({ pts: run, hw: (half + 0.15) / m }); run = null; }
         }
         if (run) holes.push({ pts: run, hw: (half + 0.15) / m });
-      }
-      if (!st.rail && !bridge && !tunnel && ln.key !== 'track' && ln.key !== 'pedestrian' && ln.key !== 'service') {
-        let run = null;
-        for (let k = 0; k < n; k++) {
-          if (Math.abs(LF[k]) < 0.5) (run ??= []).push([X[k] / m, Z[k] / m]); else if (run) { if (run.length > 1) paint.push({ pts: run, w: ln.w }); run = null; }
-        }
-        if (run && run.length > 1) paint.push({ pts: run, w: ln.w });
       }
     }
   }
@@ -3227,21 +3192,10 @@ export function buildRoads(model, env, rm, sm) {
         if (k > 0) rm.tri(iP, iP + k + 1, iP + k, 0, 1, 0);
       }
       rm.tri(i0, iP + 1, iP, 0, 1, 0); rm.tri(i0, iP, iP + 1 + steps, 0, 1, 0);
-      // calçada do canto: acompanha o meio-fio em arco, do pavimento ao terreno, emendando nas calçadas dos dois
-      // braços nos pontos de tangência (a borda do pavimento ali é o arco, não as bordas das pistas)
-      const ro = Math.max(0.05, rr - SH_OUT);
-      let prev = null;
-      for (let k = 0; k <= steps; k++) {
-        const t = a0 + (da * k) / steps, cs = Math.cos(t), sn = Math.sin(t), x = Ox + cs * rr, z = Oz + sn * rr, xo = Ox + cs * ro, zo = Oz + sn * ro;
-        const y = yArc(x, z, k / steps) + 0.03;
-        const cur = nearDy(ANY, Ox + cs * (rr - SH_IN), Oz + sn * (rr - SH_IN), y, 0, true) === null && nearDy(ANY, xo, zo, y, 0.3, true) === null ? rib([x, y, z], [xo, gh(xo, zo) - 0.12, zo], 0, ghSlope(xo, zo, -cs, -sn)) : null;
-        if (prev && cur) shStrip(sm, prev, cur);
-        prev = cur;
-      }
     }
   }
   // (x,z) cai num canto de cruzamento (triângulo vértice-tangente-tangente, com 0,3 m de folga)
-  // índice dos cantos por célula (com 1 m de folga, mais que a do teste): a calçada consulta a cada ~1,5 m de borda
+  // índice dos cantos por célula (com 1 m de folga, mais que a do teste): a linha de bordo consulta a cada trecho
   const fgrid = new Map();
   for (const f of fillets) {
     const i0 = Math.floor((Math.min(f[0], f[2], f[4]) - 1) / CELL), i1 = Math.floor((Math.max(f[0], f[2], f[4]) + 1) / CELL), j0 = Math.floor((Math.min(f[1], f[3], f[5]) - 1) / CELL), j1 = Math.floor((Math.max(f[1], f[3], f[5]) + 1) / CELL);
@@ -3255,45 +3209,6 @@ export function buildRoads(model, env, rm, sm) {
     }
     return false;
   };
-  // CALÇADA (acostamento em talude): faixa que liga a borda do pavimento ao terreno vizinho. Como a linha de
-  // bordo (P3), só existe na borda REAL do pavimento pronto — a regra é do ponto, não da via:
-  //  - logo fora da borda há outra pista (qualquer nível): não é borda, não há calçada;
-  //  - ao lado de um canto de cruzamento: a borda é o arco do canto, e a calçada é a dele (acima);
-  //  - a 2,4 m há pista em outro nível (trincheira, laje): a borda é do muro/estrutura dela, não de talude;
-  //    no mesmo nível (pistas a menos de 2,4 m uma da outra), a faixa vai de uma à outra.
-  // Decidida a cada ~1,5 m ao longo da borda (não só nas estações do eixo, a até 8 m uma da outra): a calçada
-  // começa e acaba onde o pavimento vizinho começa e acaba, sem ponta sobre o asfalto nem falha antes dele.
-  for (const pr of preps) {
-    const { ln, X, Z, LF, n, ex, ez, yAt } = pr, half = ln.w / 2;
-    if (!ex || ln.kind === 'tunnel') continue;
-    for (const sg of [1, -1]) {
-      let prev = null;
-      for (let k = 0; k < n - 1; k++) {
-        if (Math.abs(LF[k]) >= 0.3 || Math.abs(LF[k + 1]) >= 0.3) { prev = null; continue; }
-        const ns = Math.max(1, Math.ceil(Math.hypot(X[k + 1] - X[k], Z[k + 1] - Z[k]) / 1.5));
-        const at = (t, o) => [ex(k, o) + (ex(k + 1, o) - ex(k, o)) * t, ez(k, o) + (ez(k + 1, o) - ez(k, o)) * t];
-        for (let i = prev ? 1 : 0; i <= ns; i++) {
-          const t = i / ns, e = at(t, sg * half), a = at(t, sg * (half + SH_IN)), b = at(t, sg * (half + SH_OUT));
-          const yE = yAt(k, sg * half) + (yAt(k + 1, sg * half) - yAt(k, sg * half)) * t;
-          let cur = null;
-          if (nearDy(pr, a[0], a[1], yE, 0, true) === null && !inFillet(a[0], a[1]) && !inFillet(b[0], b[1])) {
-            const v2 = nearDy(pr, b[0], b[1], yE, 0.3, true);
-            const yI = yAt(k, sg * (half - 1)) + (yAt(k + 1, sg * (half - 1)) - yAt(k, sg * (half - 1))) * t, m0 = half > 1 ? yE - yI : 0; // caimento do pavimento na borda
-            if (v2 === null) cur = rib([e[0], yE - 0.01, e[1]], [b[0], gh(b[0], b[1]) - 0.12, b[1]], m0, ghSlope(b[0], b[1], b[0] - e[0], b[1] - e[1]));
-            else if (Math.abs(v2) < 1) {
-              // pista do mesmo nível a menos de 2,4 m: a faixa acaba na borda dela (não entra por cima do asfalto)
-              let lo = SH_IN, hi = SH_OUT;
-              for (let it = 0; it < 5; it++) { const md = (lo + hi) / 2, q = at(t, sg * (half + md)); if (nearDy(pr, q[0], q[1], yE, 0, true) === null) lo = md; else hi = md; }
-              const q = at(t, sg * (half + lo));
-              cur = rib([e[0], yE - 0.01, e[1]], [q[0], yE + v2 - 0.03, q[1]], m0, 0);
-            }
-          }
-          if (prev && cur) shStrip(sm, prev, cur);
-          prev = cur;
-        }
-      }
-    }
-  }
   // 3ª passada: SINALIZAÇÃO HORIZONTAL, sobre o pavimento pronto (todas as pistas, emendas e nós já montados).
   // A pintura não sai de cada via sozinha: sai do que o pavimento final é em cada ponto.
   //  P1. área de conflito: onde outra pista no mesmo nível CRUZA (não é tangente) não há linha longitudinal;
@@ -3388,7 +3303,7 @@ export function buildRoads(model, env, rm, sm) {
       }
     }
   }
-  return { holes, paint, blocks, net: env.net ? packNet(preps) : null };
+  return { holes, blocks, net: env.net ? packNet(preps) : null };
 }
 
 // Camada "Vida" (life/life.js): os eixos das vias deste bloco, em metros do bloco, com a cota final da pista.

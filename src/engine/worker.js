@@ -344,7 +344,7 @@ async function buildChunk({ z, x, y, S, opts }, disk = false) {
     rmReal = new Mesh(true); smReal = new Mesh(true);
     // área ocupada (prédio ou água): ali o aterro não cabe e a via elevada fica com muro de arrimo
     const occT = occupancy([...bldF, ...feats('water')], E / 8);
-    real = buildRoads(model, { toChunk, E, m, gh, gh0, gn, L, net: !!opts?.life, shoulder: COL.base, occ: (xm, zm) => occT(xm / m, zm / m) }, rmReal, smReal);
+    real = buildRoads(model, { toChunk, E, m, gh, gh0, gn, L, net: !!opts?.life, occ: (xm, zm) => occT(xm / m, zm / m) }, rmReal, smReal);
     // F1 (validação de fluxo): estrutura dentro do gabarito de uma pista é erro de projeto; avisa onde
     if (real.blocks.length) {
       console.warn(`[ruas] fluxo: ${real.blocks.length} bloqueio(s) no bloco ${z}/${x}/${y}`);
