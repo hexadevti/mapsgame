@@ -1175,7 +1175,9 @@ function buildFurniture(net, R, kinds, cx, cz, rad) {
       for (const en of n.e) {
         const e = en.edge;
         if (e.dead) continue;
-        if (en.zebra && kMark) {
+        // braço que chega a um semáforo: tem linha de retenção mesmo sem faixa de pedestres
+        const sigArr = n.ctl && en.ph >= 0 && en.arr && e.cls <= BUSWAY;
+        if ((en.zebra || sigArr) && kMark) {
           // faixa de pedestres (listras ao longo da via) e, para quem chega, a linha de retenção antes dela
           // largura do ASFALTO ali (pv: fração da seção nominal, onde a via estreita), não a nominal
           // A pintura é assentada NO asfalto: cada listra é uma malha que segue o eixo (curva e greide, amostrado a cada
@@ -1183,7 +1185,8 @@ function buildFurniture(net, R, kinds, cx, cz, rad) {
           // mesma regra de roads.js → yAt), com uma quebra no eixo, onde a seção muda de caimento. Um quadrilátero plano
           // na cota do eixo afundava no lado alto da seção e flutuava no baixo, e cortava a curva pela corda.
           const s = en.end === 0 ? 1 : -1;
-          const half = (e.w / 2) * (sample(e, en.end === 0 ? en.xd : e.len - en.xd, ag).pv || 1) - 0.25, band = (d, hw, c0, c1) => {
+          const dRef = en.zebra ? en.xd : en.sl;
+          const half = (e.w / 2) * (sample(e, en.end === 0 ? dRef : e.len - dRef, ag).pv || 1) - 0.25, band = (d, hw, c0, c1) => {
             const nt = Math.max(1, Math.ceil((2 * hw) / 0.75)), R = [];
             for (let j = 0; j <= nt; j++) {
               const t = -hw + (2 * hw * j) / nt, p = sample(e, en.end === 0 ? d + t : e.len - d - t, ag);
@@ -1199,17 +1202,20 @@ function buildFurniture(net, R, kinds, cx, cz, rad) {
               for (let i = 0; i + 1 < cs.length; i++) marks.quad(P(a, cs[i]), P(a, cs[i + 1]), P(b, cs[i + 1]), P(b, cs[i]), [0, 1, 0], WHITE);
             }
           };
-          const ns = Math.max(2, Math.floor((2 * half) / 0.95)), step = (2 * half) / ns;
-          for (let i = 0; i < ns; i++) band(en.xd, 1.5, -half + (i + 0.5) * step - 0.25, -half + (i + 0.5) * step + 0.25);
+          if (en.zebra) {
+            const ns = Math.max(2, Math.floor((2 * half) / 0.95)), step = (2 * half) / ns;
+            for (let i = 0; i < ns; i++) band(en.xd, 1.5, -half + (i + 0.5) * step - 0.25, -half + (i + 0.5) * step + 0.25);
+            nZeb++;
+          }
           if (en.arr) { if (e.ow) band(en.sl - 0.45, 0.2, -half, half); else if (side > 0) band(en.sl - 0.45, 0.2, -half, -0.1); else band(en.sl - 0.45, 0.2, 0.1, half); }
-          nZeb++;
         }
         if (e.cls > BUSWAY || !en.arr) continue;
         const lat = e.w / 2 + 0.9;
         if (n.ctl && en.ph >= 0) {
           if (!kSig) continue;
           // semáforo: coluna na calçada, braço sobre a pista, grupo focal no braço e repetidor na coluna
-          const A = approach(en, Math.max(en.sl + 0.4, (en.cd || 0) + 0.6), lat), reach = Math.min(lat + (e.ow ? 0 : -e.w / 4), 7.5), H = 6.1;
+          // a coluna fica 2,5 m atrás da linha de retenção (longe da pintura e do para-choque de quem para nela)
+          const A = approach(en, Math.max(en.sl + 2.5, (en.cd || 0) + 0.6), lat), reach = Math.min(lat + (e.ow ? 0 : -e.w / 4), 7.5), H = 6.1;
           // o grupo focal fica sobre a faixa; se a coluna precisa sair da pista, o braço vai da nova coluna até ele
           const hx = A.x - A.Rv[0] * reach, hz = A.z - A.Rv[2] * reach;
           if (!seat(A)) continue;

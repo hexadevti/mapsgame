@@ -13,7 +13,7 @@ import { roadsLayer, sidewalkLayer, roadMapLayer, trafficDebugLayer, roadTypeLay
 import { heightsLayer, overtureLayer } from './layers/buildings.js';
 import { parkedLayer } from './life/parked.js';
 import { lightingLayer, powerLayer } from './layers/lighting.js';
-import { lifeLayers, trafficFrame, trafficSelectedPose, trafficSelected, trafficDebugHide, trafficFollow, trafficWaiting, trafficRoute, startTrip, cancelTrip } from './life/life.js';
+import { lifeLayers, trafficFrame, trafficTakePick, trafficSelectedPose, trafficSelected, trafficDebugHide, trafficFollow, trafficWaiting, trafficRoute, startTrip, cancelTrip } from './life/life.js';
 import { initMinimap } from './minimap.js';
 import { fetchRoutes, searchPlaces, reversePlace } from './life/trip.js';
 import { initTrafficPanel } from './life/traffic-panel.js';
@@ -569,7 +569,7 @@ window.addEventListener('keydown', (e) => {
 });
 
 // ---------------------------------------------------------------- câmera presa a um veículo
-// Clique num veículo e: F segue (câmera atrás, em órbita: botão direito gira, roda aproxima), C vai para dentro
+// Clique num veículo: a câmera já passa a segui-lo. F segue (câmera atrás, em órbita: botão direito gira, roda aproxima), C vai para dentro
 // dele (botão direito olha em volta). A mesma tecla, Esc, uma tecla de movimento ou perder o veículo solta.
 let vcam = null, vehHintKey = '', tripAuto = false;
 const vehHint = $('veh-hint');
@@ -610,6 +610,7 @@ function updateVehHint() {
   const on = state === 'exploring' && !!trafficSelectedPose(), tr = on ? trafficSelected()?.trip : null;
   // viagem começando: assim que o veículo dela aparece, a câmera passa a segui-lo (modo F)
   if (tripAuto && tr) { if (vcam?.mode !== 'follow') toggleVcam('follow'); if (vcam) tripAuto = false; }
+  if (trafficTakePick() && on && !vcam) toggleVcam('follow'); // clique num veículo: já passa a segui-lo (já seguindo ou dentro de outro, troca de veículo e fica no modo)
   const tripTxt = (vcam && trafficWaiting() ? '⏳ Parado: carregando o mapa à frente' + (tr ? ' · ' : '') : '') + (!tr ? '' : tr.done ? '🏁 Você chegou ao destino' : `🧭 Faltam ${fmtDist(tr.rem)} de ${fmtDist(tr.tot)}`);
   const mode = !on ? '' : vcam ? vcam.mode : 'sel', key = mode && mode + '|' + tripTxt;
   trafficFollow(!!vcam); trafficDebugHide(!!vcam); // seguindo ou de dentro do veículo, sem os desenhos de depuração na frente

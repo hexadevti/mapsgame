@@ -481,6 +481,7 @@ function installPick(ctx) {
     ray.setFromCamera(v, ctx.camera);
     const o = ray.ray.origin, d = ray.ray.direction;
     post({ type: 'pick', o: [o.x, o.y, o.z], d: [d.x, d.y, d.z] });
+    life.pickWait = life.busy ? 2 : 1; // o quadro com a escolha: o passo em andamento (se houver) ainda é de antes do clique
   });
 }
 
@@ -506,6 +507,7 @@ function startWorker() {
     life.frame = m;
     life.furn?.apply(m.sig, m.furnVer, m.night);
     life.sel = m.sel || null;
+    if (life.pickWait && !--life.pickWait) life.picked = !!life.sel?.info?.pose; // clique acertou um veículo (placa não tem pose)
     tripWatch();
   };
   post({ type: 'init', tp: { ...TP } });
@@ -733,6 +735,8 @@ function tripWatch() {
     tr.coords = r.coords; tripLine(tr, world); post({ type: 'trip', pts: tr.xz, keep: true });
   }).catch((e) => console.warn('[viagem] caminho novo:', e.message)).finally(() => { tr.busy = false; tr.offT = performance.now(); });
 }
+/** um clique acabou de escolher um veículo (true uma vez só, no quadro em que a escolha chega do worker) */
+export function trafficTakePick() { const p = !!life.picked; life.picked = false; return p; }
 export function trafficSelected() { return life.sel?.info || null; }
 /** caminho do veículo escolhido, para o minimapa: { ahead: [x, z, …] (o que ele já planejou, coordenadas do mundo),
  *  trip: { xz, cum, s } (viagem: a rota inteira e quanto dela já foi andado) ou null; ver: muda a cada quadro do worker } */
