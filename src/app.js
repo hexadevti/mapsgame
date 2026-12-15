@@ -9,8 +9,7 @@ import { atmo, atmoOpts, makeSkyMaterial, skyLayer, fogLayer, cloudShadowLayer, 
 import { rainFx } from './layers/rain.js'; // chuva fora da lista de camadas por ora: só dia de sol
 import { toneLayer, vignetteLayer, flareLayer } from './layers/camera-fx.js';
 import { LayerManager } from './layers/manager.js';
-// sidewalkLayer fica fora da lista enquanto a calçada não é refeita: vazia, ela só refazia os blocos z16
-import { roadsLayer, roadMapLayer, trafficDebugLayer, roadTypeLayers, riverBedLayer, airportLayer, vegLayer, satGroundLayer } from './layers/roads.js';
+import { roadsLayer, sidewalkLayer, roadMapLayer, trafficDebugLayer, roadTypeLayers, riverBedLayer, airportLayer, vegLayer, satGroundLayer } from './layers/roads.js';
 import { heightsLayer, overtureLayer } from './layers/buildings.js';
 import { parkedLayer } from './life/parked.js';
 import { lightingLayer, powerLayer } from './layers/lighting.js';
@@ -540,7 +539,7 @@ const shadowNearLayer = {
 const layers = new LayerManager({
   THREE, scene, renderer, camera, world, sky, sun, hemi, keys, cam, sunDir: SUN_DIR, lightDir: LIGHT_DIR,
   active: () => state === 'exploring', hour: () => timeH,
-}, layersPanel).add(roadsLayer, ...roadTypeLayers, roadMapLayer, riverBedLayer, airportLayer, vegLayer, satGroundLayer, heightsLayer, overtureLayer, skyLayer, fogLayer, shadowLayer, shadowNearLayer, cloudsLayer, cloudShadowLayer, reflectLayer, windowsLayer, toneLayer, vignetteLayer, flareLayer, ...lifeLayers, parkedLayer, lightingLayer, powerLayer, trafficDebugLayer, liteLayer);
+}, layersPanel).add(roadsLayer, sidewalkLayer, ...roadTypeLayers, roadMapLayer, riverBedLayer, airportLayer, vegLayer, satGroundLayer, heightsLayer, overtureLayer, skyLayer, fogLayer, shadowLayer, shadowNearLayer, cloudsLayer, cloudShadowLayer, reflectLayer, windowsLayer, toneLayer, vignetteLayer, flareLayer, ...lifeLayers, parkedLayer, lightingLayer, powerLayer, trafficDebugLayer, liteLayer);
 layersPanel.querySelector('.lp-head').after($('time-ctl')); // hora do dia no topo do painel de camadas
 const toggleLayers = () => layersPanel.classList.toggle('hidden');
 const trafficPanel = initTrafficPanel($('traffic-panel'), [roadMapLayer, trafficDebugLayer].map((l) => ({ ...l, get: () => layers.on.has(l.id), set: (on) => layers.set(l.id, on) })));

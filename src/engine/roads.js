@@ -289,6 +289,69 @@ function buildModel(tiles, G, mRaw) {
   }
 
   mark('solda das divisas');
+  // ROTATÓRIA: o mapa não diz que é rotatória (como em life/net.js, acha-se pela forma): a face da malha que fecha
+  // em até 14 trechos, com raio de 5 a 45 m, todos os pontos à mesma distância do centro (±15%) e perímetro de UMA
+  // volta. Na rotatória não se estaciona (CTB art. 181, I e XVIII: nas interseções e onde a via é a própria
+  // interseção): ela fica SEM a faixa de estacionamento (E2), o leito é o das pistas de rolamento.
+  {
+    const TOL = 0.6 / mRaw, kq = (q) => Math.round(q[0] / TOL) * 1048573 + Math.round(q[1] / TOL);
+    const node = new Map(), key = (q) => {
+      // a mesma ponta (até ~0,6 m) é o mesmo nó, mesmo caindo em células vizinhas
+      const i = Math.round(q[0] / TOL), j = Math.round(q[1] / TOL);
+      for (let di = -1; di <= 1; di++) for (let dj = -1; dj <= 1; dj++) { const k = (i + di) * 1048573 + j + dj; if (node.has(k)) return k; }
+      const k = kq(q); node.set(k, []); return k;
+    };
+    const ok = (ln) => !ln.st.rail && !ln.kind && ln.L <= 150;
+    const E0 = [];
+    for (const ln of lines) {
+      if (!ok(ln)) continue;
+      const r = ln.raw, a = key(r[0]), b = key(r[r.length - 1]);
+      const e = { ln, a, b, r }; E0.push(e);
+      node.get(a).push(e, 0); node.get(b).push(e, 1);
+    }
+    // direção de saída da ponta `end` (0 = começo, 1 = fim) para dentro do trecho
+    const out = (e, end) => { const r = e.r, L = r.length - 1, [p, q] = end === 0 ? [r[0], r[1]] : [r[L], r[L - 1]], l = Math.hypot(q[0] - p[0], q[1] - p[1]) || 1; return [(q[0] - p[0]) / l, (q[1] - p[1]) / l]; };
+    const done = new Set();
+    for (const e0 of E0) {
+      if (done.has(e0) || !e0.ln.pk) continue;
+      for (let sense = -1; sense <= 1 && !done.has(e0); sense += 2) {
+        const path = []; let e = e0, d = 1, len = 0, closed = false;
+        for (let step = 0; step < 14; step++) {
+          path.push(e, d); len += e.ln.L; if (len > 290) break;
+          const n = d > 0 ? e.b : e.a, [ox, oy] = out(e, d > 0 ? 1 : 0), hx = -ox, hy = -oy, l = node.get(n);
+          if (n === e0.a && step >= 0 && (e !== e0 || e0.a === e0.b)) { closed = true; break; }
+          let be = null, bd = 0, ba = -Infinity;
+          for (let i = 0; i < l.length; i += 2) {
+            const f = l[i]; if (f === e) continue;
+            const [fx, fy] = out(f, l[i + 1]), ang = Math.atan2(hx * fy - hy * fx, hx * fx + hy * fy) * sense;
+            if (ang > ba) { ba = ang; be = f; bd = l[i + 1] === 0 ? 1 : -1; }
+          }
+          if (!be || path.includes(be)) break;
+          e = be; d = bd;
+        }
+        if (!closed || len < 30) continue;
+        // é um círculo?
+        const px = [], py = [];
+        for (let i = 0; i < path.length; i += 2) {
+          const r = path[i + 1] > 0 ? path[i].r : [...path[i].r].reverse();
+          for (let j = 0; j < r.length - 1; j++) {
+            const m = Math.max(1, Math.ceil((Math.hypot(r[j + 1][0] - r[j][0], r[j + 1][1] - r[j][1]) * mRaw) / 4));
+            for (let q = 0; q < m; q++) { px.push(r[j][0] + ((r[j + 1][0] - r[j][0]) * q) / m); py.push(r[j][1] + ((r[j + 1][1] - r[j][1]) * q) / m); }
+          }
+        }
+        const N = px.length; let cx = 0, cy = 0, rr = 0, r0 = Infinity, r1 = 0;
+        for (let i = 0; i < N; i++) { cx += px[i] / N; cy += py[i] / N; }
+        for (let i = 0; i < N; i++) { const q = Math.hypot(px[i] - cx, py[i] - cy) * mRaw; rr += q / N; if (q < r0) r0 = q; if (q > r1) r1 = q; }
+        const turns = len / (2 * Math.PI * rr);
+        if (rr < 5 || rr > 45 || (r1 - r0) / rr > 0.3 || turns < 0.9 || turns > 1.2) continue;
+        for (let i = 0; i < path.length; i += 2) {
+          const ln = path[i].ln; done.add(path[i]);
+          ln.rnd = true; if (ln.pk) { ln.w -= 2 * ln.pk; ln.pk = 0; }
+        }
+      }
+    }
+  }
+  mark('rotatórias');
   // PISTAS COLADAS = UMA PISTA SÓ: vias de mão dupla da mesma classe, no mesmo nível, que correm lado a lado com
   // os eixos a menos da soma das meias larguras + 1 m (os pavimentos se tocam: entre eles não cabe nem um
   // canteiro) de uma ponta à outra, ligando as mesmas duas vias, são na obra UMA plataforma pavimentada — baias de terminal de ônibus, faixas de um pátio, o mesmo trecho

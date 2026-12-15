@@ -67,12 +67,12 @@ export const airportLayer = {
   disable: ({ world }) => world.setOption('airports', false),
 };
 
-// Camada "Calçada": por enquanto VAZIA — a construção antiga (faixa vermelha) foi retirada para ser refeita do zero.
-// O que for montado no worker dos blocos (engine/worker.js, ponto marcado CALÇADA, sob opts.sidewalk) em `walkM`
-// sai em result.walk e o motor desenha com matWalk (engine/world.js).
+// Camada "Calçada": faixa de concreto de 2 m na borda do asfalto, só pintada no chão, com buraco redondo ou
+// quadrado em volta das árvores; some onde a foto de satélite mostra beira de mato/terra (engine/sidewalk.js).
+// Montada no worker dos blocos z16 (result.walk) e desenhada pelo motor com matWalk (engine/world.js).
 export const sidewalkLayer = {
   id: 'sidewalk', group: 'Vias', parent: 'roads', name: 'Calçada', default: true,
-  desc: 'calçada das ruas (vazia por enquanto: em reconstrução)',
+  desc: 'calçada de 2 m com buraco nas árvores; chão dos quarteirões em gramado ou concreto; jardins na frente dos lotes',
   enable: ({ world }) => world.setOption('sidewalk', true),
   disable: ({ world }) => world.setOption('sidewalk', false),
 };

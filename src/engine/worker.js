@@ -22,9 +22,11 @@ import { powerData, overhead, lightModel, streetLights, powerGrid, WIRE, POLE_H,
 import { waterModel, inside, edgeDist } from './water.js';
 import { airportModel } from './airport.js';
 import { paveMap, paveFromLines, offPave } from './pave.js';
+import { sidewalk, blockZone } from './sidewalk.js';
 import { soft, softFail, chunkKey, loadChunk, saveChunk } from './chunkstore.js';
 import { regionOf } from '../life/common.js';
-import { satImage, classify, groundPaint, canopyMesh, singleTrees, freeGround, beachSand } from './vegetation.js';
+import { satImage, classify, groundPaint, canopyMesh, singleTrees, freeGround, beachSand, greenPlants } from './vegetation.js';
+import { biomeAt, treeKind, treeScale, plantKind, packKind } from './biome.js';
 
 // rede sem resposta não prende o bloco: toda requisição feita no worker (tiles, relevo, satélite, Overture…)
 // desiste em FETCH_MS. Vira falha de rede comum — o cache que guardava a promessa a descarta e o bloco sai com o
@@ -89,6 +91,7 @@ const ROAD = {
 // chão das áreas verdes pintado pela foto (sRGB 0-255), nos tons da paleta
 const VEG_PAL = { grass: [186, 214, 152], under: [64, 90, 52], soil: [208, 192, 156], path: [224, 217, 201] };
 const MAJOR = new Set(['motorway', 'trunk', 'primary', 'secondary']);
+const NO_WALK = new Set(['motorway', 'service', 'track']); // vias sem calçada (engine/sidewalk.js, regra 2)
 const WALLS = ['#f1ece3', '#e8e1d2', '#ddd5c5', '#efe5d6', '#d9d8d4', '#e5d2be', '#cfc6b7', '#eee8de', '#e2dccf', '#d6cbb9'];
 const TOWERS = ['#cfd5dc', '#c0c9d3', '#d9dde2', '#b9c3cd', '#c9ccce', '#dcd8d0'];
 const ROOF_FLAT = ['#c9c6bf', '#bdbab3', '#d2cfc8', '#b8b6b1'];
@@ -258,6 +261,18 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
   const transfer = [];
   const result = { N, S };
 
+  // bioma do bloco (engine/biome.js): que árvores e plantas crescem aqui e como é a mata densa, pela latitude, longitude
+  // e altitude do meio do bloco. Espécie e variação vão juntas no 5º campo de cada árvore/planta (packKind).
+  const bio = (() => {
+    const n = 2 ** z, lat = Math.atan(Math.sinh(Math.PI * (1 - (2 * (y + 0.5)) / n))) * 180 / Math.PI, lng = ((x + 0.5) / n) * 360 - 180;
+    return biomeAt(lat, lng, gh(S / 2, S / 2));
+  })();
+  const kindTrees = (list, ctxOf) => {
+    for (let i = 0; i < list.length; i += 5) list[i + 4] = packKind(treeKind(bio, ctxOf(list[i], list[i + 2]), list[i] + x * S, list[i + 2] + y * S), list[i + 4] % 1);
+    return list;
+  };
+  let greenShrubs = null;
+
   // ---- feições (todas convertidas para unidades do bloco)
   const feats = (name) => {
     const ly = layers[name];
@@ -371,7 +386,7 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
 
   stage(id, 'ruas: malha do bloco');
   // ---- ruas realistas (camada): perfil por tile vetorial + malhas deste bloco
-  let real = null, rmReal = null, smReal = null, netArr = null, walkM = null;
+  let real = null, rmReal = null, smReal = null, netArr = null;
   if (model && netOnly) {
     // só os eixos: as malhas são descartadas (a pista desses blocos continua pintada na textura)
     netArr = buildRoads(model, { toChunk, E, m, gh, gh0, gn, L, net: true }, new Mesh(true), new Mesh(true)).net;
@@ -429,7 +444,13 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
   ctx.setTransform(sc, 0, 0, sc, 0, 0);
   const minW = 1 / sc;
   const wU = (meters) => Math.max(minW, meters / m);
-  ctx.fillStyle = COL.base; ctx.fillRect(0, 0, E, E);
+  // camada "Calçada" (opts.blockGround, z14+): o chão livre dos quarteirões é gramado no bairro e concreto na área
+  // urbana alta (engine/sidewalk.js, blockZone), não a cor do uso do solo do mapa
+  const zone = opts?.blockGround ? blockZone({ bld: bldF, landuse: feats('landuse'), E, S }) : null;
+  if (zone) {
+    const zc = new OffscreenCanvas(T, T); zc.getContext('2d').putImageData(zone.paint(T), 0, 0);
+    ctx.drawImage(zc, 0, 0, E, E);
+  } else { ctx.fillStyle = COL.base; ctx.fillRect(0, 0, E, E); }
   const path = (geom) => {
     ctx.beginPath();
     for (const r of geom) { ctx.moveTo(r[0][0], r[0][1]); for (let i = 1; i < r.length; i++) ctx.lineTo(r[i][0], r[i][1]); }
@@ -449,7 +470,8 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
     hospital: COL.institutional, library: COL.institutional, military: COL.institutional, bus_station: COL.industrial,
     cemetery: COL.cemetery, stadium: COL.institutional, theme_park: COL.park, zoo: COL.park,
   };
-  fillLayer('landuse', (p) => LU[p.class]);
+  const LU_KEEP = { cemetery: COL.cemetery, theme_park: COL.park, zoo: COL.park };   // com o chão dos quarteirões
+  fillLayer('landuse', (p) => (zone ? LU_KEEP[p.class] : LU[p.class]));
   const LC = { wood: COL.wood, grass: COL.grass, farmland: COL.farmland, wetland: COL.wetland, sand: COL.sand, rock: COL.rock, ice: COL.ice };
   fillLayer('landcover', (p) => (p.class === 'grass' && (p.subclass === 'park' || p.subclass === 'garden') ? COL.park : LC[p.class]));
   fillLayer('park', () => COL.park);
@@ -521,7 +543,8 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
         const gc = new OffscreenCanvas(fg.img.width, fg.img.width); gc.getContext('2d').putImageData(fg.img, 0, 0);
         ctx.imageSmoothingEnabled = false; ctx.drawImage(gc, 0, 0, E, E); ctx.imageSmoothingEnabled = true;   // bordas nítidas
         const ft = offStrip(fg.trees), fs = offStrip(fg.shrubs);
-        if (ft.length) freeTrees = ft;
+        if (ft.length) freeTrees = kindTrees(ft, () => 'park');
+        for (let i = 0; i < fs.length; i += 5) fs[i + 4] = packKind(plantKind(bio, 'open', fs[i] + x * S, fs[i + 2] + y * S), fs[i + 4] % 1);
         if (fs.length) freeShrubs = fs;
       }
     }
@@ -777,8 +800,6 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
       }
     }
     const onEdge = (q) => q[0] <= 0.01 || q[1] <= 0.01 || q[0] >= E - 0.01 || q[1] >= E - 0.01;
-    // CALÇADA (camada "Calçada", opts.sidewalk): a construção foi retirada para ser refeita do zero. O que for
-    // montado aqui vai em `walkM` (malha própria, result.walk), que o motor desenha com matWalk (world.js).
     if (!real) for (const r of sorted) {
       rm.part('simple:' + (r.p.class || 'via'));
       const col = L(r.st.col), yOff = 0.22 + r.st.rank * 0.035, half = r.w / 2;
@@ -870,7 +891,6 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
       }
     }
     result.roads = rm.out(transfer);
-    if (walkM && !walkM.empty) result.walk = walkM.out(transfer);
     if (smReal) result.struct = smReal.out(transfer);
   } else if (flatBridges) {
     // pontes dos blocos distantes: faixa reta entre as cabeceiras (por cima do leito rebaixado)
@@ -1123,12 +1143,12 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
         const sat = await getSat();
         const cls = sat && sat.W === MS ? classify(sat, green) : null;
         if (cls) {
-          const gi = groundPaint(cls, green, VEG_PAL), gc = new OffscreenCanvas(MS, MS);
+          const gi = groundPaint(cls, green, bio.ground || VEG_PAL), gc = new OffscreenCanvas(MS, MS);
           gc.getContext('2d').putImageData(gi, 0, 0);
           ctx.drawImage(gc, 0, 0, E, E);
           const cm = new Mesh();
           cm.part('canopy');
-          const tr = canopyMesh(cls, S, z >= 16 ? 3 : z === 15 ? 6 : 12, gh, (xm, zm) => green[Math.min(MS - 1, Math.floor((zm / S) * MS)) * MS + Math.min(MS - 1, Math.floor((xm / S) * MS))] === 2, cm, x * S, y * S, z >= 16);
+          const tr = canopyMesh(cls, S, z >= 16 ? 3 : z === 15 ? 6 : 12, gh, (xm, zm) => green[Math.min(MS - 1, Math.floor((zm / S) * MS)) * MS + Math.min(MS - 1, Math.floor((xm / S) * MS))] === 2, cm, x * S, y * S, z >= 16, bio.canopy);
           result.canopy = cm.out(transfer);
           if (result.canopy) {   // altura sobre o chão por vértice (desenho dos troncos no lado da mata)
             const p = result.canopy.pos, ah = new Float32Array(p.length / 3);
@@ -1137,8 +1157,12 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
           }
           if (tr.length) { result.trunks = new Float32Array(tr); transfer.push(result.trunks.buffer); }
           if (lod.trees) {
-            const st = singleTrees(cls, S, gh);
+            const gAt = (xm, zm) => green[Math.min(MS - 1, Math.floor((zm / S) * MS)) * MS + Math.min(MS - 1, Math.floor((xm / S) * MS))];
+            const st = kindTrees(singleTrees(cls, S, gh), (xm, zm) => (gAt(xm, zm) === 2 ? 'wood' : 'park'));
             if (st.length) { result.trees = new Float32Array(st); transfer.push(result.trees.buffer); }
+            // plantas baixas das áreas verdes: canteiros, moitas e sub-bosque, alternando as espécies do bioma
+            const gp = greenPlants(green, cls.tree, cls.core, MS, S, gh, bio, x * S, y * S, true);
+            if (gp.length) greenShrubs = gp;
           }
           vegDone = true;
         }
@@ -1173,15 +1197,24 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
         if (G > 40 || R < 30 || sandAt(tx, tz)) { rand(); continue; }
         const prob = R > 200 ? 0.72 : R > 90 ? 0.2 : 0.12;
         if (rand() > prob) continue;
-        out.push(tx, gh(tx, tz), tz, 0.75 + rand() * 0.6, rand());
+        const wx = tx + x * S, wz = tz + y * S, kind = treeKind(bio, R > 200 ? 'wood' : 'park', wx, wz);
+        out.push(tx, gh(tx, tz), tz, treeScale(bio, kind, wx, wz), packKind(kind, rand()));
       }
     }
     if (out.length) { result.trees = new Float32Array(out); transfer.push(result.trees.buffer); }
+    // plantas baixas: a mata do mapa vale como copa (sem foto)
+    const green = new Uint8Array(MS * MS);
+    for (let i = 0; i < MS * MS; i++) {
+      const R = img[i * 4], G = img[i * 4 + 1];
+      green[i] = G > 40 || R < 30 || sandAt((((i % MS) + 0.5) / MS) * S, ((Math.floor(i / MS) + 0.5) / MS) * S) ? 0 : R > 200 ? 2 : 1;
+    }
+    const gp = greenPlants(green, null, null, MS, S, gh, bio, x * S, y * S, true);
+    if (gp.length) greenShrubs = gp;
   }
 
   // plantas do chão livre (camada "Gramados pela foto") somam às árvores das áreas verdes
   if (freeTrees) { const t = result.trees ? [...result.trees, ...freeTrees] : freeTrees; result.trees = new Float32Array(t); transfer.push(result.trees.buffer); }
-  if (freeShrubs) { result.shrubs = new Float32Array(freeShrubs); transfer.push(result.shrubs.buffer); }
+  if (freeShrubs || greenShrubs) { result.shrubs = new Float32Array([...(freeShrubs || []), ...(greenShrubs || [])]); transfer.push(result.shrubs.buffer); }
   // nenhuma planta no asfalto: árvore a ≥ 1,5 m da pista e arbusto a ≥ 0,8 m, no lugar livre mais perto (até 8 m);
   // tronco de copa fica embaixo da copa dele (sai se cai na pista)
   if (pm) for (const [k, clear, R] of [['trees', 1.5, 8], ['shrubs', 0.8, 8], ['trunks', 1, 0]]) {
@@ -1190,6 +1223,34 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
     if (a.length === result[k].length && a.every((v, i) => v === result[k][i])) continue;
     if (!a.length) { delete result[k]; continue; }
     result[k] = new Float32Array(a); transfer.push(result[k].buffer);
+  }
+
+  // CALÇADA (camada "Calçada", opts.sidewalk): faixa de concreto de 2 m na borda do asfalto, pintada no chão, com
+  // buraco em volta das árvores (engine/sidewalk.js). Malha própria (result.walk), desenhada com matWalk (world.js).
+  if (opts?.sidewalk && pm) {
+    stage(id, 'calçada');
+    const sat = await getSat();
+    const mpath = (c, geom) => { c.beginPath(); for (const r of geom) { c.moveTo(r[0][0], r[0][1]); for (let i = 1; i < r.length; i++) c.lineTo(r[i][0], r[i][1]); } };
+    const wm = new Mesh(true);
+    const garden = sidewalk({ zoneAt: zone?.at ?? null,
+      D: pm.D, R: pm.R, cs: pm.cs, S, m, gh, gn, sat, mesh: wm, col: L('#bcb8af'),
+      trees: [result.trees, result.trunks],
+      drawBlock: (c) => {
+        for (const ft of feats('water')) if (ft.type === 3 && ft.props.brunnel !== 'tunnel') { mpath(c, ft.geom); c.fill(); }
+        for (const ft of bldF) if (ft.type === 3) { mpath(c, ft.geom); c.fill(); }
+        parkFill(c); aeroPath(c); c.fill();
+      },
+      drawExcl: (c) => {   // vias sem calçada: expressa, alça, serviço, trilha
+        let any = false;
+        for (const r of roadsList) {
+          if (r.rail || !(NO_WALK.has(r.key) || r.p.ramp) || r.p.brunnel === 'bridge' || r.p.brunnel === 'tunnel') continue;
+          c.lineWidth = r.w / m; mpath(c, r.geom); c.stroke(); any = true;
+        }
+        return any;
+      },
+    });
+    if (!wm.empty) result.walk = wm.out(transfer);
+    if (garden.length) { result.garden = new Float32Array(garden); transfer.push(result.garden.buffer); }   // jardim na frente dos lotes
   }
 
   // furo da trincheira dos túneis (o chão some ali; os muros de contenção fecham as bordas)

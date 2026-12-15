@@ -10,6 +10,7 @@
 // árvore por árvore: é o aspecto do maciço de vegetação.
 
 import { softFail } from './chunkstore.js';
+import { CROWN, plantKind, patchNoise, packKind } from './biome.js';
 export const SAT_URL = (z, x, y) => `https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/${z}/${y}/${x}`;
 const tiles = new Map();
 
@@ -184,8 +185,12 @@ const h2 = (i, j, s) => { let h = Math.imul(i, 374761393) ^ Math.imul(j, 6682652
  *  gh(x,z) = chão; isWood(x,z) = é mata fechada?; (ox, oz) = canto do bloco no mundo (m). Escreve na malha bm.
  *  shell (blocos perto): a copa é uma casca fechada que começa a ~2,5 m do chão (dá para ver por baixo), com
  *  troncos sob os centros das copas, devolvidos como [x, y, z, altura, grossura] por tronco.
- *  Sem shell (blocos longe): a manta desce até o chão na borda, mais barata. */
-export function canopyMesh(cls, S, gs, gh, isWood, bm, ox, oz, shell) {
+ *  Sem shell (blocos longe): a manta desce até o chão na borda, mais barata.
+ *  cp = mata do bioma (engine/biome.js, bio.canopy): alturas, cor de base, o quanto o chão de folhagem sobe entre as
+ *  copas e a mistura de formas de copa (domo, cone de conífera, guarda-chuva, emergente) com o tom de cada uma e,
+ *  nas floridas, a cor da flor no alto da copa. Cada copa sorteia a sua forma: mata mista fica mista. */
+const CP0 = { base: [0.2, 0.36, 0.13], h: [9, 20], floor: 0.6, mix: [[CROWN.DOME, 1, [1, 1, 1]]], acc: [1] };
+export function canopyMesh(cls, S, gs, gh, isWood, bm, ox, oz, shell, cp = CP0) {
   const seed = 7;   // calombos e talhões em coordenadas do mundo: batem na borda entre blocos
   const { W, data } = cls, tree = shell ? cls.core : cls.tree;   // perto: manta só no núcleo, o resto vira árvore avulsa
   const at = (F, xm, zm) => {           // bilinear no campo da foto
@@ -205,31 +210,44 @@ export function canopyMesh(cls, S, gs, gh, isWood, bm, ox, oz, shell) {
   // calombos do tamanho de copas: um centro sorteado por célula de cr metros (coordenadas do mundo)
   const cr = Math.max(6.5, gs * 2.2);
   const center = (i, j) => [(i + h2(i, j, seed)) * cr, (j + h2(i, j, seed + 1)) * cr, cr * (0.6 + 0.35 * h2(i, j, seed + 2))];
-  // a mata é a união das copas: cada copa tem a sua altura de árvore (9 a 20 m, mesma faixa das árvores
-  // avulsas) e forma de domo; entre copas fica um "piso" de folhagem mais baixo
-  const crownH = (i, j) => 9 + 11 * h2(i, j, seed + 4) ** 1.3;
+  // a mata é a união das copas: cada copa tem a sua altura de árvore (faixa do bioma) e a sua forma; entre copas
+  // fica um "piso" de folhagem mais baixo
+  const [H0, H1] = cp.h, mix = cp.mix, acc = cp.acc;
+  const crownE = (i, j) => { const u = h2(i, j, seed + 9); let e = 0; while (e < acc.length - 1 && u >= acc[e]) e++; return e; };
+  const crownH = (i, j, e) => (H0 + (H1 - H0) * h2(i, j, seed + 4) ** 1.3) * (mix[e][0] === CROWN.TALL ? 1.15 : mix[e][0] === CROWN.FLAT ? 0.85 : 1);
+  let hitE = -1, hitT = 0;               // copa que dá a altura no último ponto (forma/tom) e quanto do alto dela é
   const crowns = (xm, zm) => {
     xm += ox; zm += oz;
     const ci = Math.floor(xm / cr), cj = Math.floor(zm / cr);
     let best = 0, sum = 0;
+    hitE = -1; hitT = 0;
     for (let j = cj - 1; j <= cj + 1; j++) for (let i = ci - 1; i <= ci + 1; i++) {
-      const [px, pz, r0] = center(i, j), hc = crownH(i, j), rr = Math.max(r0, hc * 0.4);   // árvore alta = copa larga
+      const [px, pz, r0] = center(i, j), e = crownE(i, j), sh = mix[e][0], hc = crownH(i, j, e);
+      // raio: árvore alta = copa larga; conífera = cone estreito; guarda-chuva = largo e chato
+      const rr = sh === CROWN.CONE ? Math.max(r0 * 0.7, Math.min(cr * 1.1, hc * 0.24)) : sh === CROWN.FLAT ? r0 * 1.2 : Math.max(r0, Math.min(cr * 1.45, hc * (sh === CROWN.TALL ? 0.32 : 0.4)));
       sum += hc;
       const d2 = ((xm - px) ** 2 + (zm - pz) ** 2) / (rr * rr);
-      if (d2 < 1) best = Math.max(best, hc * (0.6 + 0.4 * Math.sqrt(Math.sqrt(1 - d2))));
+      if (d2 >= 1) continue;
+      const prof = sh === CROWN.CONE ? 0.12 + 0.88 * (1 - Math.sqrt(d2)) : sh === CROWN.FLAT ? 0.78 + 0.22 * (1 - d2) ** 0.15 : 0.6 + 0.4 * Math.sqrt(Math.sqrt(1 - d2));
+      const hh = hc * prof;
+      if (hh > best) { best = hh; hitE = e; hitT = prof; }
     }
-    return Math.max(best, (sum / 9) * 0.6);
+    const fl = (sum / 9) * cp.floor;
+    if (fl >= best) { hitE = -1; return fl; }
+    return best;
   };
-  const BASE = [0.2, 0.36, 0.13];       // mesma cor da copa das árvores avulsas (linear)
+  const BASE = cp.base;                  // cor de base da mata do bioma (linear)
   const CLEAR = shell ? 2.5 : 0;        // vão livre sob a copa (m)
   const nx = Math.ceil(S / gs) + 1, step = S / (nx - 1);
   const H = new Float32Array(nx * nx), top = new Int32Array(nx * nx).fill(-1), bot = new Int32Array(nx * nx).fill(-1);
+  const KE = new Int8Array(nx * nx).fill(-1), KT = new Float32Array(nx * nx);   // copa (forma/tom) e alto dela por ponto
   for (let j = 0; j < nx; j++) for (let i = 0; i < nx; i++) {
     const xm = i * step, zm = j * step;
     const cov = sstep(0.28, 0.62, at(tree, xm, zm));
     if (cov <= 0) continue;
     const big = (isWood(xm, zm) ? 1.08 : 0.95) * (0.9 + 0.2 * h2(Math.floor((xm + ox) / 80), Math.floor((zm + oz) / 80), seed + 3));
     H[j * nx + i] = Math.max(0, cov * (crowns(xm, zm) * big - CLEAR));
+    KE[j * nx + i] = hitE; KT[j * nx + i] = hitT;
   }
   // borda arredondada: perto da borda da mata a copa desce em arco (como o lado de uma copa), não em paredão.
   // Distância até a borda pela grade (chanfro de dois passes), perfil circular de raio RE metros.
@@ -259,7 +277,10 @@ export function canopyMesh(cls, S, gs, gh, isWood, bm, ox, oz, shell) {
     const hue = s.map((x) => Math.min(1.6, Math.max(0.5, x / l)));            // tom da foto (mais amarelo / mais azul)
     const lit = Math.min(1.3, Math.max(0.75, (l / 0.035) ** 0.3));           // copa clara / escura na foto
     const tip = 0.72 + 0.28 * Math.min(1, h / 10);                           // mais escuro por baixo
-    return bm.v(xm, g + CLEAR + h, zm, 0, 1, 0, BASE.map((x, q) => x * (0.5 + 0.5 * hue[q]) * lit * tip));
+    const e = KE[k], tint = e >= 0 ? mix[e][2] : null, bloom = e >= 0 ? mix[e][3] : null;
+    const c = BASE.map((x, q) => x * (0.5 + 0.5 * hue[q]) * lit * tip * (tint ? tint[q] : 1));
+    if (bloom) { const w = 0.85 * sstep(0.55, 0.85, KT[k]); for (let q = 0; q < 3; q++) c[q] += (bloom[q] * 0.8 * Math.min(1.15, lit) - c[q]) * w; }
+    return bm.v(xm, g + CLEAR + h, zm, 0, 1, 0, c);
   };
   const idOf = (k, under) => {
     const a = under && H[k] >= 0.8 ? bot : top;
@@ -394,4 +415,44 @@ export function freeGround(sat, free, S, gh, plants) {
     res.shrubs.push(xm, gh(xm, zm), zm, 0.7 + 0.6 * h2(i, j, 24), h2(i, j, 25));
   }
   return res;
+}
+
+/**
+ * Plantas baixas das áreas verdes (parques, praças, jardins, matas), alternando espécies do bioma (engine/biome.js):
+ *  - gramado aberto: canteiros e moitas agrupados em manchas (ruído de ~18 m), e plantas soltas raras fora delas;
+ *  - borda de mata e chão sob árvores avulsas: arbustos e samambaias mais frequentes;
+ *  - dentro da mata fechada (sob a casca da copa, shell): sub-bosque ralo (samambaia, bananeira, palmito...).
+ * green = máscara MS×MS (0 fora, 1 parque/jardim, 2 mata); tree/core = campos de copa da foto (vegetation.js/classify)
+ * ou null (sem foto: a mata do mapa vale como copa). (ox, oz) = canto do bloco no mundo (m). Devolve
+ * [x, y, z, escala, espécie + variação] por planta (biome.js/packKind).
+ */
+export function greenPlants(green, tree, core, MS, S, gh, bio, ox, oz, shell) {
+  return plantsLoop(green, tree, core, MS, S, gh, bio, ox, oz, shell);
+}
+function plantsLoop(green, tree, core, MS, S, gh, bio, ox, oz, shell) {
+  const out = [], step = 2.6, mpp = S / MS, MAX = 5000;   // teto de segurança (custo de desenho)
+  for (let zz = step / 2; zz < S; zz += step) for (let xx = step / 2; xx < S; xx += step) {
+    const wx0 = xx + ox, wz0 = zz + oz, gi = Math.floor(wx0 / step), gj = Math.floor(wz0 / step);
+    const xm = xx + (h2(gi, gj, 71) - 0.5) * step * 0.9, zm = zz + (h2(gi, gj, 72) - 0.5) * step * 0.9;
+    const pi = Math.min(MS - 1, Math.max(0, Math.floor(xm / mpp))), pj = Math.min(MS - 1, Math.max(0, Math.floor(zm / mpp))), q = pj * MS + pi;
+    const g = green[q];
+    if (!g) continue;
+    const wx = xm + ox, wz = zm + oz;
+    const t = tree ? tree[q] : g === 2 ? 0.7 : 0, c = core ? core[q] : g === 2 ? 1 : 0;
+    const u = h2(gi, gj, 73);
+    let ctx, prob, sc = 0.75 + 0.5 * h2(gi, gj, 74);
+    if (c > 0.5) { if (!shell) continue; ctx = 'under'; prob = 0.05; sc *= 1.1; }
+    else if (t > 0.35) { ctx = 'under'; prob = g === 2 ? 0.22 : 0.08; }
+    else {
+      const n = patchNoise(wx, wz, 18, g === 2 ? 81 : 82);
+      if (g === 2) { ctx = 'open'; prob = n > 0.55 ? 0.3 : 0.06; }                      // clareira / borda de mata
+      else if (n > 0.79) { ctx = 'bed'; prob = 0.55; sc *= 0.9; }                       // canteiro / moita agrupada
+      else if (n > 0.64) { ctx = 'open'; prob = 0.12; }
+      else { ctx = 'open'; prob = 0.015; }
+    }
+    if (u > prob) continue;
+    out.push(xm, gh(xm, zm), zm, sc, packKind(plantKind(bio, ctx, wx, wz), h2(gi, gj, 75)));
+    if (out.length >= MAX * 5) return out;
+  }
+  return out;
 }

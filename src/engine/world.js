@@ -6,6 +6,8 @@
 
 import * as THREE from 'three';
 import { tag } from '../debug/inspect.js';
+import { makeTreeGeometries, makePlantGeometries, coloredGeometry } from './plantgeo.js';
+import { unpackKind, TREE } from './biome.js';
 
 const C = 40075016.686;
 const DEG = Math.PI / 180;
@@ -73,8 +75,11 @@ export class World {
     this.trunkGeo = new THREE.CylinderGeometry(0.16, 0.24, 1, 6, 1, true).translate(0, 0.5, 0);
     this.matTree = new THREE.MeshLambertMaterial({ vertexColors: true });
     this.matTree.shadowSide = THREE.BackSide;
-    this.treeGeo = makeTreeGeometry();
-    this.shrubGeo = makeShrubGeometry();
+    // espécies de árvore e de planta baixa por bioma (engine/biome.js, modelos em engine/plantgeo.js)
+    ({ geos: this.treeGeos, crownR: this.crownR } = makeTreeGeometries());
+    this.plantGeos = makePlantGeometries();
+    this.shrubGeo = this.plantGeos[0];
+    this.gardenGeo = makeGardenGeometries(this.shrubGeo); // jardim na frente dos lotes (camada "Calçada"), por tipo (GARDEN)
     // sombra de contato no pé das árvores (escurece o chão por multiplicação; só nos blocos perto)
     this.aoGeo = new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2);
     this.matAO = makeContactMaterial();
@@ -98,10 +103,11 @@ export class World {
     }
     // calçada: é uma malha só dela (decalque do chão), então desligar é só esconder e religar é só mostrar;
     // só é refeito o bloco que foi montado sem ela
+    // (o chão dos quarteirões e o jardim vêm com ela: os blocos z14+ são refeitos)
     if (k === 'sidewalk') {
       for (const c of this.chunks.values()) {
         if (c.walk) c.walk.visible = v;
-        if (v && c.z === MAX_Z && !(c.loading ? c.reqWalk : c.walkOpt)) c.stale = true;
+        if (c.z >= 14) c.stale = true;
       }
       this.changed = true;
       return;
@@ -112,6 +118,7 @@ export class World {
   optsFor(z) {
     const { lifeZ, ...o } = this.opts;
     if (o.life && z < lifeZ) o.life = false;
+    o.blockGround = o.sidewalk && z >= 14; // chão dos quarteirões (camada "Calçada") de z14 em diante
     if (z < MAX_Z) o.parking = o.lighting = o.sidewalk = false; // carros estacionados, postes e calçada só no bloco detalhado
     return o;
   }
@@ -502,27 +509,43 @@ export class World {
       tag(im, 'trunks');
       g.add(im);
     }
+    // árvores e plantas baixas: [x, y, z, escala, espécie + variação] (engine/biome.js/packKind); uma malha
+    // instanciada por espécie presente no bloco
+    const byKind = (t, nk) => {
+      const n = t.length / 5, cnt = new Array(nk).fill(0), kv = new Float32Array(n * 2);
+      for (let i = 0; i < n; i++) { const [k, v] = unpackKind(t[i * 5 + 4]); const kk = Math.min(nk - 1, Math.max(0, k)); kv[i * 2] = kk; kv[i * 2 + 1] = v; cnt[kk]++; }
+      return { n, cnt, kv };
+    };
     if (msg.trees) {
-      const t = msg.trees, n = t.length / 5;
-      const im = new THREE.InstancedMesh(this.treeGeo, this.matTree, n);
+      const t = msg.trees, { n, cnt, kv } = byKind(t, this.treeGeos.length);
       const mtx = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), p = new THREE.Vector3(), col = new THREE.Color();
       const up = new THREE.Vector3(0, 1, 0);
-      for (let i = 0; i < n; i++) {
-        const k = i * 5, sc = t[k + 3], v = t[k + 4];
-        q.setFromAxisAngle(up, v * Math.PI * 2);
-        s.set(sc, sc * (0.9 + v * 0.25), sc);
-        p.set(t[k], t[k + 1], t[k + 2]);
-        im.setMatrixAt(i, mtx.compose(p, q, s));
-        im.setColorAt(i, col.setRGB(0.85 + v * 0.25, 0.9 + (1 - v) * 0.15, 0.8 + v * 0.1));
+      for (let kind = 0; kind < cnt.length; kind++) {
+        if (!cnt[kind]) continue;
+        const im = new THREE.InstancedMesh(this.treeGeos[kind], this.matTree, cnt[kind]);
+        const flower = kind === TREE.IPE_PINK || kind === TREE.IPE_YELLOW || kind === TREE.JACARANDA;
+        let j = 0;
+        for (let i = 0; i < n; i++) {
+          if (kv[i * 2] !== kind) continue;
+          const k = i * 5, sc = Math.min(1.4, t[k + 3]), v = kv[i * 2 + 1];
+          q.setFromAxisAngle(up, v * Math.PI * 2);
+          s.set(sc, sc * (0.88 + v * 0.27), sc);
+          p.set(t[k], t[k + 1], t[k + 2]);
+          im.setMatrixAt(j, mtx.compose(p, q, s));
+          // variação de tom entre indivíduos (as floridas variam menos: a cor da flor é a marca da espécie)
+          if (flower) col.setRGB(0.92 + v * 0.12, 0.92 + (1 - v) * 0.1, 0.92 + v * 0.08);
+          else col.setRGB(0.85 + v * 0.25, 0.9 + (1 - v) * 0.15, 0.8 + v * 0.1);
+          im.setColorAt(j++, col);
+        }
+        im.computeBoundingSphere();
+        im.castShadow = true; im.receiveShadow = true;
+        tag(im, 'trees');
+        g.add(im);
       }
-      im.computeBoundingSphere();
-      im.castShadow = true; im.receiveShadow = true;
-      tag(im, 'trees');
-      g.add(im);
       if (c.z >= 15) {
         const ao = new THREE.InstancedMesh(this.aoGeo, this.matAO, n);
         for (let i = 0; i < n; i++) {
-          const k = i * 5, sc = t[k + 3] * 6.5;
+          const k = i * 5, sc = Math.min(1.4, t[k + 3]) * this.crownR[kv[i * 2]] * 2.7;
           p.set(t[k], t[k + 1] + 0.06, t[k + 2]); s.set(sc, 1, sc); q.identity();
           ao.setMatrixAt(i, mtx.compose(p, q, s));
         }
@@ -532,22 +555,58 @@ export class World {
         g.add(ao);
       }
     }
-    if (msg.shrubs) {   // plantas baixas do chão livre (camada "Gramados pela foto")
-      const t = msg.shrubs, n = t.length / 5;
-      const im = new THREE.InstancedMesh(this.shrubGeo, this.matTree, n);
+    if (msg.shrubs) {   // plantas baixas: chão livre ("Gramados pela foto"), canteiros, moitas e sub-bosque das áreas verdes
+      const t = msg.shrubs, { n, cnt, kv } = byKind(t, this.plantGeos.length);
       const mtx = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), p = new THREE.Vector3(), col = new THREE.Color();
       const up = new THREE.Vector3(0, 1, 0);
-      for (let i = 0; i < n; i++) {
-        const k = i * 5, sc = t[k + 3], v = t[k + 4];
-        q.setFromAxisAngle(up, v * Math.PI * 2);
-        p.set(t[k], t[k + 1], t[k + 2]); s.set(sc * (0.9 + 0.3 * v), sc * (0.7 + 0.5 * v), sc);
-        im.setMatrixAt(i, mtx.compose(p, q, s));
-        im.setColorAt(i, col.setRGB(0.85 + v * 0.3, 0.92 + (1 - v) * 0.15, 0.8 + v * 0.15));
+      for (let kind = 0; kind < cnt.length; kind++) {
+        if (!cnt[kind]) continue;
+        const im = new THREE.InstancedMesh(this.plantGeos[kind], this.matTree, cnt[kind]);
+        const petals = kind === 1 || kind === 2;   // PLANT.FLOWERS, PLANT.BED: pétalas claras tingidas pela cor da flor
+        let j = 0;
+        for (let i = 0; i < n; i++) {
+          if (kv[i * 2] !== kind) continue;
+          const k = i * 5, sc = t[k + 3], v = kv[i * 2 + 1];
+          q.setFromAxisAngle(up, v * Math.PI * 2);
+          p.set(t[k], t[k + 1], t[k + 2]); s.set(sc * (0.9 + 0.3 * v), sc * (0.75 + 0.45 * v), sc);
+          im.setMatrixAt(j, mtx.compose(p, q, s));
+          if (petals) col.setRGB(...FLOWERS[Math.floor(v * 977) % FLOWERS.length]);
+          else col.setRGB(0.85 + v * 0.3, 0.92 + (1 - v) * 0.15, 0.8 + v * 0.15);
+          im.setColorAt(j++, col);
+        }
+        im.computeBoundingSphere();
+        im.receiveShadow = true; // planta baixa: a sombra dela quase não aparece e custaria nas duas cascatas
+        im.castShadow = kind === 6 || kind === 7;   // cacto e bananeira são altos
+        tag(im, 'shrubs');
+        g.add(im);
       }
-      im.computeBoundingSphere();
-      im.receiveShadow = true; // planta baixa: a sombra dela quase não aparece e custaria nas duas cascatas
-      tag(im, 'shrubs');
-      g.add(im);
+    }
+    if (msg.garden) {   // jardim na frente dos lotes (camada "Calçada"): [x, y, z, tipo, rumo, variação]
+      const t = msg.garden, n = t.length / 6, cnt = [0, 0, 0, 0];
+      for (let i = 0; i < n; i++) cnt[t[i * 6 + 3]]++;
+      const mtx = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), p = new THREE.Vector3(), col = new THREE.Color(), up = new THREE.Vector3(0, 1, 0);
+      for (let kind = 0; kind < 4; kind++) {
+        if (!cnt[kind]) continue;
+        const im = new THREE.InstancedMesh(this.gardenGeo[kind], this.matTree, cnt[kind]);
+        let j = 0;
+        for (let i = 0; i < n; i++) {
+          const k = i * 6;
+          if (t[k + 3] !== kind) continue;
+          const v = t[k + 5];
+          q.setFromAxisAngle(up, kind === 2 || kind === 3 ? t[k + 4] : v * Math.PI * 2);
+          const sc = kind === 0 ? 0.5 + 0.3 * v : kind === 1 ? 0.8 + 0.4 * v : 1;
+          s.set(sc, kind === 2 ? 0.85 + 0.3 * v : sc, sc);
+          p.set(t[k], t[k + 1], t[k + 2]);
+          im.setMatrixAt(j, mtx.compose(p, q, s));
+          if (kind === 1) col.setRGB(...FLOWERS[Math.floor(v * FLOWERS.length) % FLOWERS.length]);
+          else col.setRGB(0.88 + v * 0.24, 0.92 + (1 - v) * 0.15, 0.85 + v * 0.1);
+          im.setColorAt(j++, col);
+        }
+        im.computeBoundingSphere();
+        im.receiveShadow = true; im.castShadow = kind === 2 || kind === 3;
+        tag(im, 'garden');
+        g.add(im);
+      }
     }
     if (!g.parent) this.root.add(g);
     c.state = 'ready';
@@ -565,7 +624,7 @@ export class World {
     }
   }
   disposeObj(o) {
-    if (o.geometry && o.geometry !== this.treeGeo && o.geometry !== this.shrubGeo && o.geometry !== this.aoGeo && o.geometry !== this.trunkGeo) o.geometry.dispose();
+    if (o.geometry && !this.treeGeos.includes(o.geometry) && !this.plantGeos.includes(o.geometry) && !this.gardenGeo.includes(o.geometry) && o.geometry !== this.aoGeo && o.geometry !== this.trunkGeo) o.geometry.dispose();
     if (o.material && o.material !== this.matRoad && o.material !== this.matWalk && o.material !== this.matBld && o.material !== this.matTree && o.material !== this.matAO && o.material !== this.matStruct && o.material !== this.matDbg && o.material !== this.matWater && o.material !== this.matCanopy && o.material !== this.matTrunk) {
       // a textura do chão é um ImageBitmap do worker: dispose() só solta a cópia da GPU; close() solta a imagem
       // decodificada (4 MB no z16) na hora, sem esperar o GC, que não enxerga essa memória
@@ -640,41 +699,21 @@ function makeContactMaterial() {
   });
 }
 
-// árvore low-poly: tronco de 5 lados + copa icosaedro (faces chapadas), cores no vértice
-/** Arbusto: bola facetada achatada, ~1,6 m de largura e ~1 m de altura na escala 1, apoiada no chão. */
-function makeShrubGeometry() {
-  const a = new THREE.IcosahedronGeometry(0.8, 0).toNonIndexed();
-  a.scale(1, 0.62, 1); a.translate(0, 0.42, 0);
-  const b = new THREE.IcosahedronGeometry(0.5, 0).toNonIndexed();
-  b.translate(0.45, 0.35, 0.2);
-  return coloredGeometry([[a, [0.24, 0.4, 0.15]], [b, [0.28, 0.44, 0.17]]]);
+// cor da flor (multiplica a cor do vértice das pétalas, quase branca): rosa, vermelho, amarelo, branco, lilás, laranja
+const FLOWERS = [[1, 0.55, 0.72], [0.9, 0.22, 0.24], [1, 0.85, 0.3], [1, 1, 1], [0.7, 0.5, 0.95], [1, 0.6, 0.25]];
+/** Peças do jardim, na ordem de GARDEN (engine/sidewalk.js): arbusto, touceira de flores, cerca viva, floreira. */
+function makeGardenGeometries(shrub) {
+  const leaf = [0.24, 0.42, 0.16], petal = [0.92, 0.92, 0.92];
+  const fb = new THREE.IcosahedronGeometry(0.32, 0).toNonIndexed(); fb.scale(1, 0.6, 1); fb.translate(0, 0.18, 0);
+  const f1 = new THREE.IcosahedronGeometry(0.16, 0).toNonIndexed(); f1.translate(0.12, 0.36, 0.05);
+  const f2 = new THREE.IcosahedronGeometry(0.13, 0).toNonIndexed(); f2.translate(-0.14, 0.33, -0.08);
+  const f3 = new THREE.IcosahedronGeometry(0.12, 0).toNonIndexed(); f3.translate(0.02, 0.34, -0.16);
+  const flower = coloredGeometry([[fb, leaf], [f1, petal], [f2, petal], [f3, petal]]);
+  const hb = new THREE.BoxGeometry(1.05, 0.9, 0.6).toNonIndexed(); hb.translate(0, 0.45, 0);
+  const hedge = coloredGeometry([[hb, [0.2, 0.36, 0.14]]]);
+  const pb = new THREE.BoxGeometry(1, 0.45, 1).toNonIndexed(); pb.translate(0, 0.225, 0);
+  const pt = new THREE.IcosahedronGeometry(0.45, 0).toNonIndexed(); pt.scale(1, 0.75, 1); pt.translate(0, 0.72, 0);
+  const planter = coloredGeometry([[pb, [0.6, 0.58, 0.54]], [pt, leaf]]);
+  return [shrub, flower, hedge, planter];
 }
 
-function makeTreeGeometry() {
-  const trunk = new THREE.CylinderGeometry(0.22, 0.32, 2.6, 5, 1).toNonIndexed();
-  trunk.translate(0, 1.3, 0);
-  const crown = new THREE.IcosahedronGeometry(2.4, 0);
-  crown.scale(1, 1.2, 1);
-  crown.translate(0, 4.6, 0);
-  return coloredGeometry([[trunk, [0.32, 0.22, 0.14]], [crown, [0.2, 0.36, 0.13]]]);
-}
-
-/** Junta partes (geometria, cor) numa só geometria com cor por vértice. */
-function coloredGeometry(parts) {
-  let total = 0;
-  for (const [g] of parts) total += g.attributes.position.count;
-  const pos = new Float32Array(total * 3), nrm = new Float32Array(total * 3), col = new Float32Array(total * 3);
-  let o = 0;
-  for (const [g, c] of parts) {
-    g.computeVertexNormals();
-    pos.set(g.attributes.position.array, o * 3);
-    nrm.set(g.attributes.normal.array, o * 3);
-    for (let i = 0; i < g.attributes.position.count; i++) col.set(c, (o + i) * 3);
-    o += g.attributes.position.count;
-  }
-  const geo = new THREE.BufferGeometry();
-  geo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
-  geo.setAttribute('normal', new THREE.BufferAttribute(nrm, 3));
-  geo.setAttribute('color', new THREE.BufferAttribute(col, 3));
-  return geo;
-}
