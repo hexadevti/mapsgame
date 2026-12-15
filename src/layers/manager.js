@@ -61,8 +61,9 @@ export class LayerManager {
   }
 
   render() {
-    const p = this.panel;
+    const p = this.panel, top = p.querySelector('.lp-top'); // bloco fixo no topo (hora do dia, app.js): sobrevive ao redesenho
     p.innerHTML = '<div class="lp-head"><strong>🗂️ Camadas de melhoria</strong><button type="button" data-close title="Fechar (L)">✕</button></div>';
+    if (top) p.appendChild(top);
     const shown = this.list.filter((l) => !l.hidden);
     const byId = new Map(shown.map((l) => [l.id, l]));
     const kids = (l) => shown.filter((x) => x.parent === l.id);

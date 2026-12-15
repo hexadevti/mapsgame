@@ -60,22 +60,62 @@
   <!-- Barra do visualizador -->
   <div id="viewer-ui" class="hidden">
     <div id="veh-hint" class="hidden"></div>
-    <div id="viewer-hint"><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd> mover · <kbd>E</kbd> sobe · <kbd>Q</kbd> desce · <kbd>Shift</kbd> rápido · Botão direito: girar · Botão do meio: arrastar · Roda: zoom</div>
     <span id="place-name"></span>
-    <div id="time-ctl" title="Hora do dia (hora solar do lugar): arraste para mudar; ▶ faz o dia passar">
+    <button id="opts-btn" type="button" title="Camadas, trânsito, inspetor, cache e ajuda (O)">⚙️ Opções</button>
+    <div id="opts-menu" class="hidden">
+      <button id="layers-btn" type="button" title="Liga e desliga as melhorias visuais e muda a hora do dia">🗂️ Camadas <kbd>L</kbd></button>
+      <button id="traffic-btn" type="button" title="Painel de controle do trânsito: volume, frota, motoristas, semáforos">🚦 Trânsito <kbd>T</kbd></button>
+      <button id="inspect-btn" type="button" title="Modo depuração: clique em qualquer elemento da cena para ver a origem dos dados, a camada e onde o código o desenha">🔎 Inspetor <kbd>I</kbd></button>
+      <button id="cache-btn" type="button" title="O que está guardado em disco neste navegador: ver, exportar, importar, limpar">💾 Cache</button>
+      <button id="help-btn" type="button" title="Teclas e comandos">❓ Ajuda e teclas <kbd>H</kbd></button>
+    </div>
+  </div>
+  <!-- Painel de camadas (preenchido por src/layers/manager.js) -->
+  <div id="layers-panel" class="side-panel hidden"></div>
+  <!-- Ajuda: teclas e comandos -->
+  <div id="help-panel" class="side-panel hidden">
+    <div class="lp-head"><strong>❓ Ajuda e teclas</strong><button type="button" data-close title="Fechar (H)">✕</button></div>
+    <div class="lp-group">Câmera</div>
+    <dl>
+      <dt><kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd></dt><dd>mover</dd>
+      <dt><kbd>E</kbd> / <kbd>Q</kbd></dt><dd>subir / descer</dd>
+      <dt><kbd>Shift</kbd></dt><dd>mais rápido</dd>
+      <dt>Botão direito</dt><dd>arrastar: girar · clicar: copiar coordenadas ou link da vista</dd>
+      <dt>Botão do meio</dt><dd>arrastar a vista</dd>
+      <dt>Roda</dt><dd>zoom no ponto do cursor</dd>
+    </dl>
+    <div class="lp-group">Veículo</div>
+    <dl>
+      <dt>Clique</dt><dd>escolhe um veículo</dd>
+      <dt><kbd>F</kbd></dt><dd>seguir o veículo (roda: distância)</dd>
+      <dt><kbd>C</kbd></dt><dd>câmera de dentro do veículo</dd>
+      <dt><kbd>M</kbd></dt><dd>mostrar / esconder o minimapa</dd>
+      <dt><kbd>+</kbd> / <kbd>−</kbd></dt><dd>zoom do minimapa (ou a roda sobre ele)</dd>
+    </dl>
+    <div class="lp-group">Painéis</div>
+    <dl>
+      <dt><kbd>O</kbd></dt><dd>menu de opções</dd>
+      <dt><kbd>L</kbd></dt><dd>camadas e hora do dia</dd>
+      <dt><kbd>T</kbd></dt><dd>trânsito</dd>
+      <dt><kbd>I</kbd></dt><dd>inspetor</dd>
+      <dt><kbd>H</kbd></dt><dd>esta ajuda</dd>
+      <dt><kbd>Esc</kbd></dt><dd>solta o veículo; sem veículo, volta ao mapa</dd>
+    </dl>
+  </div>
+  <!-- Hora do dia: vai para o topo do painel de camadas (src/layers/manager.js mantém o .lp-top) -->
+  <div id="time-ctl" class="lp-top" title="Hora do dia (hora solar do lugar): arraste para mudar; ▶ faz o dia passar">
+    <div class="lp-group">Hora do dia</div>
+    <div class="time-row">
       <button id="time-play" type="button" title="Passar o tempo (um dia em 1 minuto)">▶</button>
       <input id="time-range" type="range" min="0" max="23.95" step="0.05" value="10" aria-label="Hora do dia" />
       <span id="time-label">☀️ 10:00</span>
     </div>
-    <button id="layers-btn" type="button" title="Liga e desliga as melhorias visuais">🗂️ Camadas (L)</button>
-    <button id="traffic-btn" type="button" title="Painel de controle do trânsito: volume, frota, motoristas, semáforos">🚦 Trânsito (T)</button>
-    <button id="inspect-btn" type="button" title="Modo depuração: clique em qualquer elemento da cena para ver a origem dos dados, a camada e onde o código o desenha">🔎 Inspetor (I)</button>
-    <button id="cache-btn" type="button" title="O que está guardado em disco neste navegador: ver, exportar, importar, limpar">💾 Cache</button>
-    <button id="copy-pos" type="button" title="Copia um link que reabre esta mesma vista (posição, altura e direção da câmera)">📍 Coordenadas</button>
-    <button id="menu-btn" type="button" title="Volta ao mapa: pesquisar outro lugar ou planejar uma rota">🗺️ Mapa (Esc)</button>
   </div>
-  <!-- Painel de camadas (preenchido por src/layers/manager.js) -->
-  <div id="layers-panel" class="side-panel hidden"></div>
+  <!-- Botão direito (sem arrastar) num ponto da cena 3D -->
+  <div id="scene-ctx" class="hidden">
+    <button type="button" data-w="ll"></button>
+    <button type="button" data-w="link">🔗 Copiar link desta vista</button>
+  </div>
   <!-- Painel de controle do trânsito (preenchido por src/life/traffic-panel.js) -->
   <div id="traffic-panel" class="side-panel hidden"></div>
   <!-- Inspetor: o que é o elemento clicado, de onde vem e onde o código o monta (src/debug/inspect.js) -->

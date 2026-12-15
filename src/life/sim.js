@@ -1086,6 +1086,50 @@ class Trains {
 const CELLS = 4;
 const cellUV = (i) => { const u = (i % CELLS) / CELLS, v = 1 - Math.floor(i / CELLS) / CELLS, d = 1 / CELLS, m = 0.004; return [[u + m, v - d + m], [u + d - m, v - d + m], [u + d - m, v - m], [u + m, v - m]]; };
 
+// PAVIMENTO (a mesma regra de engine/pave.js): poste de placa, de semáforo e de ponto de ônibus não fica em cima
+// de pista — de nenhuma via de carro da rede no mesmo nível (até 3 m acima ou abaixo; viaduto não conta). Caiu
+// no asfalto (ou a menos de `clear` da borda), vai para o ponto livre mais perto, de preferência para o lado `pref`.
+// Só o braço do semáforo passa por cima da pista, como fio e passarela.
+function paveIndex(edges, cx, cz, rad) {
+  const CELL = 8, grid = new Map(), r2 = rad * rad;
+  for (const e of edges) {
+    if (e.dead || e.cls > 7) continue;   // trilha e calçadão não são asfalto de carro
+    for (let k = 0; k < e.n - 1; k++) {
+      const ax = e.x[k], az = e.z[k], bx = e.x[k + 1], bz = e.z[k + 1];
+      if ((ax - cx) ** 2 + (az - cz) ** 2 > r2 && (bx - cx) ** 2 + (bz - cz) ** 2 > r2) continue;
+      const ha = (e.w / 2) * (e.pv[k] || 1), hb = (e.w / 2) * (e.pv[k + 1] || 1), h = Math.max(ha, hb) + 1;
+      const sg = [ax, az, bx, bz, ha, hb, e.y[k], e.y[k + 1]];
+      for (let j = Math.floor((Math.min(az, bz) - h) / CELL); j <= Math.floor((Math.max(az, bz) + h) / CELL); j++) {
+        for (let i = Math.floor((Math.min(ax, bx) - h) / CELL); i <= Math.floor((Math.max(ax, bx) + h) / CELL); i++) {
+          const key = i * 65536 + j; let l = grid.get(key); if (!l) grid.set(key, (l = [])); l.push(sg);
+        }
+      }
+    }
+  }
+  const on = (x, y, z, clear) => {
+    for (const [ax, az, bx, bz, ha, hb, ya, yb] of grid.get(Math.floor(x / CELL) * 65536 + Math.floor(z / CELL)) || []) {
+      const dx = bx - ax, dz = bz - az, t = Math.min(1, Math.max(0, ((x - ax) * dx + (z - az) * dz) / (dx * dx + dz * dz || 1)));
+      if (Math.abs(ya + (yb - ya) * t - y) > 3) continue;
+      if (Math.hypot(x - ax - dx * t, z - az - dz * t) < ha + (hb - ha) * t + clear) return true;
+    }
+    return false;
+  };
+  return (x, y, z, pref, clear = 0.35, R = 6) => {
+    if (!on(x, y, z, clear)) return null;   // já está fora: fica
+    for (let r = 0.4; r <= R; r += 0.4) {
+      let best = null, bd = -Infinity;
+      for (let a = 0; a < 24; a++) {
+        const cs = Math.cos((a / 24) * Math.PI * 2), sn = Math.sin((a / 24) * Math.PI * 2), px = x + cs * r, pz = z + sn * r;
+        if (on(px, y, pz, clear)) continue;
+        const d = pref ? cs * pref[0] + sn * pref[2] : 0;
+        if (d > bd) { bd = d; best = [px, pz]; }
+      }
+      if (best) return best;
+    }
+    return false;   // sem lugar livre perto: não põe
+  };
+}
+
 // postes, faixas, placas e luzes dos semáforos da rede a até `rad` m de (cx, cz) — de perto da câmera, não da
 // rede toda: com a rede vista de longe eram milhões de vértices refeitos a cada bloco que chegava; `heads` = [semáforo, tempo, 1º vértice] por grupo focal
 function buildFurniture(net, R, kinds, cx, cz, rad) {
@@ -1123,6 +1167,9 @@ function buildFurniture(net, R, kinds, cx, cz, rad) {
       picks.push({ x: c[0], y: c[1], z: c[2], r: 0.9, t: 'sig', en: A.en });
     };
     let nSig = 0, nStop = 0, nSpd = 0, nZeb = 0;
+    const offPave = paveIndex(net.edges, cx, cz, rad + 40);
+    // leva o ponto de apoio A para fora da pista; false = não há onde pôr
+    const seat = (A) => { const q = offPave(A.x, A.y, A.z, A.Rv); if (q === false) return false; if (q) { A.x = q[0]; A.z = q[1]; } return true; };
     for (const n of net.nodes) {
       if (far(n.x, n.z)) continue;
       for (const en of n.e) {
@@ -1163,13 +1210,18 @@ function buildFurniture(net, R, kinds, cx, cz, rad) {
           if (!kSig) continue;
           // semáforo: coluna na calçada, braço sobre a pista, grupo focal no braço e repetidor na coluna
           const A = approach(en, Math.max(en.sl + 0.4, (en.cd || 0) + 0.6), lat), reach = Math.min(lat + (e.ow ? 0 : -e.w / 4), 7.5), H = 6.1;
+          // o grupo focal fica sobre a faixa; se a coluna precisa sair da pista, o braço vai da nova coluna até ele
+          const hx = A.x - A.Rv[0] * reach, hz = A.z - A.Rv[2] * reach;
+          if (!seat(A)) continue;
+          const ux = A.x - hx, uz = A.z - hz, ul = Math.hypot(ux, uz) || 1, U = [ux / ul, 0, uz / ul];
           poles.box(A.x, A.y + H / 2, A.z, 0.09, H / 2, 0.09, POLE);
-          poles.box(A.x - A.Rv[0] * reach / 2, A.y + H - 0.1, A.z - A.Rv[2] * reach / 2, reach / 2 + 0.05, 0.06, 0.06, POLE, A.Rv, [0, 1, 0], [A.Rv[2], 0, -A.Rv[0]]);
-          head(n.ctl, en.ph, [A.x - A.Rv[0] * reach, A.y + H - 0.75, A.z - A.Rv[2] * reach], A);
+          poles.box((A.x + hx) / 2, A.y + H - 0.1, (A.z + hz) / 2, ul / 2 + 0.05, 0.06, 0.06, POLE, U, [0, 1, 0], [U[2], 0, -U[0]]);
+          head(n.ctl, en.ph, [hx, A.y + H - 0.75, hz], A);
           head(n.ctl, en.ph, [A.x - A.Rv[0] * 0.28, A.y + 3.1, A.z - A.Rv[2] * 0.28], A);
           nSig++;
         } else if (en.stop && n.ve >= 3 && kSign) {
           const A = approach(en, Math.max(en.sl + 0.8, (en.cd || 0) + 0.6), lat);   // o poste fica na calçada reta, depois do arco da esquina
+          if (!seat(A)) continue;
           poles.box(A.x, A.y + 1.3, A.z, 0.035, 1.3, 0.035, STEEL);
           plate([A.x, A.y + 2.45, A.z], A, en.stop === 1 ? 0 : 1, en.stop === 1 ? 2 : 3, en.stop === 1 ? 0.38 : 0.45);
           picks.push({ x: A.x, y: A.y + 2.45, z: A.z, r: 0.75, t: en.stop === 1 ? 'stop' : 'yield', en });
@@ -1185,6 +1237,7 @@ function buildFurniture(net, R, kinds, cx, cz, rad) {
       for (const en of [e.ena, e.enb]) {
         if (!en.arr) continue;
         const A = approach(en, e.len * 0.62, e.w / 2 + 0.9);
+        if (!seat(A)) continue;
         poles.box(A.x, A.y + 1.45, A.z, 0.035, 1.45, 0.035, STEEL);
         plate([A.x, A.y + 2.7, A.z], A, 5 + ci, 4, 0.36);
         picks.push({ x: A.x, y: A.y + 2.7, z: A.z, r: 0.7, t: 'speed', en });
@@ -1197,7 +1250,10 @@ function buildFurniture(net, R, kinds, cx, cz, rad) {
       for (const s of e.stops) {
         if (far(s.x, s.z)) continue;
         const p = sample(e, s.u, ag), T = [p.tx * s.dir, 0, p.tz * s.dir], Rv = [-T[2] * side, 0, T[0] * side], lat = (e.ow ? ((s.x - s.px) * Rv[0] + (s.z - s.pz) * Rv[2] < 0 ? -1 : 1) : 1) * (e.w / 2 + 0.9);
-        const x = p.x + Rv[0] * lat, y = p.y - 0.15, z = p.z + Rv[2] * lat;
+        let x = p.x + Rv[0] * lat, z = p.z + Rv[2] * lat;
+        const y = p.y - 0.15, q = offPave(x, y, z, lat >= 0 ? Rv : [-Rv[0], 0, -Rv[2]]);
+        if (q === false) continue;
+        if (q) { x = q[0]; z = q[1]; }
         poles.box(x, y + 1.35, z, 0.035, 1.35, 0.035, STEEL);
         poles.box(x, y + 2.45, z, 0.26, 0.3, 0.025, [0.04, 0.22, 0.62], Rv, [0, 1, 0], T);
         poles.box(x, y + 2.5, z, 0.16, 0.1, 0.03, [0.9, 0.9, 0.88], Rv, [0, 1, 0], T);

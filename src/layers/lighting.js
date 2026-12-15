@@ -9,17 +9,25 @@
 
 import * as THREE from 'three';
 import { GB, hexLin } from '../life/common.js';
-import { POST, WIRE } from '../engine/lighting.js';
+import { POST, WIRE, OFF } from '../engine/lighting.js';
 import { tag } from '../debug/inspect.js';
 
-const PS = 9, WS = 8; // por poste: [x, y, z, ax, az, tipo, H, nx, nz]; por fio: [x0, y0, z0, x1, y1, z1, tipo, H]
+// por poste: [x, y, z, ax, az, tipo, H, nx, nz]; por fio: [x0, y0, z0, x1, y1, z1, tipo, H, ax0, az0, ax1, az1, v0, v1]
+const PS = 9, WS = 14;
 const COLUMN_H = 10, TOWER_H = 30; // altura em que a coluna e a torre são modeladas (a instância escala para a H dela)
 // torre: [altura, meia largura] de cada cruzeta e a altura do cabo para-raios, para H = TOWER_H
 const ARMS = [[20.5, 4.6], [24.5, 5.4], [28.5, 4.2]], PEAK = 31.5, DROP = 1.3;
-// condutores do poste de rede: [afastamento do eixo, altura, flecha (fração do vão)]
+// condutores do poste de rede: [afastamento do eixo para o lado da rua, altura, flecha (fração do vão)]. Com
+// cruzeta, a média tensão fica lado a lado; na estrutura vertical (calçada estreita), empilhada do lado da rua.
+// O condutor k de uma ponta vai ao condutor k da outra.
 const STREET = [[-0.75, 8.95, 0.016], [0, 8.95, 0.016], [0.75, 8.95, 0.016], [0.22, 7.2, 0.02], [0.22, 5.7, 0.03]];
+const VERT = [[0.24, 8.95, 0.016], [0.24, 8.55, 0.016], [0.24, 8.15, 0.016], [0.22, 7.2, 0.02], [0.22, 5.7, 0.03]];
+// no afastador (calçada sem lugar nem para a vertical): o mesmo empilhamento mais para fora, sobre a beira da pista.
+// Um por nível da estrutura (OFF do motor): o avanço do afastador leva o suporte de 0,2 m ao afastamento do nível
+const OUT = OFF.slice(2).map((o) => o[0] - OFF[1][0]);
+const LISTS = [STREET, VERT, ...OUT.map((d) => VERT.map((c) => [c[0] + d, c[1], c[2]]))];
 // onde fica o vidro da luminária em cada tipo: [avanço no braço, altura], e o raio da poça de luz (x a altura)
-const HEAD = { [POST.POLE]: [2.5, 7.8], [POST.POLE_TR]: [2.5, 7.8], [POST.COLUMN]: [1.9, 9.86], [POST.TOP]: [0, 4.35] };
+const HEAD = { [POST.POLE]: [2.5, 7.8], [POST.POLE_TR]: [2.5, 7.8], [POST.POLE_V]: [2.5, 7.8], [POST.POLE_A]: [2.5, 7.8], [POST.POLE_A2]: [2.5, 7.8], [POST.POLE_A3]: [2.5, 7.8], [POST.POLE_LAMP]: [2.5, 7.8], [POST.COLUMN]: [1.9, 9.86], [POST.TOP]: [0, 4.35] };
 const POOL = 1.5, WARM = [1.0, 0.8, 0.52];
 
 const POST_FAR = 600, TOWER_FAR = 2500; // m da borda do bloco: além disso some o poste (a luz fica) / a torre e os fios
@@ -37,10 +45,16 @@ function geo(gb) {
 function models() {
   const concrete = hexLin('#aaa69c'), wood = hexLin('#6f6557'), steel = hexLin('#6d7276'), dark = hexLin('#2e3033'), lens = [1, 1, 1], trafo = hexLin('#7f858a'), lattice = hexLin('#9aa0a4');
   const M = {};
-  const pole = (lamp, tr, net = true) => {
+  const pole = (lamp, tr, net = true, vertical = false, out = 0) => { // out: avanço do afastador
     const b = new GB(), l = new GB();
     b.box(0, 4.5, 0, 0.13, 4.5, 0.13, concrete);
-    if (net) {
+    if (net && vertical) {
+      if (out) for (const y of [9.05, 8.05]) b.box(0.13 + out / 2, y, 0, out / 2, 0.03, 0.03, steel); // braços do afastador
+      b.box(0.15 + out, 8.55, 0, 0.02, 0.55, 0.05, steel);                         // suporte vertical do lado da rua
+      for (const y of [8.95, 8.55, 8.15]) b.box(0.22 + out, y - 0.05, 0, 0.07, 0.04, 0.04, dark); // isoladores empilhados
+      if (out) b.box(0.13 + out / 2, 7.2, 0, out / 2, 0.025, 0.025, steel);       // braço da baixa tensão
+      b.box(0.2 + out, 7.2, 0, 0.07, 0.22, 0.03, dark);                           // armação da baixa tensão
+    } else if (net) {
       b.box(0, 8.78, 0, 1.0, 0.06, 0.06, wood);                                   // cruzeta da média tensão
       for (const x of [-0.75, 0, 0.75]) b.box(x, 8.9, 0, 0.04, 0.07, 0.04, dark); // isoladores
       b.box(0.2, 7.2, 0, 0.07, 0.22, 0.03, dark);                                 // armação da baixa tensão
@@ -54,7 +68,10 @@ function models() {
     return [geo(b), lamp ? geo(l) : null];
   };
   M[POST.POLE] = pole(true, false); M[POST.POLE_TR] = pole(true, true); M[POST.BARE] = pole(false, false);
-  M.plain = pole(true, false, false)[0]; // com a rede aérea desligada: o mesmo poste só com a luminária (sem cruzeta, isoladores e transformador)
+  M[POST.POLE_V] = pole(true, false, true, true);
+  [POST.POLE_A, POST.POLE_A2, POST.POLE_A3].forEach((t, i) => { M[t] = pole(true, false, true, true, OUT[i]); });
+  M[POST.POLE_LAMP] = pole(true, false, false);
+  M.plain = M[POST.POLE_LAMP][0]; // com a rede aérea desligada: o mesmo poste só com a luminária (sem cruzeta, isoladores e transformador)
   { // coluna de iluminação (rede enterrada): aço, braço curto
     const b = new GB(), l = new GB();
     b.box(0, 5, 0, 0.09, 5, 0.09, steel); b.box(0, 0.5, 0, 0.14, 0.5, 0.14, steel);
@@ -121,21 +138,28 @@ function span(out, W, o) {
   const L = Math.hypot(x1 - x0, z1 - z0);
   if (!(L > 0.5)) return;
   const px = -(z1 - z0) / L, pz = (x1 - x0) / L; // afastamento lateral: perpendicular ao vão
-  let list, n = 5;
-  if (kind === WIRE.STREET) list = STREET;
-  else if (kind === WIRE.MINOR) list = STREET.slice(0, 3).map((c) => [c[0], c[1] + H - 9, c[2]]);
+  // condutores: [afastamento e altura na ponta 0, idem na ponta 1, flecha]; o afastamento vai no braço do poste
+  // de cada ponta (fio de rua: o poste da esquina aponta para a rua dele) ou, sem braço, perpendicular ao vão
+  const cond = [];
+  let n = 5, a0x = px, a0z = pz, a1x = px, a1z = pz;
+  if (kind === WIRE.STREET) {
+    if (W[o + 8] || W[o + 9]) { a0x = W[o + 8]; a0z = W[o + 9]; }
+    if (W[o + 10] || W[o + 11]) { a1x = W[o + 10]; a1z = W[o + 11]; }
+    const la = LISTS[W[o + 12]], lb = LISTS[W[o + 13]];
+    la.forEach((c, k) => cond.push([c[0], c[1], lb[k][0], lb[k][1], c[2]]));
+  } else if (kind === WIRE.MINOR) for (const c of STREET.slice(0, 3)) cond.push([c[0], c[1] + H - 9, c[0], c[1] + H - 9, c[2]]);
   else {
     const s = H / TOWER_H, sag = kind === WIRE.HV ? 0.03 : 0;
-    list = [[0, PEAK * s, sag * 0.7]];
-    for (const [y, w] of ARMS) for (const e of [-1, 1]) list.push([w * s * e, (y - DROP) * s, sag]);
+    cond.push([0, PEAK * s, 0, PEAK * s, sag * 0.7]);
+    for (const [y, w] of ARMS) for (const e of [-1, 1]) cond.push([w * s * e, (y - DROP) * s, w * s * e, (y - DROP) * s, sag]);
     n = sag ? 8 : 1;
   }
-  for (const [off, h, sag] of list) {
-    const ax = x0 + px * off, az = z0 + pz * off, bx = x1 + px * off, bz = z1 + pz * off, f = 4 * Math.min(sag * L, h * 0.45); // a flecha nunca leva o fio ao chão (vão longo, sem torre mapeada)
+  for (const [o0, h0, o1, h1, sag] of cond) {
+    const ax = x0 + a0x * o0, az = z0 + a0z * o0, bx = x1 + a1x * o1, bz = z1 + a1z * o1, f = 4 * Math.min(sag * L, Math.min(h0, h1) * 0.45); // a flecha nunca leva o fio ao chão (vão longo, sem torre mapeada)
     for (let i = 0; i < n; i++) {
       const t0 = i / n, t1 = (i + 1) / n;
-      out.push(ax + (bx - ax) * t0, y0 + (y1 - y0) * t0 + h - f * t0 * (1 - t0), az + (bz - az) * t0,
-        ax + (bx - ax) * t1, y0 + (y1 - y0) * t1 + h - f * t1 * (1 - t1), az + (bz - az) * t1);
+      out.push(ax + (bx - ax) * t0, y0 + (y1 - y0) * t0 + h0 + (h1 - h0) * t0 - f * t0 * (1 - t0), az + (bz - az) * t0,
+        ax + (bx - ax) * t1, y0 + (y1 - y0) * t1 + h0 + (h1 - h0) * t1 - f * t1 * (1 - t1), az + (bz - az) * t1);
     }
   }
 }
@@ -163,7 +187,7 @@ function build(c) {
     });
     body.castShadow = body.receiveShadow = true;
     body.userData.tower = type === POST.TOWER || type === POST.BARE; // apoio só de rede: some com ela
-    if (type === POST.POLE || type === POST.POLE_TR) body.userData.net = m[0];
+    if (type === POST.POLE || type === POST.POLE_TR || type >= POST.POLE_V && type !== POST.POLE_LAMP) body.userData.net = m[0];
     tag(body, type === POST.TOWER || type === POST.BARE ? 'light:tower' : 'light:post');
     g.add(body);
     if (m[1]) { const lens = new THREE.InstancedMesh(m[1], st.matLens, ids.length); lens.instanceMatrix = body.instanceMatrix; tag(lens, 'light:lens'); g.add(lens); }

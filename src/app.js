@@ -14,7 +14,8 @@ import { roadsLayer, roadMapLayer, trafficDebugLayer, roadTypeLayers, riverBedLa
 import { heightsLayer, overtureLayer } from './layers/buildings.js';
 import { parkedLayer } from './life/parked.js';
 import { lightingLayer, powerLayer } from './layers/lighting.js';
-import { lifeLayers, trafficSelectedPose, trafficSelected, trafficDebugHide, trafficFollow, trafficWaiting, startTrip, cancelTrip } from './life/life.js';
+import { lifeLayers, trafficSelectedPose, trafficSelected, trafficDebugHide, trafficFollow, trafficWaiting, trafficRoute, startTrip, cancelTrip } from './life/life.js';
+import { initMinimap } from './minimap.js';
 import { fetchRoutes, searchPlaces, reversePlace } from './life/trip.js';
 import { initTrafficPanel } from './life/traffic-panel.js';
 import { tag, initInspector } from './debug/inspect.js';
@@ -26,23 +27,6 @@ const EYE = 1.7;
 const MAX_ALT = 6000;
 const CAM_MIN_PITCH = -89, CAM_MAX_PITCH = 35;
 const HORIZON = new THREE.Color('#dde7ef');
-
-// 📍 Coordenadas: copia um link que reabre exatamente esta vista (origem do cenário + posição/direção da câmera)
-$('copy-pos').addEventListener('click', async (e) => {
-  const btn = e.currentTarget; btn.blur();
-  if (!sceneLL) return;
-  const ll = world.toLngLat(cam.pos.x, cam.pos.z);
-  const url = new URL(location.origin + location.pathname);
-  url.searchParams.set('lat', sceneLL.lat.toFixed(6)); url.searchParams.set('lng', sceneLL.lng.toFixed(6));
-  url.searchParams.set('cam', [cam.pos.x, cam.pos.y, cam.pos.z, cam.heading, cam.pitch].map((v) => v.toFixed(1)).join(','));
-  url.searchParams.set('t', timeH.toFixed(2));
-  const text = `${url} (câmera em ${ll.lat.toFixed(6)}, ${ll.lng.toFixed(6)})`;
-  let ok = false;
-  try { await navigator.clipboard.writeText(text); ok = true; } catch { /* sem permissão */ }
-  if (!ok) window.prompt('Copie o link:', text);
-  btn.textContent = ok ? '✅ Link copiado' : '📍 Coordenadas';
-  setTimeout(() => { btn.textContent = '📍 Coordenadas'; }, 1800);
-});
 
 // ---------------------------------------------------------------- mapa (só para escolher o ponto)
 const map = new maplibregl.Map({
@@ -235,12 +219,14 @@ canvas.addEventListener('mousedown', (e) => { if (e.button === 1) e.preventDefau
 canvas.addEventListener('pointerdown', (e) => {
   if (state !== 'exploring' || camDrag) return;
   document.activeElement?.blur?.();
-  const mode = e.button === 2 ? 'look' : e.button === 1 ? 'pan' : null; // como no Roblox
+  // como no Roblox; Ctrl + botão esquerdo também arrasta (para quem não tem botão do meio)
+  const mode = e.button === 2 ? 'look' : e.button === 1 || (e.button === 0 && e.ctrlKey) ? 'pan' : null;
   if (!mode) return;
   e.preventDefault();
   let anchor = null;
   if (mode !== 'look') anchor = pickAt(e.clientX, e.clientY)?.p ?? fallbackAnchor(e.clientX, e.clientY);
-  camDrag = { mode, id: e.pointerId, x: e.clientX, y: e.clientY, anchor };
+  sceneCtxHide();
+  camDrag = { mode, id: e.pointerId, x: e.clientX, y: e.clientY, x0: e.clientX, y0: e.clientY, t0: performance.now(), anchor };
   canvas.setPointerCapture?.(e.pointerId);
   document.body.dataset.cam = mode;
 });
@@ -262,11 +248,44 @@ canvas.addEventListener('pointermove', (e) => {
 });
 function endCamDrag(e) {
   if (!camDrag || (e && e.pointerId !== camDrag.id)) return;
-  camDrag = null;
+  const d = camDrag; camDrag = null;
+  // botão direito sem arrastar (clique, não giro): menu do ponto
+  if (e?.type === 'pointerup' && d.mode === 'look' && Math.hypot(e.clientX - d.x0, e.clientY - d.y0) < 5 && performance.now() - d.t0 < 600) sceneCtxShow(e.clientX, e.clientY);
   delete document.body.dataset.cam;
 }
 canvas.addEventListener('pointerup', endCamDrag);
 canvas.addEventListener('pointercancel', endCamDrag);
+// MENU DO BOTÃO DIREITO: as coordenadas do ponto clicado (como no Google Maps) e o link que reabre esta vista
+const sceneCtx = $('scene-ctx'), ctxLL = sceneCtx.querySelector('[data-w=ll]');
+let ctxPoint = null;
+function sceneCtxShow(x, y) {
+  const p = pickAt(x, y)?.p ?? fallbackAnchor(x, y), ll = world.toLngLat(p.x, p.z);
+  ctxPoint = `${ll.lat.toFixed(6)}, ${ll.lng.toFixed(6)}`;
+  ctxLL.textContent = `📍 Copiar coordenadas (${ll.lat.toFixed(5)}, ${ll.lng.toFixed(5)})`;
+  sceneCtx.classList.remove('hidden');
+  sceneCtx.style.left = Math.min(x, innerWidth - sceneCtx.offsetWidth - 8) + 'px'; sceneCtx.style.top = Math.min(y, innerHeight - sceneCtx.offsetHeight - 8) + 'px';
+}
+function sceneCtxHide() { sceneCtx.classList.add('hidden'); }
+function viewLink() {
+  const url = new URL(location.origin + location.pathname);
+  url.searchParams.set('lat', sceneLL.lat.toFixed(6)); url.searchParams.set('lng', sceneLL.lng.toFixed(6));
+  url.searchParams.set('cam', [cam.pos.x, cam.pos.y, cam.pos.z, cam.heading, cam.pitch].map((v) => v.toFixed(1)).join(','));
+  url.searchParams.set('t', timeH.toFixed(2));
+  return url.toString();
+}
+async function copyText(text) {
+  try { await navigator.clipboard.writeText(text); return true; } catch { window.prompt('Copie:', text); return false; }
+}
+sceneCtx.addEventListener('mousedown', (e) => e.preventDefault());
+sceneCtx.addEventListener('contextmenu', (e) => e.preventDefault());
+sceneCtx.addEventListener('click', async (e) => {
+  const w = e.target.closest('button')?.dataset.w; if (!w) return;
+  sceneCtxHide();
+  if (w === 'll') copyText(ctxPoint);
+  else if (w === 'link' && sceneLL) copyText(viewLink());
+});
+window.addEventListener('pointerdown', (e) => { if (!sceneCtx.contains(e.target) && e.target !== canvas) sceneCtxHide(); });
+canvas.addEventListener('wheel', sceneCtxHide, { passive: true });
 let lastWheel = null;
 canvas.addEventListener('wheel', (e) => {
   if (state !== 'exploring') return;
@@ -304,22 +323,23 @@ let arrowAgl = null; // altura sobre o chão travada enquanto as setas andam
 function updateCam(dt) {
   const k = (c) => (keys.has(c) ? 1 : 0);
   const fwd = k('KeyW') - k('KeyS');
-  const side = k('KeyD') - k('KeyA');
+  const turn = k('KeyD') - k('KeyA'); // A/D giram a visão no lugar (rumo), não andam de lado
   const up = k('KeyE') - k('KeyQ');
   // setas: andam pelo mapa no plano horizontal (altura mantida), seguindo o rumo da câmera;
   // com Ctrl, giram o ponto de visão (←/→ heading, ↑/↓ pitch)
   const ax = k('ArrowRight') - k('ArrowLeft'), ay = k('ArrowUp') - k('ArrowDown');
   const ctrl = keys.has('ControlLeft') || keys.has('ControlRight');
+  const rate = 90 * (keys.has('ShiftLeft') || keys.has('ShiftRight') ? 2 : 1) * dt;
   if (ctrl && (ax || ay)) {
-    const rate = 90 * (keys.has('ShiftLeft') || keys.has('ShiftRight') ? 2 : 1) * dt;
     cam.heading = (cam.heading + ax * rate + 360) % 360;
     cam.pitch = Math.max(CAM_MIN_PITCH, Math.min(CAM_MAX_PITCH, cam.pitch + ay * rate));
   }
+  if (turn) cam.heading = (cam.heading + turn * rate + 360) % 360;
   const flatFwd = ctrl ? 0 : ay, flatSide = ctrl ? 0 : ax;
   const speed = Math.max(8, Math.min(400, camHeight() * 0.9)) * (keys.has('ShiftLeft') || keys.has('ShiftRight') ? 3 : 1);
-  const { f, r } = axes(cam.heading, cam.pitch, AX1);
+  const { f } = axes(cam.heading, cam.pitch, AX1);
   const { f: hf, r: hr } = axes(cam.heading, 0, AX2);
-  const want = camWant.set(0, 0, 0).addScaledVector(f, fwd).addScaledVector(r, side).addScaledVector(UP, up)
+  const want = camWant.set(0, 0, 0).addScaledVector(f, fwd).addScaledVector(UP, up)
     .addScaledVector(hf, flatFwd).addScaledVector(hr, flatSide).multiplyScalar(speed);
   camVel.lerp(want, 1 - Math.exp(-dt * 10));
   const zs = 1 - Math.exp(-dt * 14);
@@ -328,7 +348,7 @@ function updateCam(dt) {
   // setas mantêm a altura em relação ao chão (segue o relevo), inclusive no deslize ao soltar;
   // qualquer outro comando (WASD/QE, zoom, arrasto) devolve o controle livre da altura
   const arrows = flatFwd || flatSide;
-  const other = fwd || side || up || camDrag || camZoom.lengthSq() > 0.01;
+  const other = fwd || up || camDrag || camZoom.lengthSq() > 0.01;
   if (other) arrowAgl = null;
   else if (arrows && arrowAgl === null) arrowAgl = camHeight();
   else if (!arrows && arrowAgl !== null && Math.hypot(camVel.x, camVel.z) < 0.05) arrowAgl = null;
@@ -521,6 +541,7 @@ const layers = new LayerManager({
   THREE, scene, renderer, camera, world, sky, sun, hemi, keys, cam, sunDir: SUN_DIR, lightDir: LIGHT_DIR,
   active: () => state === 'exploring', hour: () => timeH,
 }, layersPanel).add(roadsLayer, ...roadTypeLayers, roadMapLayer, riverBedLayer, airportLayer, vegLayer, satGroundLayer, heightsLayer, overtureLayer, skyLayer, fogLayer, shadowLayer, shadowNearLayer, cloudsLayer, cloudShadowLayer, reflectLayer, windowsLayer, toneLayer, vignetteLayer, flareLayer, ...lifeLayers, parkedLayer, lightingLayer, powerLayer, trafficDebugLayer, liteLayer);
+layersPanel.querySelector('.lp-head').after($('time-ctl')); // hora do dia no topo do painel de camadas
 const toggleLayers = () => layersPanel.classList.toggle('hidden');
 const trafficPanel = initTrafficPanel($('traffic-panel'), [roadMapLayer, trafficDebugLayer].map((l) => ({ ...l, get: () => layers.on.has(l.id), set: (on) => layers.set(l.id, on) })));
 $('layers-btn').addEventListener('click', (e) => { e.currentTarget.blur(); toggleLayers(); });
@@ -528,11 +549,22 @@ $('traffic-btn').addEventListener('click', (e) => { e.currentTarget.blur(); traf
 // modo depuração: clique em qualquer elemento → origem dos dados, camada e ponto do código (debug/inspect.js)
 const inspector = initInspector({ scene, camera, canvas, world, layers, active: () => state === 'exploring', panel: $('inspect-panel'), button: $('inspect-btn') });
 $('inspect-btn').addEventListener('click', (e) => { e.currentTarget.blur(); inspector.toggle(); });
+// ⚙️ Opções: um botão só na barra; o menu abre por cima dele e fecha ao escolher (ou ao clicar fora)
+const optsBtn = $('opts-btn'), optsMenu = $('opts-menu'), helpPanel = $('help-panel');
+const setOpts = (open) => { optsMenu.classList.toggle('hidden', !open); optsBtn.classList.toggle('open', open); };
+const toggleHelp = () => helpPanel.classList.toggle('hidden');
+optsBtn.addEventListener('click', (e) => { e.currentTarget.blur(); setOpts(optsMenu.classList.contains('hidden')); });
+optsMenu.addEventListener('click', (e) => { if (e.target.closest('button')) setOpts(false); });
+$('help-btn').addEventListener('click', (e) => { e.currentTarget.blur(); toggleHelp(); });
+helpPanel.querySelector('[data-close]').addEventListener('click', () => helpPanel.classList.add('hidden'));
+window.addEventListener('pointerdown', (e) => { if (!optsMenu.contains(e.target) && e.target !== optsBtn) setOpts(false); });
 window.addEventListener('keydown', (e) => {
   if (state !== 'exploring' || e.target instanceof HTMLInputElement || e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.code === 'KeyL') toggleLayers();
   else if (e.code === 'KeyT') trafficPanel.toggle();
   else if (e.code === 'KeyI') inspector.toggle();
+  else if (e.code === 'KeyH') toggleHelp();
+  else if (e.code === 'KeyO') setOpts(optsMenu.classList.contains('hidden'));
   else if (e.code === 'KeyF') toggleVcam('follow');
   else if (e.code === 'KeyC') toggleVcam('ride');
 });
@@ -569,6 +601,11 @@ function updateVcam(dt) {
   cam.heading = v.lh = heading; cam.pitch = v.lp = pitch;
   return true;
 }
+const minimap = initMinimap({ world });
+function updateMinimap(dt) {
+  const on = state === 'exploring' && !!vcam, tr = on ? trafficSelected()?.trip : null;
+  minimap.update(dt, on, on ? trafficSelectedPose() : null, cam.heading, on ? trafficRoute() : null, tr && !tr.done ? fmtDist(tr.rem) : '');
+}
 const fmtDist = (m) => (m >= 1000 ? (m / 1000).toFixed(1).replace('.', ',') + ' km' : Math.max(0, Math.round(m / 10) * 10) + ' m');
 function updateVehHint() {
   const on = state === 'exploring' && !!trafficSelectedPose(), tr = on ? trafficSelected()?.trip : null;
@@ -579,8 +616,8 @@ function updateVehHint() {
   trafficFollow(!!vcam); trafficDebugHide(!!vcam); // seguindo ou de dentro do veículo, sem os desenhos de depuração na frente
   if (key === vehHintKey) return;
   vehHintKey = key; vehHint.classList.toggle('hidden', !key);
-  vehHint.innerHTML = (tripTxt ? `<b>${tripTxt}</b> · ` : '') + (mode === 'follow' ? 'Seguindo o veículo · <kbd>F</kbd> soltar · <kbd>C</kbd> câmera do veículo · <kbd>Esc</kbd> voltar · Botão direito: girar · Roda: distância'
-    : mode === 'ride' ? 'Câmera do veículo · <kbd>C</kbd> soltar · <kbd>F</kbd> seguir · <kbd>Esc</kbd> voltar · Botão direito: olhar em volta'
+  vehHint.innerHTML = (tripTxt ? `<b>${tripTxt}</b> · ` : '') + (mode === 'follow' ? 'Seguindo o veículo · <kbd>F</kbd> soltar · <kbd>C</kbd> câmera do veículo · <kbd>Esc</kbd> voltar · Botão direito: girar · Roda: distância · <kbd>M</kbd> minimapa'
+    : mode === 'ride' ? 'Câmera do veículo · <kbd>C</kbd> soltar · <kbd>F</kbd> seguir · <kbd>Esc</kbd> voltar · Botão direito: olhar em volta · <kbd>M</kbd> minimapa'
     : mode ? 'Veículo selecionado · <kbd>F</kbd> seguir · <kbd>C</kbd> câmera do veículo' : '');
 }
 
@@ -611,7 +648,7 @@ function trisByKind() {
   return `tri: ${fmt(m)}\nsombra (×2 cascatas): ${fmt(sh)}`;
 }
 renderer.setAnimationLoop(() => {
-  if (state !== 'exploring' && state !== 'loading') { stats.hidden = true; return; }
+  if (state !== 'exploring' && state !== 'loading') { stats.hidden = true; minimap.update(0, false); return; }
   stats.hidden = false;
   const now = performance.now();
   pT = now;
@@ -642,7 +679,7 @@ renderer.setAnimationLoop(() => {
     if (state === 'exploring' && (keys.size || camDrag || vcam || camZoom.lengthSq() > 0.01)) safeUntil = 0; // o usuário assumiu
     else keepCameraClear();
   }
-  applyCamera(); updateVehHint();
+  applyCamera(); updateVehHint(); updateMinimap(dt);
   updateSunAndView(g);
   atmo.uTime.value += dt; updateClouds(dt); atmo.uFogBase.value = g; atmo.uFogFar.value = scene.fog.far;
   pmark('sol');
@@ -785,6 +822,7 @@ function startPicking(place, mode = null) { // sem lugar: volta ao mapa onde ele
   if (place) map.jumpTo({ center: [place.lng, place.lat], zoom: 15.5 });
   document.body.classList.add('picking');
   $('viewer-ui').classList.add('hidden');
+  setOpts(false); helpPanel.classList.add('hidden'); sceneCtxHide();
   setPickMode(mode || pickMode);
 }
 function endPicking() {
@@ -1075,12 +1113,14 @@ function resume() {
 window.addEventListener('keydown', (e) => {
   if (e.target instanceof HTMLInputElement) return;
   if (e.code === 'Escape') {
-    if (state === 'exploring' && vcam) stopVcam(true); // Esc primeiro solta a câmera do veículo e volta para a visão de antes
+    if (!sceneCtx.classList.contains('hidden')) sceneCtxHide();
+    else if (!optsMenu.classList.contains('hidden')) setOpts(false);
+    else if (!helpPanel.classList.contains('hidden')) helpPanel.classList.add('hidden');
+    else if (state === 'exploring' && vcam) stopVcam(true); // Esc primeiro solta a câmera do veículo e volta para a visão de antes
     else if (state === 'exploring') toMap();
     else if (state === 'picking') resume();
   }
 });
-$('menu-btn').addEventListener('click', toMap);
 
 // ---------------------------------------------------------------- posição salva (recarregar não reseta)
 const POSE = 'mapsgame.pose.v1';

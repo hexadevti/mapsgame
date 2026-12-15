@@ -2976,9 +2976,15 @@ export function buildRoads(model, env, rm, sm) {
 
   // 2ª passada: malhas
   rm.part('rd:pista'); sm.part('st:estrutura');
+  // PEGADA DO ASFALTO (worker → engine/pave.js): os triângulos de piso daqui até a sinalização, menos os das
+  // vias que não são asfalto de carro (trilho, túnel, trilha, calçadão), que ficam marcados em nonPave
+  const pave0 = rm.i.length, nonPave = [];
+  let npFrom = -1;
   for (const pr of preps) {
+    if (npFrom >= 0) { nonPave.push(npFrom, rm.i.length); npFrom = -1; }
     const { ln, piece, X, Z, LF, SS, SC, GR, HS, n } = pr;
     const st = ln.st, half = ln.w / 2, tunnel = ln.kind === 'tunnel', bridge = ln.kind === 'bridge';
+    if (tunnel || st.rail || ln.key === 'track' || ln.key === 'pedestrian') npFrom = rm.i.length;
     const surf = tunnel ? cTunR : col(paveCol(ln));
     fLn = ln; fTag = null;
     {
@@ -3359,6 +3365,7 @@ export function buildRoads(model, env, rm, sm) {
       }
     }
   }
+  if (npFrom >= 0) nonPave.push(npFrom, rm.i.length);
   rm.part('rd:no');
   // FECHO DA PLATAFORMA NOS NÓS ELEVADOS (3+ vias): o piso do nó é o disco da via mais larga; a borda da
   // plataforma ali é o arco desse disco que não cai dentro de nenhum braço. A parede/mureta segue esse arco e
@@ -3619,6 +3626,7 @@ export function buildRoads(model, env, rm, sm) {
     }
     return false;
   };
+  const pave = paveOf(rm, pave0, rm.i.length, nonPave);
   rm.part('rd:sinal');
   // 3ª passada: SINALIZAÇÃO HORIZONTAL, sobre o pavimento pronto (todas as pistas, emendas e nós já montados).
   // A pintura não sai de cada via sozinha: sai do que o pavimento final é em cada ponto.
@@ -3837,7 +3845,24 @@ export function buildRoads(model, env, rm, sm) {
       curb = got.flat();
     }
   }
-  return { holes, blocks, curb, net: env.net ? packNet(preps, fillets) : null };
+  return { holes, blocks, curb, pave, net: env.net ? packNet(preps, fillets) : null };
+}
+
+// triângulos de piso (virados para cima) de rm.i[i0, i1), fora dos trechos `skip` ([de, até) aos pares):
+// [ax, az, bx, bz, cx, cz, y médio] por triângulo, em metros do bloco
+function paveOf(rm, i0, i1, skip) {
+  const P = rm.p, I = rm.i, out = [];
+  let s = 0;
+  for (let t = i0; t < i1; t += 3) {
+    while (s < skip.length && skip[s + 1] <= t) s += 2;
+    if (s < skip.length && t >= skip[s]) continue;
+    const a = I[t] * 3, b = I[t + 1] * 3, c = I[t + 2] * 3;
+    const ux = P[b] - P[a], uy = P[b + 1] - P[a + 1], uz = P[b + 2] - P[a + 2], vx = P[c] - P[a], vy = P[c + 1] - P[a + 1], vz = P[c + 2] - P[a + 2];
+    const nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx;
+    if (ny <= 0.7 * Math.hypot(nx, ny, nz)) continue; // parede, mureta, teto de túnel
+    out.push(P[a], P[a + 2], P[b], P[b + 2], P[c], P[c + 2], (P[a + 1] + P[b + 1] + P[c + 1]) / 3);
+  }
+  return new Float32Array(out);
 }
 
 // Camada "Vida" (life/life.js): os eixos das vias deste bloco, em metros do bloco, com a cota final da pista.

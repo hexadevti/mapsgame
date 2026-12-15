@@ -254,7 +254,7 @@ export function initInspector({ scene, camera, canvas, world, layers, active, pa
     if (c) navigator.clipboard?.writeText(c.textContent).catch(() => {});
   });
 
-  canvas.addEventListener('pointerdown', (ev) => { down = on && ev.button === 0 ? [ev.clientX, ev.clientY] : null; });
+  canvas.addEventListener('pointerdown', (ev) => { down = on && ev.button === 0 && !ev.ctrlKey ? [ev.clientX, ev.clientY] : null; });
   canvas.addEventListener('pointerup', (ev) => {
     const d = down; down = null;
     if (!on || !d || ev.button !== 0 || Math.hypot(ev.clientX - d[0], ev.clientY - d[1]) > 5 || (active && !active())) return;

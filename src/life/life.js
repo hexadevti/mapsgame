@@ -721,6 +721,14 @@ function tripWatch() {
   }).catch((e) => console.warn('[viagem] caminho novo:', e.message)).finally(() => { tr.busy = false; tr.offT = performance.now(); });
 }
 export function trafficSelected() { return life.sel?.info || null; }
+/** caminho do veículo escolhido, para o minimapa: { ahead: [x, z, …] (o que ele já planejou, coordenadas do mundo),
+ *  trip: { xz, cum, s } (viagem: a rota inteira e quanto dela já foi andado) ou null; ver: muda a cada quadro do worker } */
+export function trafficRoute() {
+  const s = life.sel, ti = s?.info?.trip, tr = life.trip; if (!s?.info?.pose) return null;
+  const ahead = [], q = s.pts;
+  if (q) for (let i = (s.nPast || 0) * 3; i < q.length; i += 3) ahead.push(q[i], q[i + 2]);
+  return { ver: s, ahead, trip: ti && tr?.xz ? { xz: tr.xz, cum: tr.cum, s: ti.s } : null };
+}
 /** onde está agora o veículo escolhido, adiantado como o desenho dele: { x, y, z, yaw, g (rampa), v, L, kind } ou null */
 export function trafficSelectedPose() {
   const i = life.sel?.info, p = i?.pose, f = life.frame; if (!p) return null;

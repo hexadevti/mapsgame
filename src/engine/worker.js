@@ -18,9 +18,10 @@ import { roadModel, buildRoads, parkLane } from './roads.js';
 import { estimateHeights } from './heights.js';
 import { overtureBuildings } from './overture.js';
 import { parkingLots, parkedCars, streetCars } from './parking.js';
-import { powerData, overhead, lightModel, streetLights, powerGrid, WIRE, POLE_H } from './lighting.js';
+import { powerData, overhead, lightModel, streetLights, powerGrid, WIRE, POLE_H, level } from './lighting.js';
 import { waterModel, inside, edgeDist } from './water.js';
 import { airportModel } from './airport.js';
+import { paveMap, paveFromLines, offPave } from './pave.js';
 import { soft, softFail, chunkKey, loadChunk, saveChunk } from './chunkstore.js';
 import { regionOf } from '../life/common.js';
 import { satImage, classify, groundPaint, canopyMesh, singleTrees, freeGround, beachSand } from './vegetation.js';
@@ -390,6 +391,11 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
     }
   }
 
+  // ---- pavimento (engine/pave.js): onde há asfalto de via nada nasce no chão — prédio recortado, árvore, arbusto,
+  // copa e poste levados para o lugar livre mais perto. A pegada é a da malha das ruas realistas (o asfalto que se
+  // vê) ou, sem ela, a das vias do mapa na largura em que são pintadas.
+  const pm = lod.bld || lod.trees || (opts?.satVeg && z >= 14) ? paveMap(real?.pave?.length ? real.pave : paveFromLines(roadsList, m, gh), S, gh) : null;
+
   stage(id, 'estacionamentos');
   // ---- camada "Carros estacionados" (engine/parking.js): piso liso de asfalto na área de cada estacionamento,
   // vagas demarcadas e os carros. O piso é pintado na textura e, por cima, recortado em malha (nítido de perto).
@@ -509,7 +515,7 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
       aeroPath(mc); mc.fill(); parkFill(mc);
       const md = mc.getImageData(0, 0, MS, MS).data, free = new Uint8Array(MS * MS);
       const sandM = sand && MS === SM ? sand : null;
-      for (let i = 0; i < free.length; i++) free[i] = md[i * 4] > 127 && !(sandM && sandM[i]) ? 1 : 0;
+      for (let i = 0; i < free.length; i++) free[i] = md[i * 4] > 127 && !(sandM && sandM[i]) && !(pm && pm.dist((((i % MS) + 0.5) / MS) * S, ((Math.floor(i / MS) + 0.5) / MS) * S) < 1) ? 1 : 0;
       const fg = freeGround(sat, free, S, gh, !!lod.trees);
       if (fg) {
         const gc = new OffscreenCanvas(fg.img.width, fg.img.width); gc.getContext('2d').putImageData(fg.img, 0, 0);
@@ -631,6 +637,23 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
         blds.push({ poly, h, mh, colour: ft.props.colour, cx, cy });
       }
     }
+  }
+  // prédio sobre o asfalto: o contorno perde a parte que pisa na pista (pavimento abaixo do topo dele; peça
+  // suspensa a 4 m ou mais — passarela, prédio-ponte — passa por cima e fica inteira)
+  if (pm && blds.length) {
+    stage(id, 'prédios: recorte na pista');
+    const area2 = (r) => { let a = 0; for (let k = 1; k < r.length; k++) a += r[k - 1][0] * r[k][1] - r[k][0] * r[k - 1][1]; return a; };
+    const orient = (r, sg) => { const o = r.map((q) => [q[0] / m, q[1] / m]); return Math.sign(area2(o)) === sg ? o : o.reverse(); };
+    const out = [];
+    for (const b of blds) {
+      if (b.mh >= 4) { out.push(b); continue; }
+      const rings = [b.poly.outer, ...b.poly.holes].map((r) => r.map((q) => [q[0] * m, q[1] * m]));
+      const parts = await pm.cut(rings, gh(b.cx * m, b.cy * m) + b.h);
+      if (!parts) { out.push(b); continue; }
+      const sg = Math.sign(area2(b.poly.outer)) || 1;
+      for (const pg of parts) out.push({ ...b, poly: { outer: orient(pg[0], sg), holes: pg.slice(1).map((r) => orient(r, -sg)) } });
+    }
+    blds.length = 0; blds.push(...out);
   }
   // sombra de contato dos prédios no chão (oclusão "assada")
   if (lod.bld === 'full' && blds.length) {
@@ -1091,7 +1114,11 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
     if (satVeg) {
       const green = new Uint8Array(MS * MS);
       let any = 0;
-      for (let i = 0; i < MS * MS; i++) { const R = img[i * 4], G = img[i * 4 + 1]; green[i] = G > 40 || R < 30 || (sand && sand[i]) ? 0 : R > 200 ? 2 : 1; if (green[i]) any++; }
+      for (let i = 0; i < MS * MS; i++) {
+        const R = img[i * 4], G = img[i * 4 + 1];
+        green[i] = G > 40 || R < 30 || (sand && sand[i]) || (pm && pm.dist((((i % MS) + 0.5) / MS) * S, ((Math.floor(i / MS) + 0.5) / MS) * S) < 1.5) ? 0 : R > 200 ? 2 : 1;
+        if (green[i]) any++;
+      }
       if (any > MS * MS * 0.005) {
         const sat = await getSat();
         const cls = sat && sat.W === MS ? classify(sat, green) : null;
@@ -1155,6 +1182,15 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
   // plantas do chão livre (camada "Gramados pela foto") somam às árvores das áreas verdes
   if (freeTrees) { const t = result.trees ? [...result.trees, ...freeTrees] : freeTrees; result.trees = new Float32Array(t); transfer.push(result.trees.buffer); }
   if (freeShrubs) { result.shrubs = new Float32Array(freeShrubs); transfer.push(result.shrubs.buffer); }
+  // nenhuma planta no asfalto: árvore a ≥ 1,5 m da pista e arbusto a ≥ 0,8 m, no lugar livre mais perto (até 8 m);
+  // tronco de copa fica embaixo da copa dele (sai se cai na pista)
+  if (pm) for (const [k, clear, R] of [['trees', 1.5, 8], ['shrubs', 0.8, 8], ['trunks', 1, 0]]) {
+    if (!result[k]) continue;
+    const a = offPave(pm, result[k], 5, clear, R, gh);
+    if (a.length === result[k].length && a.every((v, i) => v === result[k][i])) continue;
+    if (!a.length) { delete result[k]; continue; }
+    result[k] = new Float32Array(a); transfer.push(result[k].buffer);
+  }
 
   // furo da trincheira dos túneis (o chão some ali; os muros de contenção fecham as bordas)
   if (real?.holes.length) {
@@ -1197,7 +1233,8 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
   }
   stage(id, 'iluminação');
   // ---- camada "Iluminação pública" (engine/lighting.js): postes [x, y, z, ax, az, tipo, H, nx, nz] e fios
-  // [x0, y0, z0, x1, y1, z1, tipo, H] (y = chão no pé de cada apoio), em metros do bloco
+  // [x0, y0, z0, x1, y1, z1, tipo, H, ax0, az0, ax1, az1, v0, v1] (y = chão no pé de cada apoio; (ax, az) = braço do
+  // poste em cada ponta e v = rede vertical nele, só no fio de rua), em metros do bloco
   if (opts?.lighting && lod.trees) {
     const TM = S * f, X0 = ox * S, Z0 = oy * S, n = 2 ** mz;
     const lat = Math.atan(Math.sinh(Math.PI * (1 - (2 * (py + 0.5)) / n))) * 180 / Math.PI, lng = ((px + 0.5) / n) * 360 - 180;
@@ -1220,17 +1257,31 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
     };
     const P = [], Wr = [];
     const post = (xm, zm, ax, az, type, h) => { const nn = gn(xm, zm); P.push(xm, gh(xm, zm), zm, ax, az, type, h, nn[0], nn[2]); };
-    const wire = (x0, z0, x1, z1, type, h) => Wr.push(x0, ghFar(x0, z0), z0, x1, ghFar(x1, z1), z1, type, h);
+    const wire = (x0, z0, x1, z1, type, h, a0x = 0, a0z = 0, a1x = 0, a1z = 0, v0 = 0, v1 = 0) => Wr.push(x0, ghFar(x0, z0), z0, x1, ghFar(x1, z1), z1, type, h, a0x, a0z, a1x, a1z, v0, v1);
+    // poste no asfalto vai para o lugar livre mais perto (a ≥ 0,4 m da pista, até 6 m); sem lugar, sai com os
+    // fios dele. Só os apoios deste bloco: o do vizinho fica onde o vizinho o põe.
+    const moved = new Map();
+    const place = (xm, zm) => {
+      if (!pm || xm < 0 || zm < 0 || xm >= S || zm >= S) return [xm, zm];
+      const k = xm + ',' + zm;
+      if (!moved.has(k)) moved.set(k, pm.free(xm, zm, 0.4, 6));
+      return moved.get(k);
+    };
     const A = lm.posts, own = (i) => A[i * 6] >= X0 && A[i * 6] < X0 + S && A[i * 6 + 1] >= Z0 && A[i * 6 + 1] < Z0 + S;
-    for (let i = 0; i < A.length / 6; i++) if (own(i)) post(A[i * 6] - X0, A[i * 6 + 1] - Z0, A[i * 6 + 2], A[i * 6 + 3], A[i * 6 + 4], A[i * 6 + 5]);
+    for (let i = 0; i < A.length / 6; i++) if (own(i)) { const q = place(A[i * 6] - X0, A[i * 6 + 1] - Z0); if (q) post(q[0], q[1], A[i * 6 + 2], A[i * 6 + 3], A[i * 6 + 4], A[i * 6 + 5]); }
     for (let s = 0; s < lm.spans.length; s += 2) {
       const i = lm.spans[s], j = lm.spans[s + 1];
-      if (own(i)) wire(A[i * 6] - X0, A[i * 6 + 1] - Z0, A[j * 6] - X0, A[j * 6 + 1] - Z0, WIRE.STREET, POLE_H);
+      if (!own(i)) continue;
+      const a = place(A[i * 6] - X0, A[i * 6 + 1] - Z0), b = place(A[j * 6] - X0, A[j * 6 + 1] - Z0);
+      if (a && b) wire(a[0], a[1], b[0], b[1], WIRE.STREET, POLE_H, A[i * 6 + 2], A[i * 6 + 3], A[j * 6 + 2], A[j * 6 + 3], level(A[i * 6 + 4]), level(A[j * 6 + 4]));
     }
     if (power?.lines.length) {
       const g = powerGrid({ lines: power.lines, extent: power.extent, S, map: (q) => { const t = toTile(q); return [t[0] - X0, t[1] - Z0]; } });
-      for (let i = 0; i < g.posts.length; i += 6) post(g.posts[i], g.posts[i + 1], g.posts[i + 2], g.posts[i + 3], g.posts[i + 4], g.posts[i + 5]);
-      for (let i = 0; i < g.wires.length; i += 6) wire(g.wires[i], g.wires[i + 1], g.wires[i + 2], g.wires[i + 3], g.wires[i + 4], g.wires[i + 5]);
+      for (let i = 0; i < g.posts.length; i += 6) { const q = place(g.posts[i], g.posts[i + 1]); if (q) post(q[0], q[1], g.posts[i + 2], g.posts[i + 3], g.posts[i + 4], g.posts[i + 5]); }
+      for (let i = 0; i < g.wires.length; i += 6) {
+        const a = place(g.wires[i], g.wires[i + 1]), b = place(g.wires[i + 2], g.wires[i + 3]);
+        if (a && b) wire(a[0], a[1], b[0], b[1], g.wires[i + 4], g.wires[i + 5]);
+      }
     }
     if (P.length) { result.lights = new Float32Array(P); transfer.push(result.lights.buffer); }
     if (Wr.length) { result.wires = new Float32Array(Wr); transfer.push(result.wires.buffer); }
