@@ -11,6 +11,11 @@ const C = 40075016.686;
 const DEG = Math.PI / 180;
 const MIN_Z = 12, MAX_Z = 16;
 const SPLIT = 1.25;          // divide o tile quando a câmera está a menos de SPLIT × (tamanho) dele
+// ...menos o último degrau (z15 → z16, o bloco com vias em 3D, prédios completos, árvores, postes e carros): só
+// quando a câmera está a menos de SPLIT_MAX × (tamanho do z15) dele, ~900 m em São Paulo (era 1.25: ~1,4 km, o
+// dobro de área). Além disso fica o z15 (vias pintadas no chão, prédios simples), que de longe parece igual.
+// ?lod16=1.25 volta ao alcance antigo. Os pontos de interesse (world.hot) continuam com SPLIT.
+const SPLIT_MAX = (() => { const v = typeof location === 'undefined' ? NaN : parseFloat(new URLSearchParams(location.search).get('lod16')); return v > 0 ? v : 0.8; })();
 const HOT_K = 3;             // um ponto de interesse (world.hot) pesa como a câmera HOT_K× mais longe: detalhe máximo até ~450 m dele
 const MAX_CACHED = 80;      // blocos guardados (visíveis ou não) antes de descartar os mais antigos
 const BUILD_BUDGET_MS = 6;   // tempo por quadro para transformar blocos recebidos em malhas
@@ -279,10 +284,16 @@ export class World {
       const b = self.tileBox(z, x, y);
       const dx = Math.max(b.x0 - cx, 0, cx - (b.x0 + b.S)), dz = Math.max(b.z0 - cz, 0, cz - (b.z0 + b.S));
       let dist = Math.hypot(dx, dz, hy);
+      const f = z === MAX_Z - 1 ? SPLIT_MAX : SPLIT;
+      let split = dist < f * b.S;
       // pontos de interesse fora da câmera (o caminho do veículo acompanhado): detalham um corredor estreito em volta
-      for (const h of self.hot) { const d = HOT_K * Math.hypot(Math.max(b.x0 - h.x, 0, h.x - (b.x0 + b.S)), Math.max(b.z0 - h.z, 0, h.z - (b.z0 + b.S))); if (d < dist) dist = d; }
+      for (const h of self.hot) {
+        const d = HOT_K * Math.hypot(Math.max(b.x0 - h.x, 0, h.x - (b.x0 + b.S)), Math.max(b.z0 - h.z, 0, h.z - (b.z0 + b.S)));
+        if (d < dist) dist = d;
+        if (d < SPLIT * b.S) split = true;
+      }
       const c = self.chunks.get(k);
-      if (z < MAX_Z && dist < SPLIT * b.S) {
+      if (z < MAX_Z && split) {
         const parts = [visit(z + 1, 2 * x, 2 * y), visit(z + 1, 2 * x + 1, 2 * y), visit(z + 1, 2 * x, 2 * y + 1), visit(z + 1, 2 * x + 1, 2 * y + 1)];
         if (parts.every((p) => p.complete)) return { list: parts.flatMap((p) => p.list), complete: true };
         if (c?.state === 'ready') return { list: [c], complete: true };
@@ -453,13 +464,16 @@ export class World {
       tag(w, 'water', msg.water);
       g.add(w);
     }
-    if (msg.bld) {
-      const b = new THREE.Mesh(geo(msg.bld), this.matBld);
-      b.castShadow = true; b.receiveShadow = true;
-      b.userData.solid = true;
-      tag(b, 'bld', msg.bld);
-      g.add(b);
-      c.bld = b;
+    if (msg.blds) {   // prédios em pedaços (ver result.blds no worker); os baixos dos blocos longe não fazem sombra
+      c.bld = [];
+      for (const o of msg.blds) {
+        const b = new THREE.Mesh(geo(o), this.matBld);
+        b.castShadow = o.cast; b.receiveShadow = true;
+        b.userData.solid = true;
+        tag(b, 'bld', o);
+        g.add(b);
+        c.bld.push(b);
+      }
     }
     if (msg.canopy) {
       const cg = geo(msg.canopy);
@@ -521,7 +535,7 @@ export class World {
         im.setColorAt(i, col.setRGB(0.85 + v * 0.3, 0.92 + (1 - v) * 0.15, 0.8 + v * 0.15));
       }
       im.computeBoundingSphere();
-      im.castShadow = true; im.receiveShadow = true;
+      im.receiveShadow = true; // planta baixa: a sombra dela quase não aparece e custaria nas duas cascatas
       tag(im, 'shrubs');
       g.add(im);
     }
@@ -568,18 +582,19 @@ export class World {
   /** Altura do chão (m) no ponto, do bloco pronto mais detalhado; null se nenhum cobre. */
   heightAt(x, z) {
     if (this.K == null) return null;
+    // atalho: o último bloco z16 achado (chamado várias vezes por quadro, quase sempre no mesmo bloco)
+    const hc = this.hc;
+    if (hc && hc.state === 'ready' && this.chunks.get(hc.key) === hc) {
+      const b = hc.box;
+      if (x >= b.x0 && x < b.x0 + b.S && z >= b.z0 && z < b.z0 + b.S) return sampleHeight(hc, x, z);
+    }
     const mx = x / this.K + this.mx0, my = z / this.K + this.my0;
     for (let zz = MAX_Z; zz >= MIN_Z; zz--) {
       const n = 2 ** zz, tx = Math.floor(mx * n), ty = Math.floor(my * n);
       const c = this.chunks.get(key(zz, tx, ty));
       if (!c || c.state !== 'ready') continue;
-      const N = c.N, d = c.S / N, W = N + 1, P = c.heights;
-      let u = (x - c.box.x0) / d, v = (z - c.box.z0) / d;
-      u = Math.min(N, Math.max(0, u)); v = Math.min(N, Math.max(0, v));
-      const i = Math.min(N - 1, Math.floor(u)), j = Math.min(N - 1, Math.floor(v)), fx = u - i, fy = v - j;
-      const h = (ii, jj) => P[(jj * W + ii) * 3 + 1];
-      const h00 = h(i, j), h10 = h(i + 1, j), h01 = h(i, j + 1), h11 = h(i + 1, j + 1);
-      return fx + fy <= 1 ? h00 + fx * (h10 - h00) + fy * (h01 - h00) : h11 + (1 - fx) * (h01 - h11) + (1 - fy) * (h10 - h11);
+      if (zz === MAX_Z) this.hc = c;
+      return sampleHeight(c, x, z);
     }
     return null;
   }
@@ -587,9 +602,19 @@ export class World {
   /** Objetos atingíveis por raio (chão e prédios dos blocos visíveis). */
   pickables() {
     const out = [];
-    for (const c of this.visible) { if (c.ground) out.push(c.ground); if (c.bld) out.push(c.bld); }
+    for (const c of this.visible) { if (c.ground) out.push(c.ground); if (c.bld) out.push(...c.bld); }
     return out;
   }
+}
+
+// altura do chão do bloco c no ponto (x, z) do mundo: triângulo da malha de alturas
+function sampleHeight(c, x, z) {
+  const N = c.N, d = c.S / N, W = N + 1, P = c.heights;
+  let u = (x - c.box.x0) / d, v = (z - c.box.z0) / d;
+  u = Math.min(N, Math.max(0, u)); v = Math.min(N, Math.max(0, v));
+  const i = Math.min(N - 1, Math.floor(u)), j = Math.min(N - 1, Math.floor(v)), fx = u - i, fy = v - j;
+  const h00 = P[(j * W + i) * 3 + 1], h10 = P[(j * W + i + 1) * 3 + 1], h01 = P[((j + 1) * W + i) * 3 + 1], h11 = P[((j + 1) * W + i + 1) * 3 + 1];
+  return fx + fy <= 1 ? h00 + fx * (h10 - h00) + fy * (h01 - h00) : h11 + (1 - fx) * (h01 - h11) + (1 - fy) * (h10 - h11);
 }
 
 // disco escuro suave: o chão é multiplicado pela cor (branco nas bordas = não muda nada)

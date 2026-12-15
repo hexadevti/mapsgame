@@ -163,6 +163,8 @@ body[data-cam="look"] #scene3d { cursor: move; }
 #attrib3d { position: absolute; right: 6px; bottom: 4px; z-index: 5; font: 11px system-ui, sans-serif; color: #333; background: rgba(255,255,255,.7); padding: 2px 6px; border-radius: 4px; }
 #attrib3d a { color: inherit; }
 #stats3d { position: absolute; left: 8px; bottom: 8px; z-index: 7; font: 12px monospace; color: #fff; background: rgba(0,0,0,.55); padding: 4px 8px; border-radius: 4px; pointer-events: none; }
+#stats3d.slow { color: #ffb347; }
+#stats3d { white-space: pre; line-height: 1.45; }
 
 /* legenda da depuração no painel de trânsito */
 .tp-legend .tp-leg { display: flex; align-items: center; gap: 8px; padding: 2px 0; font-size: 12px; color: #c9d6ee; }

@@ -22,6 +22,7 @@ const STREET = [[-0.75, 8.95, 0.016], [0, 8.95, 0.016], [0.75, 8.95, 0.016], [0.
 const HEAD = { [POST.POLE]: [2.5, 7.8], [POST.POLE_TR]: [2.5, 7.8], [POST.COLUMN]: [1.9, 9.86], [POST.TOP]: [0, 4.35] };
 const POOL = 1.5, WARM = [1.0, 0.8, 0.52];
 
+const POST_FAR = 600, TOWER_FAR = 2500; // m da borda do bloco: além disso some o poste (a luz fica) / a torre e os fios
 let st = null, wiresOn = true; // wiresOn: a subcamada "Rede elétrica aérea" (pode ser ligada antes de a camada existir)
 
 function geo(gb) {
@@ -207,10 +208,12 @@ function build(c) {
   }
   // o bloco inteiro some de uma vez quando sai da vista (a folga cobre torre e fio que passam da borda)
   const sphere = new THREE.Sphere(new THREE.Vector3(x0 + c.box.S / 2, yMid, z0 + c.box.S / 2), c.box.S * 1.6);
-  for (const m of g.children) { if (m.geometry) m.geometry.boundingSphere = sphere; m.boundingSphere = sphere; m.matrixAutoUpdate = false; }
+  // malha instanciada: a esfera vai na própria malha (o recorte do three olha ela); a geometria do modelo é de
+  // todos os blocos e não pode levar a esfera de um só. Halo e fios têm geometria própria.
+  for (const m of g.children) { if (m.isInstancedMesh) m.boundingSphere = sphere; else if (m.geometry) m.geometry.boundingSphere = sphere; m.matrixAutoUpdate = false; }
   g.userData.chunk = c.key;
   st.group.add(g);
-  return { lights: P, wiresSrc: W, g, pool, halo, wires, own: [halo?.geometry, wires?.geometry].filter(Boolean) };
+  return { lights: P, wiresSrc: W, g, pool, halo, wires, y: yMid, own: [halo?.geometry, wires?.geometry].filter(Boolean) };
 }
 
 function drop(b) {
@@ -244,14 +247,23 @@ export const lightingLayer = {
       st.matLens.color.setRGB(0.27 + (1.0 - 0.27) * lamp, 0.28 + (0.93 - 0.28) * lamp, 0.27 + (0.74 - 0.27) * lamp);
       st.matPool.opacity = 0.5 * lamp; st.matHalo.opacity = lamp;
     }
+    const lampOn = lamp > 0.01, cam = ctx.camera.position;
     for (const [c, b] of st.built) {
       b.g.visible = world.visible.has(c);
       if (!b.g.visible) continue;
-      if (b.pool) b.pool.visible = b.halo.visible = lamp > 0.01;
-      if (b.wires) b.wires.visible = wiresOn;
+      // longe (> POST_FAR da borda do bloco) o poste tem menos de um pixel de largura: some o poste, os fios e a
+      // sombra dele; a poça de luz e o brilho da lâmpada ficam (de noite a cidade inteira acesa)
+      const bx = c.box, dx = Math.max(bx.x0 - cam.x, 0, cam.x - (bx.x0 + bx.S)), dz = Math.max(bx.z0 - cam.z, 0, cam.z - (bx.z0 + bx.S));
+      const dist = Math.hypot(dx, dz, Math.max(0, cam.y - b.y)), near = dist < POST_FAR, far = dist < TOWER_FAR;
+      // só mexe nas malhas do bloco quando algo mudou (lâmpada acendeu/apagou, rede ligada/desligada, perto/longe)
+      if (b.lampOn === lampOn && b.wiresOn === wiresOn && b.near === near && b.far === far) continue;
+      b.lampOn = lampOn; b.wiresOn = wiresOn; b.near = near; b.far = far;
+      if (b.pool) b.pool.visible = b.halo.visible = lampOn;
+      if (b.wires) b.wires.visible = wiresOn && far; // os fios de transmissão aparecem de longe, junto com as torres
       for (const m of b.g.children) {
-        if (m.userData.tower) m.visible = wiresOn;
-        else if (m.userData.net) m.geometry = wiresOn ? m.userData.net : st.models.plain;
+        if (m === b.pool || m === b.halo || m === b.wires) continue;
+        m.visible = m.userData.tower ? wiresOn && far : near;
+        if (m.userData.net) m.geometry = wiresOn ? m.userData.net : st.models.plain;
       }
     }
   },

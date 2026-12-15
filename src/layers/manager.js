@@ -20,6 +20,7 @@ export const GROUPS = [
   'Trânsito', // o que anda ou estaciona nas vias
   'Céu e ar', // céu, nuvens e o ar entre a câmera e a cidade
   'Câmera', // o que a lente faz com a imagem pronta
+  'Desempenho', // trocar qualidade por quadros por segundo
 ];
 
 export class LayerManager {

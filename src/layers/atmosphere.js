@@ -7,79 +7,13 @@
 // então ligar/desligar não recompila nada.
 
 import * as THREE from 'three';
+import { LW, LH, lum, buildSky, BR, BME, HR, HM } from './sky-lut.js';
 
 const lin = (hex) => new THREE.Color(hex); // Color já guarda em linear
 
-// ------------------------------------------------------------ modelo físico (unidades: metros)
-const R0 = 6360e3, RA = 6460e3, HR = 8000, HM = 1200, HAZE = 6; // HAZE: aerossóis de cidade (névoa leve)
-const BR = [5.802e-6, 13.558e-6, 33.1e-6], BMS = 3.996e-6 * HAZE, BME = 4.4e-6 * HAZE, BO = [0.65e-6, 1.881e-6, 0.085e-6];
-const MSK = 1.6, SKY_GAIN = 1.5; // espalhamento múltiplo (aproximado, isotrópico) e exposição do céu
-const LW = 128, LH = 48;     // tabela do céu: azimute × elevação (só acima do horizonte, mais linhas perto dele)
-const lum = (c) => 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+// ------------------------------------------------------------ modelo físico: ver sky-lut.js
 const FILL = 2.5;            // luz do céu + luz rebatida pela cidade (o céu sozinho deixaria a sombra preta demais)
 
-// profundidade óptica [Rayleigh, Mie, ozônio] de p até o topo na direção s; false se o chão tapa
-function depthToTop(px, py, pz, sx, sy, sz, out) {
-  const r2 = px * px + py * py + pz * pz, b = px * sx + py * sy + pz * sz;
-  if (b < 0 && b * b - (r2 - R0 * R0) > 0) return false;
-  const t = -b + Math.sqrt(Math.max(0, b * b - (r2 - RA * RA)));
-  out[0] = out[1] = out[2] = 0;
-  const n = 8;
-  for (let i = 0; i < n; i++) {
-    const t0 = t * (i / n) ** 2, t1 = t * ((i + 1) / n) ** 2, tt = (t0 + t1) / 2, ds = t1 - t0;
-    const h = Math.hypot(px + sx * tt, py + sy * tt, pz + sz * tt) - R0;
-    out[0] += Math.exp(-h / HR) * ds; out[1] += Math.exp(-h / HM) * ds; out[2] += Math.max(0, 1 - Math.abs(h - 25000) / 15000) * ds;
-  }
-  return true;
-}
-
-// tabela do céu para um observador na altitude hc (m) com o sol na direção s; radiância para sol de intensidade 1
-function buildSky(s, hc) {
-  const data = new Float32Array(LW * LH * 4);
-  if (s.y < -0.34) return { data, eSky: [0, 0, 0], T: [0, 0, 0] }; // noite fechada: nenhuma luz do sol no ar
-  const oy = R0 + Math.max(0, hc), ods = [0, 0, 0];
-  const eSky = [0, 0, 0]; let wSum = 0;
-  const N = 24, dv = 1 / (LH - 1), g = 0.8;
-  for (let j = 0; j < LH; j++) {
-    const v = j * dv, el = v * v * Math.PI / 2, ce = Math.cos(el), se = Math.sin(el);
-    const lo = Math.max(0, v - dv / 2), hi = Math.min(1, v + dv / 2);
-    const w = (hi * hi - lo * lo) * Math.PI / 2 * ce * se; // dω·cosθ (por coluna)
-    for (let i = 0; i < LW; i++) {
-      const az = ((i + 0.5) / LW - 0.5) * 2 * Math.PI;
-      const dx = ce * Math.cos(az), dy = se, dz = ce * Math.sin(az);
-      const b = oy * dy, tMax = -b + Math.sqrt(b * b - (oy * oy - RA * RA));
-      const mu = dx * s.x + dy * s.y + dz * s.z;
-      const phR = 3 / (16 * Math.PI) * (1 + mu * mu);
-      const phM = 3 / (8 * Math.PI) * (1 - g * g) * (1 + mu * mu) / ((2 + g * g) * Math.pow(1 + g * g - 2 * g * mu, 1.5));
-      let vR = 0, vM = 0, vO = 0, L0 = 0, L1 = 0, L2 = 0;
-      for (let k = 0; k < N; k++) {
-        const t0 = tMax * (k / N) ** 2, t1 = tMax * ((k + 1) / N) ** 2, t = (t0 + t1) / 2, ds = t1 - t0;
-        const px = dx * t, py = oy + dy * t, pz = dz * t;
-        const h = Math.hypot(px, py, pz) - R0;
-        const rR = Math.exp(-h / HR), rM = Math.exp(-h / HM), rO = Math.max(0, 1 - Math.abs(h - 25000) / 15000);
-        const aR = vR + rR * ds / 2, aM = vM + rM * ds / 2, aO = vO + rO * ds / 2;
-        vR += rR * ds; vM += rM * ds; vO += rO * ds;
-        if (!depthToTop(px, py, pz, s.x, s.y, s.z, ods)) continue;
-        const dR = aR + ods[0], m = BME * (aM + ods[1]), dO = aO + ods[2];
-        // luz que chega direto do sol (com a fase de cada partícula) + luz que já espalhou antes (isotrópica)
-        const iso = MSK / (4 * Math.PI), ms = Math.exp(-(BR[1] * ods[0] + BME * ods[1]));
-        const scR = rR * phR, scM = BMS * rM * phM, isoR = rR * iso * ms, isoM = BMS * rM * iso * ms;
-        L0 += Math.exp(-(BR[0] * dR + m + BO[0] * dO)) * (BR[0] * scR + scM) * ds + Math.exp(-(BR[0] * aR + BME * aM)) * (BR[0] * isoR + isoM) * ds;
-        L1 += Math.exp(-(BR[1] * dR + m + BO[1] * dO)) * (BR[1] * scR + scM) * ds + Math.exp(-(BR[1] * aR + BME * aM)) * (BR[1] * isoR + isoM) * ds;
-        L2 += Math.exp(-(BR[2] * dR + m + BO[2] * dO)) * (BR[2] * scR + scM) * ds + Math.exp(-(BR[2] * aR + BME * aM)) * (BR[2] * isoR + isoM) * ds;
-      }
-      const o = (j * LW + i) * 4;
-      L0 *= SKY_GAIN; L1 *= SKY_GAIN; L2 *= SKY_GAIN;
-      data[o] = L0; data[o + 1] = L1; data[o + 2] = L2; data[o + 3] = 1;
-      eSky[0] += L0 * w; eSky[1] += L1 * w; eSky[2] += L2 * w; wSum += w;
-    }
-  }
-  for (let c = 0; c < 3; c++) eSky[c] *= Math.PI / wSum; // irradiância do céu num plano horizontal
-  const od = [0, 0, 0];
-  const lit = depthToTop(0, oy, 0, s.x, s.y, s.z, od);
-  const T = [0, 1, 2].map((c) => (lit ? Math.exp(-(BR[c] * od[0] + BME * od[1] + BO[c] * od[2])) : 0));
-  return { data, eSky, T };
-}
 
 export const atmo = {
   uSunDir: { value: new THREE.Vector3(0, 1, 0) },
@@ -139,10 +73,21 @@ float aFbm(vec2 p) {
 // densidade das nuvens na camada horizontal (coordenadas do mundo, m); o vento leva o campo (uCloudOff) e a
 // torção (domain warp) muda devagar com o tempo (uCloudEvo): as nuvens se deslocam e mudam de forma
 float aCloud(vec2 xz) {
+  if (uCloudCover <= 0.0) return 0.0; // camada "Nuvens" desligada: nem o ruído é calculado
   vec2 p = (xz - uCloudOff) / 2600.0;
   vec2 w = vec2(aNoise(p * 0.6 + 3.1 + uCloudEvo), aNoise(p * 0.6 + 7.7 - uCloudEvo * 0.8)) - 0.5;
-  float n = aFbm(p + w * 0.9);
   float c = 1.0 - uCloudCover;
+  // o mesmo fbm de aFbm, oitava a oitava, parando quando o resultado já está decidido: o que falta somar é
+  // < 2a (ruído em [0,1]); abaixo do limiar mesmo com tudo → 0, acima do topo → 1. Mesmo resultado, bem
+  // menos ruído com pouca nuvem (céu limpo para quase todo pixel em 1-2 oitavas)
+  vec2 q = p + w * 0.9;
+  float n = 0.0, a = 0.5;
+  mat2 m = mat2(1.6, 1.2, -1.2, 1.6);
+  for (int i = 0; i < 5; i++) {
+    n += a * aNoise(q); q = m * q; a *= 0.5;
+    if (n + 2.0 * a < c) return 0.0;
+    if (n >= c + 0.2) return 1.0;
+  }
   return smoothstep(c, c + 0.2, n);
 }
 vec3 aSkyLUT(vec3 rd) {
@@ -328,18 +273,27 @@ const GRASS = `
   if (gm > 0.0) {
     vec2 p = vAtmoWP.xz; float px = length(fwidth(p));
     float big = aNoise(p * 0.03) * 0.55 + aNoise(p * 0.09 + 31.0) * 0.45;
-    float mid = aNoise(p * 0.5 + 17.0) * 0.65 + aNoise(p * 1.3 + 3.0) * 0.35;
-    float fine = aNoise(p * 4.0) * 0.5 + aNoise(vec2(p.x * 9.0, p.y * 7.0) + 5.0) * 0.5;
-    float fM = 1.0 - smoothstep(0.5, 2.5, px), fF = 1.0 - smoothstep(0.06, 0.35, px);
     vec3 g = mix(c * vec3(0.74, 0.92, 0.74), c * vec3(1.08, 1.03, 0.80), smoothstep(0.5, 0.85, big));
     g *= 1.0 + (big - 0.5) * 0.18;
-    g *= 1.0 + (mid - 0.5) * 0.42 * fM;
-    g *= 1.0 + (fine - 0.5) * 0.45 * fF;
-    float bl = aNoise(vec2(p.x * 26.0, p.y * 19.0) + 3.0) * 0.6 + aNoise(vec2(p.x * 47.0, p.y * 38.0)) * 0.4;   // folhas: salpicado claro/escuro bem de perto
-    g *= 1.0 + (bl - 0.5) * 0.55 * (1.0 - smoothstep(0.015, 0.06, px));
-    vec2 fc = floor(p * 2.0); float fh = aHashL(fc + 7.0), fs = aHashL(fc + 19.0);
-    float spot = step(0.975, fh) * (1.0 - smoothstep(0.10, 0.16, length(fract(p * 2.0) - 0.5 - (fs - 0.5) * 0.5))) * fF;
-    g = mix(g, fs > 0.55 ? vec3(0.95, 0.93, 0.85) : vec3(0.95, 0.78, 0.18), spot * 0.85);
+    // escalas menores só onde ainda aparecem (longe o pixel já é maior que elas): o ruído não é calculado à toa
+#ifndef A_LITE
+    float fM = 1.0 - smoothstep(0.5, 2.5, px), fF = 1.0 - smoothstep(0.06, 0.35, px), fL = 1.0 - smoothstep(0.015, 0.06, px);
+    if (fM > 0.0) {
+      float mid = aNoise(p * 0.5 + 17.0) * 0.65 + aNoise(p * 1.3 + 3.0) * 0.35;
+      g *= 1.0 + (mid - 0.5) * 0.42 * fM;
+      if (fF > 0.0) {
+        float fine = aNoise(p * 4.0) * 0.5 + aNoise(vec2(p.x * 9.0, p.y * 7.0) + 5.0) * 0.5;
+        g *= 1.0 + (fine - 0.5) * 0.45 * fF;
+        if (fL > 0.0) {
+          float bl = aNoise(vec2(p.x * 26.0, p.y * 19.0) + 3.0) * 0.6 + aNoise(vec2(p.x * 47.0, p.y * 38.0)) * 0.4;   // folhas: salpicado claro/escuro bem de perto
+          g *= 1.0 + (bl - 0.5) * 0.55 * fL;
+        }
+        vec2 fc = floor(p * 2.0); float fh = aHashL(fc + 7.0), fs = aHashL(fc + 19.0);
+        float spot = step(0.975, fh) * (1.0 - smoothstep(0.10, 0.16, length(fract(p * 2.0) - 0.5 - (fs - 0.5) * 0.5))) * fF;
+        g = mix(g, fs > 0.55 ? vec3(0.95, 0.93, 0.85) : vec3(0.95, 0.78, 0.18), spot * 0.85);
+      }
+    }
+#endif
     diffuseColor.rgb = mix(c, g, gm);
   }
 }
@@ -366,11 +320,14 @@ const CANOPY_SIDE = `
 #endif`;
 
 // ------------------------------------------------------------ extensão dos materiais padrão
+// qualidade leve (camada "Qualidade leve", vale desde o carregamento da página): o gramado fica só com as manchas grandes
+export const atmoOpts = { lite: false };
 const baseHook = THREE.Material.prototype.onBeforeCompile;
 THREE.Material.prototype.onBeforeCompile = function (shader, renderer) {
   baseHook.call(this, shader, renderer);
   if (!shader.fragmentShader.includes('#include <fog_fragment>') || !shader.vertexShader.includes('#include <fog_vertex>')) return;
   Object.assign(shader.uniforms, atmo);
+  if (atmoOpts.lite) shader.fragmentShader = '#define A_LITE\n' + shader.fragmentShader;
   shader.vertexShader = shader.vertexShader
     .replace('#include <common>', '#include <common>\nvarying vec3 vAtmoWP;\n#ifdef A_WINDOWS\nattribute vec4 aWin;\nvarying vec4 vWin;\n#endif\n#ifdef A_CANOPY\nattribute float aCanH;\nvarying float vCanH;\n#endif')
     .replace('#include <fog_vertex>', `#include <fog_vertex>
@@ -434,7 +391,7 @@ void main() {
       float r = clamp((1.0 - sd) / (1.0 - 0.99990), 0.0, 1.0);
       col += uSunTint * 40.0 * disk * (1.0 - 0.55 * (1.0 - sqrt(1.0 - r)));
     }
-    if (rd.y > 0.0 && cameraPosition.y < uCloudY) {
+    if (rd.y > 0.0 && cameraPosition.y < uCloudY && uCloudCover > 0.0) {
       vec3 hz = aSkyLUT(vec3(rd.x, 0.0, rd.z));
       // cirros: véu alto e fibroso, mais fino que as nuvens baixas
       {
@@ -482,8 +439,28 @@ function applyPhysicalSky(ctx, force) {
   const s = skyState, now = performance.now();
   const oc = atmo.uOvercast.value;
   if (!force && s.alt === alt && Math.abs(s.oc - oc) < 0.01 && (s.sun.dot(sunDir) > 0.999996 || now - s.at < 80)) return;
+  // a tabela nova sai do worker do céu (a conta leva dezenas de ms): o quadro segue com a anterior até ela chegar.
+  // Forçado (ligar a camada) ou sem worker: na hora.
+  if (!force && s.busy) return;
   s.alt = alt; s.sun.copy(sunDir); s.at = now; s.oc = oc;
-  const { data, eSky, T } = buildSky(sunDir, alt);
+  const w = force ? null : skyWorker();
+  if (!w) { finishSky(ctx, buildSky(sunDir, alt)); return; }
+  s.busy = true; s.ctx = ctx;
+  w.postMessage({ s: { x: sunDir.x, y: sunDir.y, z: sunDir.z }, hc: alt });
+}
+let skyW;
+function skyWorker() {
+  if (skyW !== undefined) return skyW;
+  try {
+    skyW = new Worker(new URL('./sky-worker.js', import.meta.url), { type: 'module' });
+    skyW.onmessage = ({ data }) => { if (!skyState) return; skyState.busy = false; finishSky(skyState.ctx, data); };
+    skyW.onerror = () => { skyW = null; if (skyState) skyState.busy = false; }; // sem worker: volta à conta na hora
+  } catch { skyW = null; }
+  return skyW;
+}
+function finishSky(ctx, { data, eSky, T }) {
+  const { lightDir, sun, hemi } = ctx;
+  const s = skyState, oc = atmo.uOvercast.value;
   const night = atmo.uNight.value;
   const Tl = T.map((c, i) => c + MOON[i] * night);                       // luz direta: sol de dia, lua à noite
   for (let c = 0; c < 3; c++) eSky[c] += (NIGHT_SKY[c] * Math.PI + CITY[c]) * night;
@@ -550,7 +527,7 @@ export const fogLayer = {
   disable: () => { atmo.uAtmoFog.value = 0; },
 };
 export const cloudShadowLayer = {
-  id: 'cloudShadow', group: 'Céu e ar', name: 'Sombra das nuvens', desc: 'manchas de sombra que passam pela cidade, alinhadas com as nuvens do céu',
+  id: 'cloudShadow', group: 'Céu e ar', parent: 'clouds', name: 'Sombra das nuvens', desc: 'manchas de sombra que passam pela cidade, alinhadas com as nuvens do céu',
   enable: () => { atmo.uCloudShadow.value = 0.6; },
   disable: () => { atmo.uCloudShadow.value = 0; },
 };

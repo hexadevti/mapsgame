@@ -52,6 +52,7 @@ const stageEnd = (id, label) => {
 const MVT_MAX = 14;
 const LAYERS = new Set(['transportation', 'building', 'water', 'waterway', 'landcover', 'landuse', 'park', 'poi', 'aeroway']);
 
+const BLD_CAST = 15; // fora do bloco z16, só prédio com mais que isso de altura faz sombra
 const LOD = {
   16: { N: 64, tex: 1024, roads: 'mesh', bld: 'full', trees: true },
   15: { N: 32, tex: 512, roads: 'paint', bld: 'simple' },
@@ -616,6 +617,12 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
         const poly = polys[pi], h = eh?.[pi] || h0;
         if (lod.bld === 'tall' && h < 18) continue;
         const o = poly.outer;
+        // bloco z15 (de ~900 m em diante): casa e galpão pequenos (< 60 m², até 10 m) viram um ou dois pixels; ficam de fora
+        if (lod.bld === 'simple' && h < 10 && mh < 3) {
+          let a2 = 0;
+          for (let i = 1; i < o.length; i++) a2 += o[i - 1][0] * o[i][1] - o[i][0] * o[i - 1][1];
+          if (Math.abs(a2 / 2) * m * m < 60) continue;
+        }
         let cx = 0, cy = 0;
         for (let i = 1; i < o.length; i++) { cx += o[i][0]; cy += o[i][1]; }
         cx /= o.length - 1; cy /= o.length - 1;
@@ -965,13 +972,23 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
   stage(id, 'prédios em 3D');
   // ---- prédios em 3D
   if (blds.length) {
-    const bm = new Mesh(true);
     // janelas (camada "Janelas à noite"): por vértice [u, v, semente do prédio, tipo]. u conta vãos ao longo da
     // parede e v conta andares a partir do chão, sempre números inteiros de ponta a ponta — a grade cabe
     // exatamente na largura de cada parede e na altura do prédio. tipo: 0 sem janela, 1 residencial, 2 torre.
-    const win = [];
     const full = lod.bld === 'full';
+    // Os prédios saem em várias malhas (result.blds), para as sombras custarem menos:
+    // - bloco z16: 2×2 pedaços (~280 m) pelo centro do prédio. Cada cascata de sombra só redesenha os pedaços que
+    //   a caixa dela pega (a de perto tem ~80 m de lado na rua), não o bloco de 560 m inteiro.
+    // - blocos mais longe: os baixos (< BLD_CAST m) numa malha que não faz sombra; de longe ela nem aparece.
+    const buckets = new Map();
+    const bucket = (b) => {
+      const k = full ? (b.cx >= E / 2 ? 1 : 0) + (b.cy >= E / 2 ? 2 : 0) : b.h - b.mh >= BLD_CAST ? 0 : 4;
+      let B = buckets.get(k);
+      if (!B) buckets.set(k, (B = { bm: new Mesh(true), win: [], cast: k < 4 }));
+      return B;
+    };
     for (const b of blds) {
+      const { bm, win } = bucket(b);
       const rings = [b.poly.outer, ...b.poly.holes].map((r) => r.map((q) => [q[0] * m, q[1] * m]));
       const outer = rings[0];
       let gmin = Infinity, gsum = 0;
@@ -1035,8 +1052,15 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
         for (let k = 0; k < tris.length; k += 3) bm.tri(i0 + tris[k], i0 + tris[k + 1], i0 + tris[k + 2], 0, ny, 0);
       }
     }
-    result.bld = bm.out(transfer);
-    if (result.bld) { result.bld.win = new Float32Array(win); transfer.push(result.bld.win.buffer); }
+    result.blds = [];
+    for (const B of buckets.values()) {
+      const o = B.bm.out(transfer);
+      if (!o) continue;
+      o.win = new Float32Array(B.win); transfer.push(o.win.buffer);
+      o.cast = B.cast;
+      result.blds.push(o);
+    }
+    if (!result.blds.length) result.blds = null;
   }
 
 

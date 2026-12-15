@@ -10,6 +10,7 @@
 
 import * as THREE from 'three';
 import { VTYPES, CAR_COL, LOD_NEAR, hexLin, tab } from './common.js';
+const PARK_FAR = 900; // m: além disso os carros estacionados não são desenhados
 import { vehicleGeo, shadowTex } from './life.js';
 import { tag } from '../debug/inspect.js';
 
@@ -121,7 +122,9 @@ export const parkedLayer = {
       if (!b) st.built.set(c, (b = build(c)));
     }
     for (const [c, b] of st.built) {
-      const vis = world.visible.has(c);
+      // além de ~900 m um carro tem poucos pixels: o bloco inteiro de estacionados some (eram >1 M triângulos)
+      const d = b.sphere.center.distanceTo(cam);
+      const vis = world.visible.has(c) && d < PARK_FAR + 0.71 * b.sphere.radius; // raio da esfera = lado do bloco
       b.g.visible = vis;
       if (!vis) continue;
       if (b.fill !== fill) {
@@ -130,7 +133,7 @@ export const parkedLayer = {
         b.shadow.count = below(b.shRank, fill);
       }
       // de longe só a pintura: rodas, vidros e sombra não aparecem
-      const near = b.sphere.center.distanceTo(cam) < LOD_NEAR + b.sphere.radius;
+      const near = d < LOD_NEAR + b.sphere.radius;
       b.shadow.visible = near;
       for (const s of b.sets) s.detail.visible = near;
     }

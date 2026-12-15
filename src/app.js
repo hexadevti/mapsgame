@@ -5,11 +5,12 @@
 import * as THREE from 'three';
 import { CITIES } from './cities.js';
 import { World } from './engine/world.js';
-import { atmo, makeSkyMaterial, skyLayer, fogLayer, cloudShadowLayer, reflectLayer, windowsLayer } from './layers/atmosphere.js';
+import { atmo, atmoOpts, makeSkyMaterial, skyLayer, fogLayer, cloudShadowLayer, reflectLayer, windowsLayer } from './layers/atmosphere.js';
 import { rainFx } from './layers/rain.js'; // chuva fora da lista de camadas por ora: só dia de sol
 import { toneLayer, vignetteLayer, flareLayer } from './layers/camera-fx.js';
 import { LayerManager } from './layers/manager.js';
-import { roadsLayer, roadMapLayer, trafficDebugLayer, roadTypeLayers, riverBedLayer, airportLayer, sidewalkLayer, vegLayer, satGroundLayer } from './layers/roads.js';
+// sidewalkLayer fica fora da lista enquanto a calçada não é refeita: vazia, ela só refazia os blocos z16
+import { roadsLayer, roadMapLayer, trafficDebugLayer, roadTypeLayers, riverBedLayer, airportLayer, vegLayer, satGroundLayer } from './layers/roads.js';
 import { heightsLayer, overtureLayer } from './layers/buildings.js';
 import { parkedLayer } from './life/parked.js';
 import { lightingLayer, powerLayer } from './layers/lighting.js';
@@ -80,8 +81,16 @@ attrib.className = 'hidden';
 attrib.innerHTML = '© <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> · <a href="https://openfreemap.org" target="_blank" rel="noopener">OpenFreeMap</a> · Relevo: Mapzen/AWS · Imagens: Esri, Maxar, Earthstar Geographics';
 document.body.appendChild(attrib);
 
-const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, reversedDepthBuffer: true, powerPreference: 'high-performance' });
-renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+// Qualidade leve (camada "Qualidade leve", em Desempenho): sem suavização de bordas (MSAA), no
+// máximo 1 pixel por pixel da tela (pode descer até 0,5), sombras 1024² e gramado só com as manchas grandes.
+// O MSAA só se escolhe ao criar o contexto WebGL, então trocar o preset recarrega a página (a vista volta igual).
+const LITE = (() => {
+  try { return JSON.parse(localStorage.getItem('mapsgame.layers.v1') || '{}').lite === true; } catch { return false; }
+})();
+atmoOpts.lite = LITE;
+const DPR = Math.min(window.devicePixelRatio || 1, LITE ? 1 : 2);
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: !LITE, reversedDepthBuffer: true, powerPreference: 'high-performance' });
+renderer.setPixelRatio(DPR);
 renderer.shadowMap.enabled = true;
 renderer.shadowMap.type = THREE.PCFShadowMap;
 // cada luz decide quando refazer o próprio mapa (shadow.autoUpdate = false + needsUpdate)
@@ -92,9 +101,12 @@ scene.background = HORIZON;
 scene.fog = new THREE.Fog(HORIZON, 3000, 12000);
 const camera = new THREE.PerspectiveCamera(FOV, 1, 0.5, 30000);
 
-// céu em degradê (desenhado primeiro, sem profundidade)
+// céu: desenhado POR ÚLTIMO entre os opacos, com teste de profundidade — o shader dele (cirros + nuvens, dezenas
+// de ruídos por pixel) só roda onde o céu aparece, não embaixo de prédio e chão. A esfera fica entre a neblina
+// cheia (fog.far) e o plano de corte (camera.far = 1,1×), então tapa só o que já é 100% neblina.
 const sky = new THREE.Mesh(new THREE.SphereGeometry(1, 48, 24), makeSkyMaterial());
-sky.renderOrder = -1;
+sky.renderOrder = 1e6;
+sky.material.depthTest = true;
 sky.frustumCulled = false;
 tag(sky, 'sky');
 scene.add(sky);
@@ -104,8 +116,10 @@ const hemi = new THREE.HemisphereLight('#e9f0fa', '#8a8272', 0.62 * Math.PI);
 scene.add(hemi);
 const sun = new THREE.DirectionalLight('#fff3df', 0.95 * Math.PI);
 sun.castShadow = true;
-// mapa grande e filtro mínimo: sombra de borda definida (só é refeito quando a vista muda)
-const SHADOW_RES = renderer.capabilities.maxTextureSize >= 8192 ? 4096 : 2048;
+// mapa 2048² e filtro mínimo (só é refeito quando a vista muda). Era 4096²: 4× os pixels a preencher a cada
+// refeita e 64 MB por cascata; com a cascata de perto (~80 m de lado na rua) 2048 ainda dá ~4 cm por texel.
+// ?shadow=4096 volta à definição alta.
+const SHADOW_RES = Math.min(renderer.capabilities.maxTextureSize, Number(new URLSearchParams(location.search).get('shadow')) || (LITE ? 1024 : 2048));
 sun.shadow.mapSize.set(SHADOW_RES, SHADOW_RES);
 sun.shadow.bias = 0;
 sun.shadow.normalBias = 0;
@@ -132,6 +146,7 @@ const TIME_STORE = 'mapsgame.time.v1';
 let sceneLat = -23, timeH = 10, timePlay = false;
 try { const t = parseFloat(localStorage.getItem(TIME_STORE)); if (t >= 0 && t < 24) timeH = t; } catch { /* sem armazenamento */ }
 { const t = parseFloat(new URLSearchParams(location.search).get('t')); if (t >= 0 && t < 24) timeH = t; } // link com a hora
+const sunDirty = new Set(); // luzes cuja sombra ainda não acompanhou o sol
 function updateSun() {
   const phi = sceneLat * DEG, H = (timeH - 12) * 15 * DEG;
   const sd = Math.sin(DECL), cd = Math.cos(DECL), sp = Math.sin(phi), cp = Math.cos(phi);
@@ -141,7 +156,7 @@ function updateSun() {
   else LIGHT_DIR.set(-SUN_DIR.x, 0.2 - 0.8 * SUN_DIR.y, -SUN_DIR.z).normalize();
   atmo.uNight.value = sstep(-0.07, -0.21, SUN_DIR.y);
   atmo.uLamp.value = sstep(0.02, -0.1, SUN_DIR.y); // janelas só aparecem do pôr do sol em diante
-  shadowAt = null;
+  sunDirty.add(sun).add(sunNear); // as sombras seguem o sol no ritmo de updateSunAndView
 }
 atmo.uSunDir.value = LIGHT_DIR;
 
@@ -166,14 +181,18 @@ let lastGround = 0;
 // ---------------------------------------------------------------- câmera livre
 const UP = new THREE.Vector3(0, 1, 0);
 const tmpV = new THREE.Vector3();
-function axes(heading, pitch) {
+// `out` reaproveitado (AX1/AX2) nos caminhos de todo quadro: sem Vector3 novo por quadro para o GC
+const newAxes = () => ({ f: new THREE.Vector3(), r: new THREE.Vector3(), u: new THREE.Vector3() });
+const AX1 = newAxes(), AX2 = newAxes();
+function axes(heading, pitch, out = newAxes()) {
   const h = heading * DEG, p = pitch * DEG;
-  const f = new THREE.Vector3(Math.sin(h) * Math.cos(p), Math.sin(p), -Math.cos(h) * Math.cos(p));
-  const r = new THREE.Vector3(Math.cos(h), 0, Math.sin(h));
-  return { f, r, u: new THREE.Vector3().crossVectors(r, f) };
+  out.f.set(Math.sin(h) * Math.cos(p), Math.sin(p), -Math.cos(h) * Math.cos(p));
+  out.r.set(Math.cos(h), 0, Math.sin(h));
+  out.u.crossVectors(out.r, out.f);
+  return out;
 }
 function applyCamera() {
-  const { f } = axes(cam.heading, cam.pitch);
+  const { f } = axes(cam.heading, cam.pitch, AX1);
   camera.position.copy(cam.pos);
   camera.lookAt(tmpV.copy(cam.pos).add(f));
   camera.updateMatrixWorld();
@@ -210,6 +229,7 @@ function fallbackAnchor(clientX, clientY) {
 let camDrag = null;
 const camZoom = new THREE.Vector3();
 const camVel = new THREE.Vector3();
+const camWant = new THREE.Vector3(), camZoomStep = new THREE.Vector3(); // rascunho do updateCam (sem alocar por quadro)
 canvas.addEventListener('contextmenu', (e) => e.preventDefault());
 canvas.addEventListener('mousedown', (e) => { if (e.button === 1) e.preventDefault(); });
 canvas.addEventListener('pointerdown', (e) => {
@@ -297,13 +317,13 @@ function updateCam(dt) {
   }
   const flatFwd = ctrl ? 0 : ay, flatSide = ctrl ? 0 : ax;
   const speed = Math.max(8, Math.min(400, camHeight() * 0.9)) * (keys.has('ShiftLeft') || keys.has('ShiftRight') ? 3 : 1);
-  const { f, r } = axes(cam.heading, cam.pitch);
-  const { f: hf, r: hr } = axes(cam.heading, 0);
-  const want = new THREE.Vector3().addScaledVector(f, fwd).addScaledVector(r, side).addScaledVector(UP, up)
+  const { f, r } = axes(cam.heading, cam.pitch, AX1);
+  const { f: hf, r: hr } = axes(cam.heading, 0, AX2);
+  const want = camWant.set(0, 0, 0).addScaledVector(f, fwd).addScaledVector(r, side).addScaledVector(UP, up)
     .addScaledVector(hf, flatFwd).addScaledVector(hr, flatSide).multiplyScalar(speed);
   camVel.lerp(want, 1 - Math.exp(-dt * 10));
   const zs = 1 - Math.exp(-dt * 14);
-  const zoomStep = camZoom.clone().multiplyScalar(zs);
+  const zoomStep = camZoomStep.copy(camZoom).multiplyScalar(zs);
   camZoom.sub(zoomStep);
   // setas mantêm a altura em relação ao chão (segue o relevo), inclusive no deslize ao soltar;
   // qualquer outro comando (WASD/QE, zoom, arrasto) devolve o controle livre da altura
@@ -326,18 +346,19 @@ function updateCam(dt) {
 // Cada caixa só é refeita quando a câmera anda o bastante ou o mundo muda.
 let shadowAt = null;
 const shadowFit = new Map();
+const shRight = new THREE.Vector3(), shUp = new THREE.Vector3(), shP = new THREE.Vector3();
 function fitShadow(light, B, g, force) {
-  const { f } = axes(cam.heading, 0);
+  const { f } = axes(cam.heading, 0, AX2);
   const fx = cam.pos.x + f.x * B * 0.45, fz = cam.pos.z + f.z * B * 0.45;
   const fy = world.heightAt(fx, fz) ?? g;
   const prev = shadowFit.get(light);
   if (!force && prev && Math.hypot(fx - prev.x, fz - prev.z) < B * 0.05 && Math.abs(B - prev.B) < B * 0.15 && Math.abs(fy - prev.y) < Math.max(2, B * 0.03)) return;
   const texel = (2 * B) / light.shadow.mapSize.x;
   // a sombra acompanha a luz direta (sol ou lua)
-  const right = new THREE.Vector3().crossVectors(UP, LIGHT_DIR);
+  const right = shRight.crossVectors(UP, LIGHT_DIR);
   if (right.lengthSq() < 1e-8) right.set(1, 0, 0); else right.normalize(); // luz a pino
-  const up2 = new THREE.Vector3().crossVectors(LIGHT_DIR, right);
-  const p = new THREE.Vector3(fx, fy, fz);
+  const up2 = shUp.crossVectors(LIGHT_DIR, right);
+  const p = shP.set(fx, fy, fz);
   // centro preso à grade de texels: a sombra não "ferve" quando a caixa anda
   const a = Math.round(p.dot(right) / texel) * texel, b = Math.round(p.dot(up2) / texel) * texel, c = p.dot(LIGHT_DIR);
   const target = right.multiplyScalar(a).addScaledVector(up2, b).addScaledVector(LIGHT_DIR, c);
@@ -351,13 +372,26 @@ function fitShadow(light, B, g, force) {
   light.shadow.needsUpdate = true;
   shadowFit.set(light, { x: fx, z: fz, y: fy, B });
 }
+let shadowForceT = 0;
+const shadowSunT = new Map();
 function updateSunAndView(g) {
   const hAbove = Math.max(0, cam.pos.y - g);
-  const force = world.changed || !shadowAt;
-  world.changed = false;
+  // bloco chegando/trocando refaz as duas cascatas inteiras (4096²): no máximo 4×/s, o resto espera a próxima
+  const now = performance.now();
+  const force = !shadowAt || (world.changed && now - shadowForceT > 250);
+  if (force) { world.changed = false; shadowForceT = now; sunDirty.clear(); }
   shadowAt = true;
-  fitShadow(sun, Math.min(900, Math.max(160, hAbove * 1.3 + 160)), g, force);
-  fitShadow(sunNear, Math.min(160, Math.max(40, hAbove * 0.5 + 40)), g, force);
+  // sol andando (hora correndo: 6°/s): a cascata perto segue a cada 100 ms e a longe a cada 250 ms, nunca as duas
+  // no mesmo quadro — refazer as duas (4096²) todo quadro derrubava o FPS
+  let fNear = force, fFar = force;
+  if (!force && sunDirty.size) {
+    if (sunDirty.has(sunNear) && now - (shadowSunT.get(sunNear) ?? 0) > 100) fNear = true;
+    else if (sunDirty.has(sun) && now - (shadowSunT.get(sun) ?? 0) > 250) fFar = true;
+  }
+  if (fNear) { sunDirty.delete(sunNear); shadowSunT.set(sunNear, now); }
+  if (fFar) { sunDirty.delete(sun); shadowSunT.set(sun, now); }
+  fitShadow(sun, Math.min(900, Math.max(160, hAbove * 1.3 + 160)), g, fFar);
+  fitShadow(sunNear, Math.min(160, Math.max(40, hAbove * 0.5 + 40)), g, fNear);
   // neblina e planos de corte acompanham a altura
   const far = Math.min(16000, 11000 + hAbove * 1.5);
   scene.fog.near = far * 0.22; scene.fog.far = far;
@@ -365,12 +399,12 @@ function updateSunAndView(g) {
   if (Math.abs(camera.near - near) > camera.near * 0.1 || camera.far !== far * 1.1) {
     camera.near = near; camera.far = far * 1.1; camera.updateProjectionMatrix();
   }
-  sky.scale.setScalar(far * 0.9);
+  sky.scale.setScalar(far * 1.06); // faces da esfera (24 anéis) chegam a 0,991× o raio: ainda além de fog.far
   sky.position.copy(cam.pos);
 }
 
 // ---------------------------------------------------------------- resolução adaptativa
-const adaptRes = { max: Math.min(window.devicePixelRatio || 1, 2), min: Math.max(0.6, Math.min(window.devicePixelRatio || 1, 2) * 0.5), dts: [], t: 0, fast: 0, lastDown: 0 };
+const adaptRes = { max: DPR, min: LITE ? 0.5 : Math.max(0.6, DPR * 0.5), dts: [], t: 0, fast: 0, lastDown: 0 };
 function adaptResolution(now, rawDt) {
   adaptRes.dts.push(rawDt);
   if (now - adaptRes.t < 1500) return;
@@ -425,7 +459,7 @@ function cloudCover(T) { // T = horas desde o começo do cenário
 function updateClouds(dt) {
   wx.realT += dt;
   const T = wx.day * 24 + timeH;
-  const cover = (atmo.uCloudCover.value = wx.fixed ?? cloudCover(T));
+  const cover = (atmo.uCloudCover.value = cloudsOn ? wx.fixed ?? cloudCover(T) : 0);
   // céu fechado a partir de ~55% de nuvens; chove quando passa de ~66% (nuvem grossa e contínua)
   atmo.uOvercast.value = sstep(0.55, 0.82, cover);
   atmo.uRain.value = rainFx.on ? sstep(0.66, 0.82, cover) : 0;
@@ -435,16 +469,56 @@ function updateClouds(dt) {
   atmo.uCloudEvo.value = wx.realT * 0.002 + T * 0.12;
 }
 rollWeather();
+// camada "Nuvens" (desligada por enquanto): sem ela o céu fica limpo, sem cirros, sem sombra de nuvem e sem chuva,
+// e os shaders pulam todo o ruído das nuvens (cada pixel do céu fazia ~15 oitavas de ruído)
+let cloudsOn = false;
+const cloudsLayer = {
+  id: 'clouds', group: 'Céu e ar', name: 'Nuvens', default: false,
+  desc: 'nuvens e cirros no céu, que mudam com o clima do dia; o céu fechado traz a chuva. Desligada, o céu fica limpo e a GPU não calcula nada das nuvens',
+  enable: () => { cloudsOn = true; },
+  disable: () => { cloudsOn = false; },
+};
 timeRange.addEventListener('input', () => setTime(parseFloat(timeRange.value)));
 timeRange.addEventListener('change', () => timeRange.blur()); // devolve o teclado para a câmera
 timePlayBtn.addEventListener('click', (e) => { e.currentTarget.blur(); setTimePlay(!timePlay); });
 setTime(timeH, false);
 
 const layersPanel = $('layers-panel');
+// ---------------------------------------------------------------- sombras (camadas)
+// Desligar tira a passada de sombra inteira (e solta os mapas 4096² da memória). Ligar/desligar recompila os
+// materiais uma vez (o three monta o shader com ou sem sombra): um engasgo curto na troca, nada depois.
+const shadowOpt = { on: true, near: true };
+function applyShadows() {
+  const on = shadowOpt.on, near = on && shadowOpt.near;
+  renderer.shadowMap.enabled = on;
+  sun.castShadow = on; sunNear.castShadow = near;
+  for (const l of [sun, sunNear]) if (!l.castShadow && l.shadow.map) { l.shadow.map.dispose(); l.shadow.map = null; }
+  shadowAt = null; // ao religar, as caixas e os mapas são refeitos na hora
+}
+const shadowLayer = {
+  id: 'sunShadow', group: 'Céu e ar', name: 'Sombras do sol', default: true,
+  desc: 'sombra de prédios, árvores, postes e relevo projetada pelo sol (ou pela lua). Desligada, a GPU deixa de redesenhar a cena para os mapas de sombra: bom ganho de FPS em máquina fraca',
+  enable: () => { shadowOpt.on = true; applyShadows(); },
+  disable: () => { shadowOpt.on = false; applyShadows(); },
+};
+const liteLayer = {
+  id: 'lite', group: 'Desempenho', name: 'Qualidade leve', default: false,
+  desc: 'para placas de vídeo mais fracas: sem suavização de bordas, resolução até 1× a da tela, sombras em 1024² e gramado sem os detalhes finos. Trocar recarrega a página (a vista continua onde estava)',
+  enable: () => { if (!LITE) setTimeout(reloadKeepingView, 0); },
+  disable: () => { if (LITE) setTimeout(reloadKeepingView, 0); },
+};
+function reloadKeepingView() { savePose(); location.reload(); }
+const shadowNearLayer = {
+  id: 'sunShadowNear', group: 'Céu e ar', parent: 'sunShadow', name: 'Sombra detalhada perto da câmera', default: true,
+  desc: 'segundo mapa de sombra, só nos ~40–160 m em volta da câmera: bordas nítidas de perto. Desligada, fica só a sombra geral (mais borrada de perto) e a GPU desenha a cena uma vez a menos quando a sombra é refeita',
+  enable: () => { shadowOpt.near = true; applyShadows(); },
+  disable: () => { shadowOpt.near = false; applyShadows(); },
+};
+
 const layers = new LayerManager({
   THREE, scene, renderer, camera, world, sky, sun, hemi, keys, cam, sunDir: SUN_DIR, lightDir: LIGHT_DIR,
   active: () => state === 'exploring', hour: () => timeH,
-}, layersPanel).add(roadsLayer, ...roadTypeLayers, roadMapLayer, riverBedLayer, airportLayer, sidewalkLayer, vegLayer, satGroundLayer, heightsLayer, overtureLayer, skyLayer, fogLayer, cloudShadowLayer, reflectLayer, windowsLayer, toneLayer, vignetteLayer, flareLayer, ...lifeLayers, parkedLayer, lightingLayer, powerLayer, trafficDebugLayer);
+}, layersPanel).add(roadsLayer, ...roadTypeLayers, roadMapLayer, riverBedLayer, airportLayer, vegLayer, satGroundLayer, heightsLayer, overtureLayer, skyLayer, fogLayer, shadowLayer, shadowNearLayer, cloudsLayer, cloudShadowLayer, reflectLayer, windowsLayer, toneLayer, vignetteLayer, flareLayer, ...lifeLayers, parkedLayer, lightingLayer, powerLayer, trafficDebugLayer, liteLayer);
 const toggleLayers = () => layersPanel.classList.toggle('hidden');
 const trafficPanel = initTrafficPanel($('traffic-panel'), [roadMapLayer, trafficDebugLayer].map((l) => ({ ...l, get: () => layers.on.has(l.id), set: (on) => layers.set(l.id, on) })));
 $('layers-btn').addEventListener('click', (e) => { e.currentTarget.blur(); toggleLayers(); });
@@ -509,11 +583,36 @@ function updateVehHint() {
 }
 
 // ---------------------------------------------------------------- laço
-const stats = new URLSearchParams(location.search).has('stats') ? document.body.appendChild(Object.assign(document.createElement('div'), { id: 'stats3d' })) : null;
-let last = performance.now(), loadT0 = 0, frames = 0, fpsT = last, fps = 0;
+// medidor no canto: FPS e o pior quadro do último meio segundo; com ?stats, também draws, triângulos e blocos.
+// O texto só muda 2×/s (mexer no DOM a cada quadro também custa).
+const statsFull = new URLSearchParams(location.search).has('stats');
+const stats = document.body.appendChild(Object.assign(document.createElement('div'), { id: 'stats3d' }));
+let last = performance.now(), loadT0 = 0, frames = 0, fpsT = last, fps = 0, worstDt = 0, wuT = 0, wuPose = NaN;
+// ?stats: onde vai o tempo. CPU por etapa (média do meio segundo), GPU de verdade (consulta de tempo da placa,
+// quando o navegador dá) e, a cada 2 s, os triângulos por tipo de objeto (antes do recorte pela câmera).
+const prof = statsFull ? { cpu: { cam: 0, upd: 0, pump: 0, sol: 0, camadas: 0, render: 0, total: 0 }, n: 0, gpu: 0, gn: 0, q: [], shadow: 0, tris: '', trisT: 0 } : null;
+const glx = renderer.getContext(), tq = prof && glx.getExtension('EXT_disjoint_timer_query_webgl2');
+let pT = 0;
+const pmark = (k) => { if (!prof) return; const t = performance.now(); prof.cpu[k] += t - pT; pT = t; };
+function trisByKind() {
+  const m = new Map(), sh = new Map();
+  scene.traverseVisible((o) => {
+    if (!(o.isMesh || o.isLine || o.isPoints) || !o.geometry) return;
+    const g = o.geometry, base = (g.index ? g.index.count : g.attributes.position?.count ?? 0) / 3;
+    const n = base * (o.isInstancedMesh ? o.count : 1);
+    let k = null; for (let q = o; q && !k; q = q.parent) k = q.userData.src;
+    k ??= o.name || o.type;
+    m.set(k, (m.get(k) || 0) + n);
+    if (o.castShadow) sh.set(k, (sh.get(k) || 0) + n);
+  });
+  const fmt = (mp) => [...mp].sort((a, b) => b[1] - a[1]).slice(0, 6).map(([k, n]) => `${k} ${(n / 1e6).toFixed(2)}M`).join(' · ');
+  return `tri: ${fmt(m)}\nsombra (×2 cascatas): ${fmt(sh)}`;
+}
 renderer.setAnimationLoop(() => {
-  if (state !== 'exploring' && state !== 'loading') return;
+  if (state !== 'exploring' && state !== 'loading') { stats.hidden = true; return; }
+  stats.hidden = false;
   const now = performance.now();
+  pT = now;
   const rawDt = now - last;
   const dt = Math.min(0.1, rawDt / 1000);
   last = now;
@@ -524,9 +623,18 @@ renderer.setAnimationLoop(() => {
   }
   const g = groundAt(cam.pos.x, cam.pos.z);
   if (world.heightAt(cam.pos.x, cam.pos.z) != null) lastGround = g;
+  pmark('cam');
   applyCamera(); // a matriz da câmera em dia: o mundo monta só o que ela enxerga
-  world.update(cam.pos, g, cam.heading, cam.pitch, camera);
+  // quadtree: refeito com a câmera andando (até ~15×/s) ou a cada 200 ms parado; na carga, todo quadro
+  const pose = cam.pos.x + cam.pos.y * 7 + cam.pos.z * 13 + cam.heading * 17 + cam.pitch * 19;
+  const moved = Math.abs(pose - wuPose) > 0.05;
+  if (state === 'loading' || now - wuT > (moved ? 66 : 200)) {
+    wuT = now; wuPose = pose;
+    world.update(cam.pos, g, cam.heading, cam.pitch, camera);
+  }
+  pmark('upd');
   world.pump();
+  pmark('pump');
   if (now < safeUntil && now - safeT > 200) { // abertura: tira a câmera de dentro de prédio/morro enquanto os blocos chegam
     safeT = now;
     if (state === 'exploring' && (keys.size || camDrag || vcam || camZoom.lengthSq() > 0.01)) safeUntil = 0; // o usuário assumiu
@@ -535,14 +643,41 @@ renderer.setAnimationLoop(() => {
   applyCamera(); updateVehHint();
   updateSunAndView(g);
   atmo.uTime.value += dt; updateClouds(dt); atmo.uFogBase.value = g; atmo.uFogFar.value = scene.fog.far;
+  pmark('sol');
   layers.update(dt);
+  pmark('camadas');
+  if (prof && (sun.shadow.needsUpdate || sunNear.shadow.needsUpdate)) prof.shadow++;
+  let gq = null;
+  if (tq && prof.q.length < 4) { gq = glx.createQuery(); glx.beginQuery(tq.TIME_ELAPSED_EXT, gq); }
   renderer.render(scene, camera);
+  if (gq) { glx.endQuery(tq.TIME_ELAPSED_EXT); prof.q.push(gq); }
+  pmark('render');
+  if (prof) {
+    prof.cpu.total += performance.now() - now; prof.n++;
+    while (prof.q.length && glx.getQueryParameter(prof.q[0], glx.QUERY_RESULT_AVAILABLE)) {
+      const q = prof.q.shift();
+      if (!glx.getParameter(tq.GPU_DISJOINT_EXT)) { prof.gpu += glx.getQueryParameter(q, glx.QUERY_RESULT) / 1e6; prof.gn++; }
+      glx.deleteQuery(q);
+    }
+  }
 
   frames++;
-  if (now - fpsT > 1000) { fps = Math.round((frames * 1000) / (now - fpsT)); frames = 0; fpsT = now; }
-  if (stats) {
+  if (rawDt > worstDt) worstDt = rawDt;
+  if (now - fpsT > 500) {
+    fps = Math.round((frames * 1000) / (now - fpsT)); frames = 0; fpsT = now;
     const i = renderer.info.render;
-    stats.textContent = `${fps} fps · ${i.calls} draws · ${(i.triangles / 1e6).toFixed(2)} M tri · px ${renderer.getPixelRatio().toFixed(2)} · blocos ${world.visible.size}/${world.chunks.size} · faltam ${world.missing}`;
+    stats.textContent = `${fps} fps · pior ${worstDt.toFixed(0)} ms` + (statsFull ? ` · ${i.calls} draws · ${(i.triangles / 1e6).toFixed(2)} M tri · px ${renderer.getPixelRatio().toFixed(2)} · blocos ${world.visible.size}/${world.chunks.size} · faltam ${world.missing}` : '');
+    stats.classList.toggle('slow', fps < 30);
+    worstDt = 0;
+    if (prof && prof.n) {
+      const c = prof.cpu, n = prof.n, f = (k) => (c[k] / n).toFixed(1);
+      if (now - prof.trisT > 2000) { prof.trisT = now; prof.tris = trisByKind(); }
+      stats.textContent += `\nCPU ${f('total')} ms = câmera ${f('cam')} · quadtree ${f('upd')} · blocos chegando ${f('pump')} · sol/sombra ${f('sol')} · camadas ${f('camadas')} · render ${f('render')}`
+        + `\nGPU ${tq ? (prof.gn ? (prof.gpu / prof.gn).toFixed(1) + ' ms' : '…') : 'sem medição neste navegador'} · sombras refeitas ${(prof.shadow * 2).toFixed(0)}/s`
+        + `\n${prof.tris}`;
+      for (const k in c) c[k] = 0;
+      prof.n = 0; prof.gpu = 0; prof.gn = 0; prof.shadow = 0;
+    }
   }
   if (now - healthT > 500) { healthT = now; health = glLost ? { level: 'error', text: 'A placa de vídeo reiniciou o 3D (contexto WebGL perdido) — recarregue a página se a imagem não voltar' } : world.health(); }
   if (state === 'loading') {
