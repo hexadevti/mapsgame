@@ -378,7 +378,9 @@ function updateSunAndView(g) {
   const hAbove = Math.max(0, cam.pos.y - g);
   // bloco chegando/trocando refaz as duas cascatas inteiras (4096²): no máximo 4×/s, o resto espera a próxima
   const now = performance.now();
-  const force = !shadowAt || (world.changed && now - shadowForceT > 250);
+  // carregando: a leva de blocos troca o tempo todo, então espera 1 s entre refeitas (a sombra fica um instante
+  // atrasada nas bordas); assentou, volta aos 250 ms
+  const force = !shadowAt || (world.changed && now - shadowForceT > (world.loading ? 1000 : 250));
   if (force) { world.changed = false; shadowForceT = now; sunDirty.clear(); }
   shadowAt = true;
   // sol andando (hora correndo: 6°/s): a cascata perto segue a cada 100 ms e a longe a cada 250 ms, nunca as duas

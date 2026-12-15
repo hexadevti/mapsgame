@@ -19,6 +19,7 @@ const SPLIT_MAX = (() => { const v = typeof location === 'undefined' ? NaN : par
 const HOT_K = 3;             // um ponto de interesse (world.hot) pesa como a câmera HOT_K× mais longe: detalhe máximo até ~450 m dele
 const MAX_CACHED = 80;      // blocos guardados (visíveis ou não) antes de descartar os mais antigos
 const BUILD_BUDGET_MS = 6;   // tempo por quadro para transformar blocos recebidos em malhas
+const PUMP_MAX = 2;          // e no máximo isso de blocos por quadro (z16 conta 2)
 const STALL_MS = 20000;      // bloco montando há mais que isso: avisa na tela
 const HUNG_MS = 180000;      // e há mais que isso: o worker é dado como travado e reiniciado
 
@@ -30,6 +31,7 @@ export class World {
   constructor(scene, renderer) {
     this.root = new THREE.Group();
     scene.add(this.root);
+    this.renderer = renderer;
     this.chunks = new Map();     // key -> chunk
     this.arrived = [];           // respostas dos workers esperando virar malha
     this.visible = new Set();
@@ -381,6 +383,9 @@ export class World {
     w.postMessage({ type: 'chunk', id, z: l.z, x: l.x, y: l.y, S: b.S, opts });
   }
 
+  /** ainda chegando blocos (faltam pedidos ou respostas esperando virar malha)? */
+  get loading() { return this.missing > 0 || this.arrived.length > 0; }
+
   // transforma respostas em malhas, com limite de tempo por quadro
   pump() {
     const t0 = performance.now();
@@ -389,10 +394,14 @@ export class World {
       for (const { c } of this.arrived) o.set(c, order(c.z, c.x, c.y));
       this.arrived.sort((a, b) => cmpOrder(o.get(a.c), o.get(b.c)));
     }
-    while (this.arrived.length && performance.now() - t0 < BUILD_BUDGET_MS) {
+    // além do tempo, no máximo PUMP_MAX "pesos" por quadro (bloco z16 pesa 2): cada bloco montado manda a textura
+    // do chão (até 1024² com mipmaps) para a GPU já aqui, e vários no mesmo quadro davam picos de 80 ms de GPU
+    let load = 0;
+    while (this.arrived.length && load < PUMP_MAX && performance.now() - t0 < BUILD_BUDGET_MS) {
       const { c, msg } = this.arrived.shift();
       if (c.gen !== this.generation || this.chunks.get(c.key) !== c) { msg.tex?.close?.(); continue; }
       this.buildMeshes(c, msg);
+      load += c.z === MAX_Z ? 2 : 1;
     }
   }
 
@@ -420,6 +429,7 @@ export class World {
     tex.anisotropy = this.aniso;
     tex.wrapS = tex.wrapT = THREE.ClampToEdgeWrapping;
     tex.needsUpdate = true;
+    this.renderer.initTexture(tex); // sobe para a GPU agora (um bloco por vez, ver pump), não no quadro em que o bloco aparece
     const groundMat = new THREE.MeshLambertMaterial({ map: tex, side: THREE.DoubleSide, alphaTest: msg.holes ? 0.5 : 0 });
     groundMat.defines = { A_WATER: 1, A_GRASS: 1 };
     const ground = new THREE.Mesh(geo(msg.ground), groundMat);
