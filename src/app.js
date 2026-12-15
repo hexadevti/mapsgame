@@ -13,7 +13,7 @@ import { roadsLayer, sidewalkLayer, roadMapLayer, trafficDebugLayer, roadTypeLay
 import { heightsLayer, overtureLayer } from './layers/buildings.js';
 import { parkedLayer } from './life/parked.js';
 import { lightingLayer, powerLayer } from './layers/lighting.js';
-import { lifeLayers, trafficSelectedPose, trafficSelected, trafficDebugHide, trafficFollow, trafficWaiting, trafficRoute, startTrip, cancelTrip } from './life/life.js';
+import { lifeLayers, trafficFrame, trafficSelectedPose, trafficSelected, trafficDebugHide, trafficFollow, trafficWaiting, trafficRoute, startTrip, cancelTrip } from './life/life.js';
 import { initMinimap } from './minimap.js';
 import { fetchRoutes, searchPlaces, reversePlace } from './life/trip.js';
 import { initTrafficPanel } from './life/traffic-panel.js';
@@ -654,6 +654,7 @@ renderer.setAnimationLoop(() => {
   const rawDt = now - last;
   const dt = Math.min(0.1, rawDt / 1000);
   last = now;
+  trafficFrame(dt); // relógio do trânsito: antes da câmera que segue o veículo e do desenho dele
   if (state === 'exploring') {
     if (!(vcam && updateVcam(dt))) updateCam(dt);
     adaptResolution(now, rawDt);

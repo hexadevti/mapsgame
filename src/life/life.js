@@ -487,7 +487,7 @@ function installPick(ctx) {
 // ------------------------------------------------------------------------------------------------ conjunto
 // A simulação roda no worker (life/sim-worker.js); aqui ficam as malhas, o painel e a ponte com o mundo.
 const life = { parts: new Set(), kinds: new Set(), ctx: null, region: null, originKey: '', syncT: 0, veh: null, furn: null, trains: null,
-  worker: null, busy: false, acc: 0, frame: null, spare: [], sent: new Map(), furnMsg: null, stats: null, sel: null, path: null, pickEl: null, frustum: new THREE.Frustum(), pm: new THREE.Matrix4(), planes: new Float32Array(24) };
+  worker: null, busy: false, acc: 0, clk: 0, frame: null, spare: [], sent: new Map(), furnMsg: null, stats: null, sel: null, path: null, pickEl: null, frustum: new THREE.Frustum(), pm: new THREE.Matrix4(), planes: new Float32Array(24) };
 const ORDER = ['veh', 'furn', 'trains'];
 // cada item liga e desliga sozinho; a parte (desenho) existe enquanto houver algum item dela ligado
 const PART = { cars: 'veh', motos: 'veh', bus: 'veh', trucks: 'veh', sig: 'furn', signs: 'furn', marks: 'furn', dbg: 'furn', rail: 'trains' };
@@ -615,6 +615,20 @@ function viewFocus(ctx) {
   return _fo;
 }
 
+// segundos de simulação entre o quadro `f` do worker e agora (f.ts e life.clk no mesmo relógio, o da simulação)
+const extOf = (f) => Math.min(0.5, Math.max(0, Math.min(0.3, life.clk - f.ts) * TP.timeScale));
+
+/** UM relógio só, avançado UMA vez por quadro, no começo dele (app.js), antes da câmera que segue o veículo e do
+ *  desenho: os dois leem o mesmo instante. `clk` anda exatamente o tempo que vai para a simulação (o dt do quadro,
+ *  já limitado pela página; nada com o veículo seguido esperando o mapa). Medir pelo relógio real fazia o veículo
+ *  ir além do que a simulação andou num quadro lento e voltar; avançar só no meio do quadro deixava a câmera um
+ *  quadro atrás do veículo, e ele tremia na tela. */
+export function trafficFrame(dt) {
+  if (!life.kinds.size) return;
+  const add = life.wait ? 0 : Math.min(dt, 1 - life.acc);
+  life.clk += add; life.acc += add;
+}
+
 function tick(kind, ctx, dt) {
   if (kind !== KINDS.find((k) => life.kinds.has(k))) return; // um passo por quadro, puxado pelo primeiro item ligado
   const world = ctx.world;
@@ -638,17 +652,16 @@ function tick(kind, ctx, dt) {
   if ((life.syncT -= dt) <= 0) { life.syncT = 0.4; world.hot = routeHot(); syncChunks(world, viewFocus(ctx)); life.wait = mapWait(world); } // no tempo real: a rede acompanha a câmera mesmo com a simulação parada
   // desenha TODO quadro da tela, a partir do último quadro do worker adiantado até agora: o movimento fica liso
   // mesmo quando a simulação anda mais devagar que a tela (muitos veículos, rede sendo refeita)
-  const now = performance.now(), f = life.frame;
-  if (f) { const ext = Math.min(0.5, Math.max(0, Math.min(0.3, (now - f.ts) / 1000) * TP.timeScale)); life.veh?.apply(f, ext); life.trains?.apply(f, ext); }
-  if (life.wait) { if (f) f.ts += dt * 1000; life.acc = 0; return; } // veículo seguido na borda do mapa: tudo parado (o desenho também) até a rede de lá chegar
-  life.acc = Math.min(1, life.acc + dt);
+  const f = life.frame; // o relógio deste quadro já andou (trafficFrame, no começo do quadro)
+  if (f) { const ext = extOf(f); life.veh?.apply(f, ext); life.trains?.apply(f, ext); }
+  if (life.wait) return; // veículo seguido na borda do mapa: tudo parado (o desenho também) até a rede de lá chegar
   if (life.busy) return; // o worker ainda está no passo anterior: o tempo fica para o próximo
   const h = ctx.hour ? ctx.hour() : 12, cam = ctx.camera.position, focus = viewFocus(ctx), sunY = ctx.sunDir ? ctx.sunDir.y : 1;
   const night = Math.min(1, Math.max(0, (0.06 - sunY) / 0.14));
   life.frustum.setFromProjectionMatrix(life.pm.multiplyMatrices(ctx.camera.projectionMatrix, ctx.camera.matrixWorldInverse));
   life.frustum.planes.forEach((p, i) => { life.planes[i * 4] = p.normal.x; life.planes[i * 4 + 1] = p.normal.y; life.planes[i * 4 + 2] = p.normal.z; life.planes[i * 4 + 3] = p.constant; });
   const b = life.spare.pop() || null; life.busy = true;
-  post({ type: 'step', dt: life.acc, ts: now, h, cam: { x: cam.x, y: cam.y, z: cam.z }, focus: { x: focus.x, y: focus.y, z: focus.z }, planes: life.planes, night, bufs: b },
+  post({ type: 'step', dt: life.acc, ts: life.clk, h, cam: { x: cam.x, y: cam.y, z: cam.z }, focus: { x: focus.x, y: focus.y, z: focus.z }, planes: life.planes, night, bufs: b },
     b ? Object.values(b).map((a) => a.buffer) : []);
   life.acc = 0;
 }
@@ -732,7 +745,7 @@ export function trafficRoute() {
 /** onde está agora o veículo escolhido, adiantado como o desenho dele: { x, y, z, yaw, g (rampa), v, L, kind } ou null */
 export function trafficSelectedPose() {
   const i = life.sel?.info, p = i?.pose, f = life.frame; if (!p) return null;
-  const ext = f ? Math.min(0.5, Math.max(0, Math.min(0.3, (performance.now() - f.ts) / 1000) * TP.timeScale)) : 0, d = (p[5] * ext) / Math.hypot(1, p[4]);
+  const ext = f ? extOf(f) : 0, d = (p[5] * ext) / Math.hypot(1, p[4]);
   return { x: p[0] + Math.sin(p[3]) * d, y: p[1] + p[4] * d, z: p[2] + Math.cos(p[3]) * d, yaw: p[3], g: p[4], v: p[5], L: p[6], kind: i.kind };
 }
 /** números do último quadro do worker */
