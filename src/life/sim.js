@@ -1130,7 +1130,7 @@ function buildFurniture(net, R, kinds, cx, cz, rad) {
         if (e.dead) continue;
         if (en.zebra && kMark) {
           // faixa de pedestres (listras ao longo da via) e, para quem chega, a linha de retenção antes dela
-          // largura do ASFALTO ali (pv: onde a faixa de estacionamento some, C1, o leito estreita e a calçada avança), não a nominal
+          // largura do ASFALTO ali (pv: fração da seção nominal, onde a via estreita), não a nominal
           // A pintura é assentada NO asfalto: cada listra é uma malha que segue o eixo (curva e greide, amostrado a cada
           // ≤0,75 m ao longo do braço) e a seção (cota da borda = eixo + caimento DP/DM, reta do eixo a cada borda, a
           // mesma regra de roads.js → yAt), com uma quebra no eixo, onde a seção muda de caimento. Um quadrilátero plano
@@ -1162,14 +1162,14 @@ function buildFurniture(net, R, kinds, cx, cz, rad) {
         if (n.ctl && en.ph >= 0) {
           if (!kSig) continue;
           // semáforo: coluna na calçada, braço sobre a pista, grupo focal no braço e repetidor na coluna
-          const A = approach(en, en.sl + 0.4, lat), reach = Math.min(lat + (e.ow ? 0 : -e.w / 4), 7.5), H = 6.1;
+          const A = approach(en, Math.max(en.sl + 0.4, (en.cd || 0) + 0.6), lat), reach = Math.min(lat + (e.ow ? 0 : -e.w / 4), 7.5), H = 6.1;
           poles.box(A.x, A.y + H / 2, A.z, 0.09, H / 2, 0.09, POLE);
           poles.box(A.x - A.Rv[0] * reach / 2, A.y + H - 0.1, A.z - A.Rv[2] * reach / 2, reach / 2 + 0.05, 0.06, 0.06, POLE, A.Rv, [0, 1, 0], [A.Rv[2], 0, -A.Rv[0]]);
           head(n.ctl, en.ph, [A.x - A.Rv[0] * reach, A.y + H - 0.75, A.z - A.Rv[2] * reach], A);
           head(n.ctl, en.ph, [A.x - A.Rv[0] * 0.28, A.y + 3.1, A.z - A.Rv[2] * 0.28], A);
           nSig++;
         } else if (en.stop && n.ve >= 3 && kSign) {
-          const A = approach(en, en.sl + 0.8, lat);
+          const A = approach(en, Math.max(en.sl + 0.8, (en.cd || 0) + 0.6), lat);   // o poste fica na calçada reta, depois do arco da esquina
           poles.box(A.x, A.y + 1.3, A.z, 0.035, 1.3, 0.035, STEEL);
           plate([A.x, A.y + 2.45, A.z], A, en.stop === 1 ? 0 : 1, en.stop === 1 ? 2 : 3, en.stop === 1 ? 0.38 : 0.45);
           picks.push({ x: A.x, y: A.y + 2.45, z: A.z, r: 0.75, t: en.stop === 1 ? 'stop' : 'yield', en });

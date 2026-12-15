@@ -210,6 +210,10 @@ function sinkUnderWater(H, N, water, f, ox, oy) {
 // origem: não entra no modelo das ruas, na pintura do chão, no trânsito nem no mapa de depuração.
 const ROAD_CAT = { motorway: 'express', trunk: 'express', primary: 'primary', secondary: 'secondary', tertiary: 'local', minor: 'local', busway: 'local',
   service: 'service', track: 'service', path: 'service', rail: 'rail', transit: 'rail' };
+// relevo do tile vetorial em unidades dele: vai para o modelo de ruas, que fica no cache. Criado aqui fora e não
+// dentro de buildChunk: a closure prenderia o contexto do bloco que montou o modelo (ver roads.js, grade1Fn).
+const tileRelief = (sample, px, py, ext, s) => (u, v) => sample((px + u / ext) * s - 0.5, (py + v / ext) * s - 0.5);
+
 function skipRoads(layers, skip) {
   const t = layers?.transportation;
   if (!skip || !t) return layers;
@@ -271,7 +275,7 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
       mRaw, async (u0, v0, u1, v1) => {
         const dz = Math.min(mz, DEM_MAX), s = (2 ** dz * 256) / 2 ** mz;
         const sample = await demSampler(dz, (px + u0 / ext) * s - 1.5, (py + v0 / ext) * s - 1.5, (px + u1 / ext) * s + 0.5, (py + v1 / ext) * s + 0.5);
-        return (u, v) => sample((px + u / ext) * s - 0.5, (py + v / ext) * s - 0.5);
+        return tileRelief(sample, px, py, ext, s);
       }).catch(softFail(null));
     if (am) {
       if (am.grade && z >= 15) {
@@ -321,7 +325,7 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
     model = await roadModel(`${mz}/${px}/${py}/${Math.round(mRaw * 1e4)}${skip && '/-' + skip}`, getTiles, mRaw, async () => {
       const dz = Math.min(mz, DEM_MAX), s = (2 ** dz * 256) / 2 ** mz, B = 1.1;
       const sample = await demSampler(dz, (px - B) * s - 0.5, (py - B) * s - 0.5, (px + 1 + B) * s - 0.5, (py + 1 + B) * s - 0.5);
-      return (u, v) => sample((px + u / ext) * s - 0.5, (py + v / ext) * s - 0.5);
+      return tileRelief(sample, px, py, ext, s);
     });
     stage(id, 'montagem');
     if (model.grade && !netOnly) {
@@ -339,7 +343,7 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
     const ext = layers.water.extent, dz = Math.min(mz, DEM_MAX), s = (2 ** dz * 256) / 2 ** mz, B = 0.1;
     water = await waterModel(`${mz}/${px}/${py}`, layers.water.features, ext, (S * f) / ext, async () => {
       const sample = await demSampler(dz, (px - B) * s - 0.5, (py - B) * s - 0.5, (px + 1 + B) * s - 0.5, (py + 1 + B) * s - 0.5);
-      return (u, v) => sample((px + u / ext) * s - 0.5, (py + v / ext) * s - 0.5);
+      return tileRelief(sample, px, py, ext, s);
     });
     if (water) water.ext = ext;
   }

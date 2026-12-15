@@ -67,16 +67,17 @@ export class Net {
     for (const c of world.visible) if (c.z >= minZ && c.net && c.net.length) want.set(c.key, c);
     let changed = false;
     for (const [k, rec] of this.chunks) if (want.get(k)?.net !== rec.net) { for (const e of rec.edges) e.dead = true; for (const e of rec.rails) e.dead = true; this.chunks.delete(k); changed = true; }
-    for (const [k, c] of want) if (!this.chunks.has(k)) { const rails = []; this.chunks.set(k, { net: c.net, edges: this.parse(c, rails), rails }); changed = true; }
+    for (const [k, c] of want) if (!this.chunks.has(k)) { const rails = [], tans = []; this.chunks.set(k, { net: c.net, edges: this.parse(c, rails, [], tans), rails, tans }); changed = true; }
     if (changed) this.relink(side);
     return changed;
   }
 
-  parse(c, rails, stops = []) {
+  parse(c, rails, stops = [], tans = []) {
     const A = c.net, ox = c.box.x0, oz = c.box.z0, S = c.box.S, pieces = [];
     for (let i = 0; i < A.length;) {
       const n = A[i];
       if (A[i + 1] === 20) { stops.push({ x: A[i + 8] + ox, z: A[i + 10] + oz }); i += 8 + n * ST; continue; }   // ponto de ônibus (ver linkStops)
+      if (A[i + 1] === 21) { for (let k = 0; k < n; k++) tans.push(A[i + 8 + k * ST] + ox, A[i + 10 + k * ST] + oz); i += 8 + n * ST; continue; }   // fim do arco de meio-fio de uma esquina
       pieces.push({ n, cls: A[i + 1], lanes: A[i + 2], lw: A[i + 3], w: A[i + 4], ow: A[i + 5], kind: A[i + 6], ramp: A[i + 7], o: i + 8 });
       i += 8 + n * ST;
     }
@@ -646,6 +647,30 @@ export class Net {
       const x = e.x[k] + (e.x[k + 1] - e.x[k]) * t - e.x[L], z = e.z[k] + (e.z[k + 1] - e.z[k]) * t - e.z[L], l = Math.hypot(x, z) || 1;
       return [x / l, z / l];
     };
+    // FIM DO ARCO DE MEIO-FIO (roads.js, cantos dos cruzamentos): distância, pelo eixo do braço, do nó até o último
+    // ponto de tangência dos arcos das esquinas na borda deste braço. Antes dele a borda é curva (o canto do
+    // cruzamento): ali não vai faixa de pedestres, nem retenção, nem o poste do semáforo ou da placa.
+    const TG = 16, tg = new Map();
+    for (const rec of this.chunks.values()) if (rec.tans) for (let i = 0; i < rec.tans.length; i += 2) {
+      const x = rec.tans[i], z = rec.tans[i + 1], k = Math.floor(x / TG) * 65536 + Math.floor(z / TG); let l = tg.get(k); if (!l) tg.set(k, (l = [])); l.push(x, z);
+    }
+    const curbEnd = (n, en) => {
+      const e = en.edge, h = e.w / 2, lim = Math.min(40, e.len * 0.5); let best = 0;
+      const gx = Math.floor(n.x / TG), gz = Math.floor(n.z / TG), R = Math.ceil(lim / TG) + 1;
+      for (let i = -R; i <= R; i++) for (let j = -R; j <= R; j++) { const l = tg.get((gx + i) * 65536 + gz + j); if (l) for (let q = 0; q < l.length; q += 2) {
+        const x = l[q], z = l[q + 1]; if (Math.hypot(x - n.x, z - n.z) > lim + h + 2) continue;
+        // ponto mais perto no eixo do braço (até `lim` m do nó): a tangência é da borda DELE se fica a ~meia largura do eixo
+        let bd = Infinity, bu = 0, acc = 0;
+        for (let k = 0; k < e.n - 1 && acc < lim; k++) {
+          const a = en.end === 0 ? k : e.n - 1 - k, b = en.end === 0 ? k + 1 : e.n - 2 - k, dx = e.x[b] - e.x[a], dz = e.z[b] - e.z[a], L = Math.hypot(dx, dz) || 1e-6;
+          const t = Math.min(1, Math.max(0, ((x - e.x[a]) * dx + (z - e.z[a]) * dz) / (L * L))), d = Math.hypot(x - e.x[a] - dx * t, z - e.z[a] - dz * t);
+          if (d < bd) { bd = d; bu = acc + L * t; } acc += L;
+        }
+        const hp = h * (e.pv[en.end === 0 ? 0 : e.n - 1] || 1);
+        if (bu > 0.5 && bu < lim && bd > hp * 0.5 - 0.5 && bd < h + 1.5) best = Math.max(best, bu);
+      } }
+      return best;
+    };
     for (const n of this.nodes) {
       for (const en of n.e) en.ang = Math.atan2(en.dz, en.dx);
       n.e.sort((a, b) => a.ang - b.ang);
@@ -653,10 +678,12 @@ export class Net {
       for (const en of n.e) {
         const e = en.edge;
         en.zebra = n.ve >= 3 && e.cls <= BUSWAY && !e.kind && !e.ramp && e.rank < 5 && (n.ctl ? en.ph >= 0 : en.stop > 0 || n.r0 <= 2);
-        en.xd = en.sd; if (!en.zebra) continue;
+        en.xd = en.sd; en.cd = n.ve >= 3 && e.cls <= BUSWAY ? curbEnd(n, en) : 0;
+        if (!en.zebra) continue;
         // distância ao nó a partir da qual a pista deste braço (meia largura h) não toca a de outro braço: a borda do
         // lado do outro braço, a h do eixo, sai da pista dele (meia largura ho, +1,2 m de folga) em (ho + 1,2 + h·cosθ) / senθ
-        const [ax, az] = dir.get(en), h = e.w / 2; let zc = en.sd;
+        // …e nunca sobre o arco de meio-fio da esquina: a faixa começa onde a borda já é reta (en.cd)
+        const [ax, az] = dir.get(en), h = e.w / 2; let zc = Math.max(en.sd, en.cd);
         for (const o of ve) {
           if (o === en) continue;
           const [bx, bz] = dir.get(o), c = ax * bx + az * bz; if (c < -0.87) continue;   // a mesma via seguindo em frente
@@ -723,7 +750,7 @@ export class Net {
         // da faixa, só nos braços com semáforo. O trecho curto limita os dois, e a retenção nunca fica sobre a faixa.
         const sb = n.ctl && en.ph >= 0 ? +this.P.sigBack || 0 : 0;
         if (!en.zebra) en.xd = en.sd;                         // eixo da faixa de pedestres (calculado acima)
-        const base = en.zebra ? en.xd + 2.7 : en.sd, lim = Math.max(base, e.len * 0.45);
+        const base = en.zebra ? en.xd + 2.7 : Math.max(en.sd, en.cd || 0), lim = Math.max(base, e.len * 0.45);
         en.sl = Math.max(Math.min(base + sb, lim), en.zebra ? en.xd + 1.9 : Math.min(en.sd, 2), en.yd || 0);   // linha de retenção: onde para a frente do carro
         // braço pelo qual se chega a este trecho vindo "em frente" (para enxergar quem vem mais atrás na mesma via)
         en.up = null;

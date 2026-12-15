@@ -13,7 +13,7 @@ import { roadsLayer, roadMapLayer, trafficDebugLayer, roadTypeLayers, riverBedLa
 import { heightsLayer, overtureLayer } from './layers/buildings.js';
 import { parkedLayer } from './life/parked.js';
 import { lightingLayer, powerLayer } from './layers/lighting.js';
-import { lifeLayers, trafficSelectedPose, trafficSelected, trafficDebugHide, trafficFollow, startTrip, cancelTrip } from './life/life.js';
+import { lifeLayers, trafficSelectedPose, trafficSelected, trafficDebugHide, trafficFollow, trafficWaiting, startTrip, cancelTrip } from './life/life.js';
 import { fetchRoutes, searchPlaces, reversePlace } from './life/trip.js';
 import { initTrafficPanel } from './life/traffic-panel.js';
 import { tag, initInspector } from './debug/inspect.js';
@@ -498,7 +498,7 @@ function updateVehHint() {
   const on = state === 'exploring' && !!trafficSelectedPose(), tr = on ? trafficSelected()?.trip : null;
   // viagem começando: assim que o veículo dela aparece, a câmera passa a segui-lo (modo F)
   if (tripAuto && tr) { if (vcam?.mode !== 'follow') toggleVcam('follow'); if (vcam) tripAuto = false; }
-  const tripTxt = !tr ? '' : tr.done ? '🏁 Você chegou ao destino' : `🧭 Faltam ${fmtDist(tr.rem)} de ${fmtDist(tr.tot)}`;
+  const tripTxt = (vcam && trafficWaiting() ? '⏳ Parado: carregando o mapa à frente' + (tr ? ' · ' : '') : '') + (!tr ? '' : tr.done ? '🏁 Você chegou ao destino' : `🧭 Faltam ${fmtDist(tr.rem)} de ${fmtDist(tr.tot)}`);
   const mode = !on ? '' : vcam ? vcam.mode : 'sel', key = mode && mode + '|' + tripTxt;
   trafficFollow(!!vcam); trafficDebugHide(!!vcam); // seguindo ou de dentro do veículo, sem os desenhos de depuração na frente
   if (key === vehHintKey) return;
@@ -520,7 +520,7 @@ renderer.setAnimationLoop(() => {
   if (state === 'exploring') {
     if (!(vcam && updateVcam(dt))) updateCam(dt);
     adaptResolution(now, rawDt);
-    if (timePlay) { const h = timeH + dt * 0.4; if (h >= 24) wx.day++; setTime(h, false); } // um dia inteiro em 1 minuto
+    if (timePlay && !trafficWaiting()) { const h = timeH + dt * 0.4; if (h >= 24) wx.day++; setTime(h, false); } // um dia inteiro em 1 minuto
   }
   const g = groundAt(cam.pos.x, cam.pos.z);
   if (world.heightAt(cam.pos.x, cam.pos.z) != null) lastGround = g;

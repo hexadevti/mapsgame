@@ -576,6 +576,29 @@ function routeHot() {
   for (let d = 300; d <= 600 && tot + d <= AHEAD + 300; d += 300) out.push({ x: lx + dx * d, z: lz + dz * d });
   return out;
 }
+// BORDA DO MAPA: o veículo seguido chegou perto de onde a rede ainda não carregou (o caminho dele, ou o trecho reto
+// além do fim do plano, entra num bloco sem detalhe ou cuja rede o worker ainda não tem). A simulação inteira para
+// até o mapa de lá chegar — senão ele alcança a borda e fica sem saída, ou some.
+const WAIT_AHEAD = 450; // m adiante do veículo que precisam estar carregados
+function mapWait(world) {
+  if (!life.follow || !life.sel?.info?.pose || !world.opts?.realRoads || !world.opts?.life) return false;
+  const minZ = world.opts.lifeZ ?? 16, hot = world.hot, p0 = hot[0];
+  const covered = (x, z) => {
+    for (const c of world.visible) {
+      const b = c.box;
+      if (c.z < minZ || x < b.x0 || z < b.z0 || x > b.x0 + b.S || z > b.z0 + b.S) continue;
+      if (!c.net || !c.net.length || life.sent.get(c.key) === c.net) return true; // bloco sem ruas também serve: lá não há para onde ir
+    }
+    return false;
+  };
+  for (const p of hot) {
+    if (p !== p0 && Math.hypot(p.x - p0.x, p.z - p0.z) > WAIT_AHEAD) break;
+    if (!covered(p.x, p.z)) return true;
+  }
+  return false;
+}
+/** a simulação está parada esperando o mapa carregar em volta do veículo seguido */
+export function trafficWaiting() { return !!life.wait; }
 /** Centro da visão: onde o eixo da câmera toca o chão. Perto do horizonte (ou olhando para cima)
  *  a distância é limitada ao raio da área viva, então o círculo sempre alcança a câmera. */
 const _fd = new THREE.Vector3(), _fo = { x: 0, y: 0, z: 0 };
@@ -612,11 +635,12 @@ function tick(kind, ctx, dt) {
   const dbg = debugOn() && !life.hideDbg; // o clique escolhe o veículo sempre (seguir, câmera); o caminho desenhado é só da depuração
   if (life.sel && dbg && !life.path) life.path = new PathView(scene);
   life.path?.set(dbg ? life.sel : null);
-  if ((life.syncT -= dt) <= 0) { life.syncT = 0.4; world.hot = routeHot(); syncChunks(world, viewFocus(ctx)); } // no tempo real: a rede acompanha a câmera mesmo com a simulação parada
+  if ((life.syncT -= dt) <= 0) { life.syncT = 0.4; world.hot = routeHot(); syncChunks(world, viewFocus(ctx)); life.wait = mapWait(world); } // no tempo real: a rede acompanha a câmera mesmo com a simulação parada
   // desenha TODO quadro da tela, a partir do último quadro do worker adiantado até agora: o movimento fica liso
   // mesmo quando a simulação anda mais devagar que a tela (muitos veículos, rede sendo refeita)
   const now = performance.now(), f = life.frame;
   if (f) { const ext = Math.min(0.5, Math.max(0, Math.min(0.3, (now - f.ts) / 1000) * TP.timeScale)); life.veh?.apply(f, ext); life.trains?.apply(f, ext); }
+  if (life.wait) { if (f) f.ts += dt * 1000; life.acc = 0; return; } // veículo seguido na borda do mapa: tudo parado (o desenho também) até a rede de lá chegar
   life.acc = Math.min(1, life.acc + dt);
   if (life.busy) return; // o worker ainda está no passo anterior: o tempo fica para o próximo
   const h = ctx.hour ? ctx.hour() : 12, cam = ctx.camera.position, focus = viewFocus(ctx), sunY = ctx.sunDir ? ctx.sunDir.y : 1;
@@ -667,7 +691,7 @@ export function respawnTraffic() { post({ type: 'respawn' }); }
 /** esconde (sem desligar) os desenhos de depuração do trânsito: caminho do veículo, marcas dos cruzamentos e dos sinais */
 export function trafficDebugHide(on) { life.hideDbg = !!on; if (life.furn) life.furn.matDbg.visible = !on; }
 /** acompanhando o veículo escolhido (seguindo ou de dentro): o mapa carrega adiantado pelo caminho dele */
-export function trafficFollow(on) { life.follow = !!on; if (!on && life.ctx) life.ctx.world.hot = []; }
+export function trafficFollow(on) { life.follow = !!on; if (!on) { life.wait = false; if (life.ctx) life.ctx.world.hot = []; } }
 // VIAGEM (origem → destino escolhidos no mapa; app.js). coords = [[lng, lat], ...] do roteador; vt = tipo do veículo.
 // O worker põe o veículo no começo do caminho, já escolhido, e ele o segue até o destino.
 export function startTrip(coords, vt) { life.trip = { coords, vt, sent: false, seen: false, xz: null, cum: null, offT: 0, reT: 0, busy: false }; }

@@ -720,29 +720,7 @@ function buildModel(tiles, G, mRaw) {
   const Graw = G; // relevo natural
   // cota de projeto num ponto: reta ajustada (mínimos quadrados, peso gaussiano SIG) às amostras [x, y, h, peso]
   // de `kg` (grade de células RK). Ajuste linear local: sem viés em rampa nem na ponta da via.
-  const mkFit = (kg, SIG, RK) => (x, y) => {
-    const ci = Math.floor(x / RK), cj = Math.floor(y / RK);
-    let s0 = 0, sx = 0, sy = 0, sxx = 0, sxy = 0, syy = 0, sh = 0, sxh = 0, syh = 0;
-    for (let i = ci - 1; i <= ci + 1; i++) for (let j = cj - 1; j <= cj + 1; j++) {
-      const l = kg.get(i * 4096 + j);
-      if (!l) continue;
-      for (const s of l) {
-        const dx = (s[0] - x) * mRaw, dy = (s[1] - y) * mRaw, r2 = dx * dx + dy * dy;
-        if (r2 > 6.25 * SIG * SIG) continue;
-        // peso gaussiano que chega a ZERO no raio de corte (2,5 sigma): o greide é função contínua da posição.
-        // Com o corte seco (peso ainda 4 % ali) uma amostra que entra na janela faz a cota pular entre dois
-        // vértices vizinhos.
-        const w = s[3] * Math.max(0, Math.exp(-r2 / (2 * SIG * SIG)) - 0.0439), h = s[2];
-        s0 += w; sx += w * dx; sy += w * dy; sxx += w * dx * dx; sxy += w * dx * dy; syy += w * dy * dy;
-        sh += w * h; sxh += w * dx * h; syh += w * dy * h;
-      }
-    }
-    if (s0 < 1e-9) return NaN;
-    const lam = 0.02 * s0 * SIG * SIG, A = sxx + lam, B = syy + lam;
-    const det = s0 * (A * B - sxy * sxy) - sx * (sx * B - sxy * sy) + sy * (sx * sxy - A * sy);
-    if (!(Math.abs(det) > 1e-9)) return sh / s0;
-    return (sh * (A * B - sxy * sxy) - sx * (sxh * B - sxy * syh) + sy * (sxh * sxy - A * syh)) / det;
-  };
+  const mkFit = (kg, SIG, RK) => fitFn(kg, SIG, RK, mRaw);
   const abut = new Set(); // encontros de ponte e bocas de túnel: a plataforma acaba ali
   for (const l of lines) if (l.kind && l.fam === 0) { abut.add(ck(l.raw[0])); abut.add(ck(l.raw[l.raw.length - 1])); }
   {
@@ -771,36 +749,10 @@ function buildModel(tiles, G, mRaw) {
           a = b; acc = 0;
         }
       }
-      const fit = mkFit(kg, SIG, RK);
       // K numa grade alinhada ao tile (igual nos modelos vizinhos), interpolada: K varia devagar
-      const LS = ext / 128, kc = new Map();
-      const kn = (i, j) => { const k = (i + 2048) * 8192 + j + 2048; let v = kc.get(k); if (v === undefined) kc.set(k, (v = fit(i * LS, j * LS))); return v; };
-      const K = (x, y) => {
-        const u = x / LS, v = y / LS, i = Math.floor(u), j = Math.floor(v), fx = u - i, fy = v - j;
-        const a = kn(i, j), b = kn(i + 1, j), c = kn(i, j + 1), d = kn(i + 1, j + 1);
-        return (a + (b - a) * fx) * (1 - fy) + (c + (d - c) * fx) * fy;
-      };
       // relevo corrigido: h natural -> cota da plataforma, pelo peso da faixa (pad = folga em metros além da borda)
-      grade = (x, y, h, pad = 3) => {
-        const R = (hwMax + pad + TAPER) / mRaw;
-        const i0 = Math.floor((x - R) / CS), i1 = Math.floor((x + R) / CS), j0 = Math.floor((y - R) / CS), j1 = Math.floor((y + R) / CS);
-        let best = 0;
-        for (let i = i0; i <= i1; i++) for (let j = j0; j <= j1; j++) {
-          const l = sg.get(i * 4096 + j);
-          if (!l) continue;
-          for (const s of l) {
-            const dx = s[2] - s[0], dy = s[3] - s[1], len = Math.hypot(dx, dy), px = x - s[0], py = y - s[1];
-            const al = (px * dx + py * dy) / len, lat = Math.abs(px * dy - py * dx) / len;
-            const over = al < 0 ? -al * (s[5] ? 6 : 1) : al > len ? (al - len) * (s[6] ? 6 : 1) : 0;
-            const w = 1 - smooth((Math.hypot(lat, over) * mRaw - s[4] - pad) / TAPER);
-            if (w > best) best = w;
-          }
-        }
-        if (best <= 0) return h;
-        const k = K(x, y);
-        return k === k ? h + (k - h) * best : h;
-      };
-      G = (x, y) => grade(x, y, G0(x, y));
+      grade = grade1Fn(sg, gridLerp(mkFit(kg, SIG, RK), ext / 128), hwMax, TAPER, CS, mRaw);
+      G = onGround(grade, G0);
     }
   }
   mark('terraplenagem 1ª escala');
@@ -1020,28 +972,8 @@ function buildModel(tiles, G, mRaw) {
         }
       }
       mark('2ª: trechos da plataforma');
-      grade = (x, y, h, pad = 3) => {
-        if (g1) h = g1(x, y, h, pad);
-        const R = (hwMax + pad + TAPER) / mRaw;
-        const i0 = Math.floor((x - R) / CS), i1 = Math.floor((x + R) / CS), j0 = Math.floor((y - R) / CS), j1 = Math.floor((y + R) / CS);
-        let best = 0, sw = 0, sz = 0;
-        for (let i = i0; i <= i1; i++) for (let j = j0; j <= j1; j++) {
-          const l = sg.get(i * 4096 + j);
-          if (!l) continue;
-          for (const s of l) {
-            const dx = s[2] - s[0], dy = s[3] - s[1], len = Math.hypot(dx, dy), px = x - s[0], py = y - s[1];
-            const al = (px * dx + py * dy) / len, lat = Math.abs(px * dy - py * dx) / len;
-            const over = al < 0 ? -al * (s[5] ? 6 : 1) : al > len ? (al - len) * (s[6] ? 6 : 1) : 0;
-            const d = Math.hypot(lat, over) * mRaw, w = 1 - smooth((d - s[4] - pad) / TAPER);
-            if (w <= 0) continue;
-            const t = al <= 0 ? 0 : al >= len ? 1 : al / len, e = d * d + 1, wi = w / (e * e);
-            sw += wi; sz += wi * (s[7] + (s[8] - s[7]) * t);
-            if (w > best) best = w;
-          }
-        }
-        return best > 0 ? h + (sz / sw - h) * best : h;
-      };
-      G = (x, y) => grade(x, y, Graw(x, y));
+      grade = grade2Fn(g1, sg, hwMax, TAPER, CS, mRaw);
+      G = onGround(grade, Graw);
     }
   }
 
@@ -2380,6 +2312,96 @@ function buildModel(tiles, G, mRaw) {
   return { ext, lines: out, junctions, grade, breaks, G, prof };
 }
 
+// ---- funções que o modelo DEVOLVE (grade, G) nascem aqui, FORA de buildModel. No V8 as closures de um escopo
+// dividem um contexto só, com toda variável que QUALQUER closure daquele escopo captura; criada dentro de
+// buildModel, a grade guardada no cache de modelos prendia as estruturas da montagem (medido no centro de SP:
+// lines + junctions = 22 MB, o modelo inteiro retinha 304 MB por worker). Cada fábrica recebe só o que usa.
+
+// cota de projeto num ponto: reta ajustada (mínimos quadrados, peso gaussiano SIG) às amostras [x, y, h, peso]
+// de `kg` (grade de células RK). Ajuste linear local: sem viés em rampa nem na ponta da via.
+function fitFn(kg, SIG, RK, mRaw) {
+  return (x, y) => {
+    const ci = Math.floor(x / RK), cj = Math.floor(y / RK);
+    let s0 = 0, sx = 0, sy = 0, sxx = 0, sxy = 0, syy = 0, sh = 0, sxh = 0, syh = 0;
+    for (let i = ci - 1; i <= ci + 1; i++) for (let j = cj - 1; j <= cj + 1; j++) {
+      const l = kg.get(i * 4096 + j);
+      if (!l) continue;
+      for (const s of l) {
+        const dx = (s[0] - x) * mRaw, dy = (s[1] - y) * mRaw, r2 = dx * dx + dy * dy;
+        if (r2 > 6.25 * SIG * SIG) continue;
+        // peso gaussiano que chega a ZERO no raio de corte (2,5 sigma): o greide é função contínua da posição.
+        // Com o corte seco (peso ainda 4 % ali) uma amostra que entra na janela faz a cota pular entre dois
+        // vértices vizinhos.
+        const w = s[3] * Math.max(0, Math.exp(-r2 / (2 * SIG * SIG)) - 0.0439), h = s[2];
+        s0 += w; sx += w * dx; sy += w * dy; sxx += w * dx * dx; sxy += w * dx * dy; syy += w * dy * dy;
+        sh += w * h; sxh += w * dx * h; syh += w * dy * h;
+      }
+    }
+    if (s0 < 1e-9) return NaN;
+    const lam = 0.02 * s0 * SIG * SIG, A = sxx + lam, B = syy + lam;
+    const det = s0 * (A * B - sxy * sxy) - sx * (sx * B - sxy * sy) + sy * (sx * sxy - A * sy);
+    if (!(Math.abs(det) > 1e-9)) return sh / s0;
+    return (sh * (A * B - sxy * sxy) - sx * (sxh * B - sxy * syh) + sy * (sxh * sxy - A * syh)) / det;
+  };
+}
+// f amostrada numa grade de passo LS (memorizada) e interpolada bilinearmente
+function gridLerp(f, LS) {
+  const kc = new Map();
+  const kn = (i, j) => { const k = (i + 2048) * 8192 + j + 2048; let v = kc.get(k); if (v === undefined) kc.set(k, (v = f(i * LS, j * LS))); return v; };
+  return (x, y) => {
+    const u = x / LS, v = y / LS, i = Math.floor(u), j = Math.floor(v), fx = u - i, fy = v - j;
+    const a = kn(i, j), b = kn(i + 1, j), c = kn(i, j + 1), d = kn(i + 1, j + 1);
+    return (a + (b - a) * fx) * (1 - fy) + (c + (d - c) * fx) * fy;
+  };
+}
+// 1ª escala: h natural -> cota K da plataforma da via larga, pelo peso da faixa (pad = folga em metros além da borda)
+function grade1Fn(sg, K, hwMax, TAPER, CS, mRaw) {
+  return (x, y, h, pad = 3) => {
+    const R = (hwMax + pad + TAPER) / mRaw;
+    const i0 = Math.floor((x - R) / CS), i1 = Math.floor((x + R) / CS), j0 = Math.floor((y - R) / CS), j1 = Math.floor((y + R) / CS);
+    let best = 0;
+    for (let i = i0; i <= i1; i++) for (let j = j0; j <= j1; j++) {
+      const l = sg.get(i * 4096 + j);
+      if (!l) continue;
+      for (const s of l) {
+        const dx = s[2] - s[0], dy = s[3] - s[1], len = Math.hypot(dx, dy), px = x - s[0], py = y - s[1];
+        const al = (px * dx + py * dy) / len, lat = Math.abs(px * dy - py * dx) / len;
+        const over = al < 0 ? -al * (s[5] ? 6 : 1) : al > len ? (al - len) * (s[6] ? 6 : 1) : 0;
+        const w = 1 - smooth((Math.hypot(lat, over) * mRaw - s[4] - pad) / TAPER);
+        if (w > best) best = w;
+      }
+    }
+    if (best <= 0) return h;
+    const k = K(x, y);
+    return k === k ? h + (k - h) * best : h;
+  };
+}
+// 2ª escala: sobre a 1ª (g1), a plataforma de cada via no nível do chão (média dos trechos pelo inverso da 4ª potência)
+function grade2Fn(g1, sg, hwMax, TAPER, CS, mRaw) {
+  return (x, y, h, pad = 3) => {
+    if (g1) h = g1(x, y, h, pad);
+    const R = (hwMax + pad + TAPER) / mRaw;
+    const i0 = Math.floor((x - R) / CS), i1 = Math.floor((x + R) / CS), j0 = Math.floor((y - R) / CS), j1 = Math.floor((y + R) / CS);
+    let best = 0, sw = 0, sz = 0;
+    for (let i = i0; i <= i1; i++) for (let j = j0; j <= j1; j++) {
+      const l = sg.get(i * 4096 + j);
+      if (!l) continue;
+      for (const s of l) {
+        const dx = s[2] - s[0], dy = s[3] - s[1], len = Math.hypot(dx, dy), px = x - s[0], py = y - s[1];
+        const al = (px * dx + py * dy) / len, lat = Math.abs(px * dy - py * dx) / len;
+        const over = al < 0 ? -al * (s[5] ? 6 : 1) : al > len ? (al - len) * (s[6] ? 6 : 1) : 0;
+        const d = Math.hypot(lat, over) * mRaw, w = 1 - smooth((d - s[4] - pad) / TAPER);
+        if (w <= 0) continue;
+        const t = al <= 0 ? 0 : al >= len ? 1 : al / len, e = d * d + 1, wi = w / (e * e);
+        sw += wi; sz += wi * (s[7] + (s[8] - s[7]) * t);
+        if (w > best) best = w;
+      }
+    }
+    return best > 0 ? h + (sz / sw - h) * best : h;
+  };
+}
+const onGround = (grade, base) => (x, y) => grade(x, y, base(x, y));
+
 // raio das curvas (m) por tipo de via
 const RADIUS = { motorway: 80, trunk: 60, primary: 35, secondary: 25, tertiary: 15, minor: 10, busway: 10, service: 6, track: 6, pedestrian: 5, rail: 200 };
 // troca cada vértice interno (que não seja fixo) por um arco tangente aos dois trechos; raio R em unidades
@@ -2455,17 +2477,19 @@ function chaikin(r, fixed) {
 // ---- 7) O QUE FICA ENTRE A PISTA E O LOTE: CALÇADA E PONTO DE ÔNIBUS
 // C1. A calçada tem prioridade sobre a faixa de estacionamento. Calçada mínima: 1,90 m (faixa livre de 1,20 m,
 //     NBR 9050, mais 0,70 m de faixa de serviço, Decreto SP 59.671/2020). Onde o prédio deixa menos que isso entre
-//     a borda do leito (com a faixa de estacionamento) e a fachada, o leito volta à largura das pistas de rolamento:
-//     a faixa de estacionamento some ali, e a calçada fica com o que sobrou (mais a largura da faixa). O dado de
-//     largura é simétrico, então a faixa some dos DOIS lados naquele trecho.
-// C2. A faixa some e volta em transição (PARK_TAPER m), nunca de repente; entre dois trechos estreitos que não
-//     deixam ao menos duas vagas inteiras, ela nem volta (não há leito em sanfona).
+//     a borda do leito (com a faixa de estacionamento) e a fachada, não cabe carro parado ali: o leito fica com a
+//     MESMA largura (a rua não estreita nem faz sanfona), mas é proibido estacionar naquele trecho, sinalizado pela
+//     LPP (Linha de indicação de Proibição de estacionamento/Parada, MBST vol. IV): amarela, junto ao meio-fio,
+//     tracejada 1 m / 1 m (proibido estacionar; parar para embarque/desembarque pode). O dado de largura é
+//     simétrico, então a proibição vale dos DOIS lados naquele trecho.
+// C2. A proibição começa e acaba PARK_TAPER m além do trecho estreito; entre dois trechos estreitos que não
+//     deixam ao menos duas vagas inteiras, ela segue direto (não há vaga solta entre duas proibições).
 // C3. Ponto de ônibus (poi bus_stop do mapa): é a MVE (Manual Brasileiro de Sinalização, vol. IV, 7.2), amarela,
 //     junto ao meio-fio, com as linhas de fechamento a 2,70 m dele (veículo comercial), do lado da via onde está o
 //     ponto. O ônibus para com a porta da frente no ponto: a área vai BUS_L m para trás (sentido do trânsito
 //     daquele lado) e 3 m para a frente. Ali não se estaciona.
-// Resultado nos pontos das vias: q[7] = fração da faixa de estacionamento que existe (0..1; ausente = 1) e q[6]
-// (seção) multiplicado pelo estreitamento correspondente; ln.bus = [[s0, s1, lado], ...] em metros da via.
+// Resultado nos pontos das vias: q[7] = 1 onde se pode estacionar (ausente = 1), < 1 no trecho proibido (C1/C2);
+// a seção (q[6]) não muda; ln.bus = [[s0, s1, lado], ...] em metros da via.
 export const SIDEWALK_MIN = 1.9, PARK_TAPER = 10, BUS_L = 15, MVE_W = 2.7;
 function curbside(tiles, lines, ext, mRaw, ck) {
   const M = 150 / mRaw, inBox = (x, y) => x > -M && y > -M && x < ext + M && y < ext + M;
@@ -2519,7 +2543,7 @@ function curbside(tiles, lines, ext, mRaw, ck) {
           if (!inBox(px, py)) continue;
           if (hit(px, py, -uy, ux, L) * mRaw < need || hit(px, py, uy, -ux, L) * mRaw < need) {
             const s = a[3] + len * t, q = iv[iv.length - 1];
-            // os pontos da via ficam a até DENS m: o trecho cobre os vizinhos, para a seção estar estreita em todo ele
+            // os pontos da via ficam a até DENS m: o trecho cobre os vizinhos, para a proibição valer em todo ele
             if (q && s - DENS <= q[1] + GAP) q[1] = s + DENS; else iv.push([s - DENS, s + DENS]);
           }
         }
@@ -2543,10 +2567,7 @@ function curbside(tiles, lines, ext, mRaw, ck) {
       }
       if (!ch) break;
     }
-    for (const [ln] of zones) {
-      const shrink = (2 * ln.pk) / ln.w;
-      for (const q of ln.pts) { const f = F(ln, q[3]); if (f < 1) { q[7] = f; q[6] = (q[6] ?? 1) * (1 - (1 - f) * shrink); } }
-    }
+    for (const [ln] of zones) for (const q of ln.pts) { const f = F(ln, q[3]); if (f < 1) q[7] = f; }
   }
   // C3: pontos de ônibus
   const cand = lines.filter((l) => l.pts && !l.kind && !l.p.ramp && l.st.rank >= 1 && l.st.rank <= 4);
@@ -2700,10 +2721,14 @@ function markings(ln) {
   // com faixa de estacionamento (E1) uma linha branca separa a faixa de rolamento da de estacionamento
   // (marca delimitadora de estacionamento): fica a `pk` m do meio-fio, não junto dele
   // com estacionamento ela é pontilhada (MEE: 1 m pintado / 1 m vão) onde há a faixa; onde o C1 a remove, a via
-  // larga (r>=3) mantém a linha de bordo contínua e a local fica sem linha
+  // larga (r>=3) tem a linha de bordo contínua no mesmo lugar e a local fica sem ela.
+  // LPP (Linha de indicação de Proibição de estacionamento/Parada, MBST vol. IV): amarela, contínua, encostada na
+  // borda do asfalto (0,1 m dela; ainda não há meio-fio), em todo trecho onde a regra PROIBIDO ESTACIONAR proíbe
+  // (buildRoads: forbid); no ponto de ônibus não, que lá já há a MVE
   if (ln.pk > 0) for (const sg of [1, -1]) {
     out.push({ off: sg * (half - ln.pk), wd: 0.12, col: C.white, dash: [1, 2], dy: 0.035, edge: sg, park: 1 });
     if (r >= 3) out.push({ off: sg * (half - ln.pk), wd: 0.13, col: C.white, dash: null, dy: 0.035, edge: sg, park: -1 });
+    out.push({ off: sg * (half - 0.1), wd: 0.15, col: C.yellow, dash: null, dy: 0.035, edge: sg, lpp: sg });
   } else if (r >= 3 || (p.ramp && r >= 2)) for (const sg of [1, -1]) out.push({ off: sg * (half - 0.3), wd: 0.13, col: C.white, dash: null, dy: 0.035, edge: sg });
   if (oneway) {
     if (r >= 2) for (let i = 1; i < lanes; i++) out.push({ off: (i - lanes / 2) * lw, wd: 0.12, col: C.white, dash, dy: 0.035 });
@@ -2830,8 +2855,8 @@ export function buildRoads(model, env, rm, sm) {
           LF[k] = Math.min(LF[k], HS[k] - yOff - top);
         }
       }
-      // SF: a seção sem o recuo da faixa de estacionamento (C1): é a das pistas de rolamento, que não estreitam
-      const shr = ln.pk ? (2 * ln.pk) / ln.w : 0, SF = SC.map((v, k) => v / (1 - (1 - PF[k]) * shr));
+      // SF: a seção das pistas de rolamento; com o C1 sem estreitar o leito, é a própria SC
+      const SF = SC;
       preps.push({ ln, piece, X, Z, LF, SS, SC, SF, PF, GR, HS, WG, n, id: preps.length, jA: piece.start ? ln.jt0 : null, jB: piece.end ? ln.jt1 : null });
     }
   }
@@ -3635,12 +3660,57 @@ export function buildRoads(model, env, rm, sm) {
       }
       return res;
     };
+    // PROIBIDO ESTACIONAR (E3, C1): metro a metro, em cada lado de cada via com faixa de estacionamento, se ali
+    // pode parar um carro. Uma regra só para as vagas (VAGAS NA RUA, abaixo) e para a LPP (markings): proibido
+    // onde a faixa não é rente ao chão nem de seção cheia, onde a calçada não comporta a faixa (C1), sobre outra
+    // pista do mesmo nível ou a de serviço (guia rebaixada, CTB art. 181, IX), no canto de um cruzamento, e a menos
+    // de 5 m, ao longo da via, da pista que cruza (CTB art. 181, I). Ponto de ônibus (C3) é à parte: tem a MVE.
+    // noPark.get(ln) = { s0, sides: [lado +, lado −] }, Uint8Array por metro desde s0 (1 = proibido).
+    const noPark = new Map(), NPM = 12, NPZ = E * m + NPM; // só no bloco e 12 m além (vaga + folga + os 5 m)
+    for (const pr of near) {
+      const { ln, X, Z, SS, HS, SF, PF, LF, n } = pr, pk = ln.pk || 0;
+      if (!pk || ln.kind || ln.st.rail || n < 2) continue;
+      let np = noPark.get(ln);
+      if (!np) {
+        const s0 = Math.floor(ln.pts[0][3]), len = Math.ceil(ln.pts[ln.pts.length - 1][3]) - s0 + 1;
+        noPark.set(ln, (np = { s0, sides: [new Uint8Array(len), new Uint8Array(len)] }));
+      }
+      const half = ln.w / 2, L = np.sides[0].length;
+      for (const [si, sg] of [[0, 1], [1, -1]]) {
+        const o = sg * (half - pk / 2), bad = new Uint8Array(L), cross = new Uint8Array(L), seen = new Uint8Array(L);
+        let k = 0;
+        for (let i = Math.max(0, Math.ceil(SS[0]) - np.s0); i < L && np.s0 + i <= SS[n - 1]; i++) {
+          const s = np.s0 + i;
+          while (k < n - 2 && SS[k + 1] < s) k++;
+          const l = Math.max(1e-3, SS[k + 1] - SS[k]), t = Math.min(1, Math.max(0, (s - SS[k]) / l));
+          const dx = X[k + 1] - X[k], dz = Z[k + 1] - Z[k], dl = Math.hypot(dx, dz) || 1;
+          const x = X[k] + dx * t - (dz / dl) * o, z = Z[k] + dz * t + (dx / dl) * o, y = HS[k] + (HS[k + 1] - HS[k]) * t;
+          if (x < -NPM || z < -NPM || x > NPZ || z > NPZ) continue;
+          seen[i] = 1;
+          if (Math.abs(LF[k]) >= 0.3 || Math.abs(LF[k + 1]) >= 0.3 || SF[k] < 0.97 || SF[k + 1] < 0.97 || PF[k] < 0.999 || PF[k + 1] < 0.999) bad[i] = 1;
+          else { const v = nearDy(pr, x, z, y, 0, false); if ((v !== null && Math.abs(v) < 1.5) || inFillet(x, z)) bad[i] = 1; }
+          if (cover(pr, k, x, z, y, 0) === 2) cross[i] = 1;
+        }
+        // a pista que cruza proíbe 5 m para cada lado dela
+        const out = np.sides[si];
+        for (let i = 0; i < L; i++) {
+          if (!seen[i]) continue;
+          let f = bad[i];
+          for (let d = -5; d <= 5 && !f; d++) { const j = i + d; if (j >= 0 && j < L && seen[j] && cross[j]) f = 1; }
+          if (f) out[i] = 1;
+        }
+      }
+    }
+    const forbid = (ln, sg, s) => {
+      const np = noPark.get(ln);
+      if (!np) return false;
+      const a = np.sides[sg > 0 ? 0 : 1];
+      return a[Math.min(a.length - 1, Math.max(0, Math.round(s) - np.s0))] === 1;
+    };
     for (const pr of preps) {
-      const { ln, X, Z, SS, HS, SC, SF, PF, n, ex, ez, yAt } = pr, st = ln.st, half = ln.w / 2;
+      const { ln, X, Z, SS, HS, SC, PF, n, ex, ez, yAt } = pr, st = ln.st, half = ln.w / 2;
       if (!ex) continue;
-      // C1: onde a faixa de estacionamento some, o leito estreita mas as faixas de rolamento não: a pintura fica no
-      // lugar (fração SF da seção, não SC) e a linha que a separava da faixa passa a ser a de bordo (0,3 m da borda)
-      const om = !ln.pk ? (k, o) => o : (k, o) => { const v = (Math.abs(o) * SF[k]) / SC[k], lim = half - 0.3 / SC[k]; return Math.sign(o) * Math.min(v, Math.max(0, lim)); };
+      const om = (k, o) => o; // o leito não estreita (C1): a pintura fica onde markings() a põe
       for (const mk of markings(ln)) {
         const c0 = col(mk.col);
         for (let k = 0; k < n - 1; k++) {
@@ -3654,6 +3724,10 @@ export function buildRoads(model, env, rm, sm) {
             for (let i = 0; i < ns; i++) {
               const ta = (a + ((b - a) * i) / ns - s0) / (s1 - s0), tb = (a + ((b - a) * (i + 1)) / ns - s0) / (s1 - s0), tm = (ta + tb) / 2;
               let cl = c0;
+              if (mk.lpp) {
+                const sm = s0 + (s1 - s0) * tm;
+                if (!forbid(ln, mk.lpp, sm) || (ln.bus && ln.bus.some(([b0, b1, bs]) => bs === mk.lpp && sm > b0 && sm < b1))) continue;
+              }
               if (!mk.all) {
                 const c = atm(tm, mk.off), y = c[1] - mk.dy;
                 if (cover(pr, k, c[0], c[2], y, 1.2) === 2) continue;
@@ -3661,7 +3735,7 @@ export function buildRoads(model, env, rm, sm) {
                   const e = at(tm, mk.edge * (half + EDGE)), ro = cover(pr, k, e[0], e[2], y, 0);
                   if (ro === 2) continue;
                   const f = at(tm, mk.edge * (half + 0.5)); if (inFillet(f[0], f[2])) continue; // ao lado de um canto não é borda
-                  if (ro === 1) { if (opp) cl = cY; else { const sm2 = s0 + (s1 - s0) * tm; if (((sm2 % 2) + 2) % 2 >= 1) continue; } }
+                  if (ro === 1 && !mk.lpp) { if (opp) cl = cY; else { const sm2 = s0 + (s1 - s0) * tm; if (((sm2 % 2) + 2) % 2 >= 1) continue; } }
                 }
               }
               quad(rm, atm(ta, mk.off + mk.wd / 2), atm(tb, mk.off + mk.wd / 2), atm(tb, mk.off - mk.wd / 2), atm(ta, mk.off - mk.wd / 2), UP, cl);
@@ -3719,11 +3793,8 @@ export function buildRoads(model, env, rm, sm) {
     // VAGAS NA RUA (faixa de estacionamento, E1–E3), para a camada "Carros estacionados": uma vaga de PARK_L m a
     // cada PARK_L m da via, contadas do começo dela (o mesmo desenho nos blocos vizinhos); o bloco fica com as
     // que têm o centro nele. Vale para o que o ponto é no pavimento pronto, como a pintura:
-    //  - só no trecho rente ao chão e de seção cheia (onde a pista encolhe para caber ao lado de outra, não há faixa);
-    //  - nenhuma parte da vaga (com 1 m de folga) sobre outra pista do mesmo nível, nem a de serviço (entrada de
-    //    garagem ou de estacionamento: guia rebaixada, CTB art. 181, IX), nem no canto de um cruzamento;
-    //  - a 5 m ou mais, ao longo da via, da pista que cruza (CTB art. 181, I).
-    //  - nem onde a calçada não comporta a faixa (C1: lá ela some), nem na área do ponto de ônibus do seu lado (C3).
+    //  - a vaga inteira, com 1 m de folga, fora de trecho proibido (PROIBIDO ESTACIONAR, na sinalização: forbid);
+    //  - nem na área do ponto de ônibus do seu lado (C3).
     // O carro fica no meio da faixa, de frente para o sentido do trânsito daquele lado.
     if (env.curb) {
       const SZ = E * m, HL = PARK_L / 2, got = [], gg = new Map();
@@ -3733,7 +3804,7 @@ export function buildRoads(model, env, rm, sm) {
         return false;
       };
       for (const pr of near) {
-        const { ln, X, Z, SS, HS, SF, PF, LF, n } = pr, pk = ln.pk || 0;
+        const { ln, X, Z, SS, HS, n } = pr, pk = ln.pk || 0;
         if (!pk || ln.kind || ln.st.rail) continue;
         const half = ln.w / 2, ow = flow(ln);
         let k = 0;
@@ -3753,14 +3824,8 @@ export function buildRoads(model, env, rm, sm) {
             const sc = (i + 0.5) * PARK_L, c = pos(sc, o);
             if (c.x < 0 || c.x >= SZ || c.z < 0 || c.z >= SZ) continue;
             if (ln.bus && ln.bus.some(([b0, b1, bs]) => bs === sg && sc + HL > b0 && sc - HL < b1)) continue; // C3: área do ponto de ônibus
-            let ok = true;
-            for (let d = -HL - 5; d <= HL + 5 + 1e-6 && ok; d += 1) {
-              const s = Math.min(SS[n - 1], Math.max(SS[0], sc + d)), p = pos(s, o), kk = p.k;
-              if (Math.abs(d) <= HL + 1) {
-                if (Math.abs(LF[kk]) >= 0.3 || Math.abs(LF[kk + 1]) >= 0.3 || SF[kk] < 0.97 || SF[kk + 1] < 0.97 || PF[kk] < 0.999 || PF[kk + 1] < 0.999) ok = false;
-                else { const v = nearDy(pr, p.x, p.z, p.y, 0, false); if ((v !== null && Math.abs(v) < 1.5) || inFillet(p.x, p.z)) ok = false; }
-              } else if (cover(pr, kk, p.x, p.z, p.y, 0) === 2) ok = false;
-            }
+            let ok = true; // a vaga inteira, com 1 m de folga, em trecho onde se pode estacionar
+            for (let s = Math.ceil(sc - HL - 1); s <= sc + HL + 1 && ok; s++) if (forbid(ln, sg, s)) ok = false;
             if (!ok || clash(c.x, c.z)) continue;
             const pa = paveAt(c.x, c.z, c.y, 0.8), y = pa < Infinity ? pa : c.y;
             const nl = Math.hypot(c.g, 1);
@@ -3772,7 +3837,7 @@ export function buildRoads(model, env, rm, sm) {
       curb = got.flat();
     }
   }
-  return { holes, blocks, curb, net: env.net ? packNet(preps) : null };
+  return { holes, blocks, curb, net: env.net ? packNet(preps, fillets) : null };
 }
 
 // Camada "Vida" (life/life.js): os eixos das vias deste bloco, em metros do bloco, com a cota final da pista.
@@ -3782,10 +3847,11 @@ export function buildRoads(model, env, rm, sm) {
 // quem anda numa faixa de 3,2 m sobre um asfalto que ali só tem 9 m anda com a roda fora da pista. `leito` = a fração
 // que o ASFALTO tem ali (SC: menor que `seção` onde a faixa de estacionamento some, C1) — é até onde vai a pintura
 // transversal (faixa de pedestres), que não pode passar para a calçada.
+// Classe 20 = ponto de ônibus (1 ponto), classe 21 = as duas tangências do arco de meio-fio de uma esquina.
 // `caimento ±` = DP/DM: quanto a borda esquerda (+normal) / direita do asfalto está acima do eixo — a seção é a reta
 // do eixo a cada borda (yAt), e a pintura transversal acompanha essa superfície.
 const NET_CLS = ['motorway', 'trunk', 'primary', 'secondary', 'tertiary', 'minor', 'busway', 'service', 'track', 'pedestrian'];
-function packNet(preps) {
+function packNet(preps, fillets = []) {
   const out = [];
   for (const pr of preps) {
     const ln = pr.ln;
@@ -3802,6 +3868,9 @@ function packNet(preps) {
     out.push(pr.n, c, ln.lanes || 1, ln.lw || ln.w, ln.w, ow, ln.kind === 'bridge' ? 1 : ln.kind === 'tunnel' ? 2 : 0, ln.p.ramp ? 1 : 0);
     for (let k = 0; k < pr.n; k++) out.push(pr.X[k], pr.HS[k], pr.Z[k], pr.SF[k] || 1, pr.SC[k] || 1, pr.DP ? pr.DP[k] : 0, pr.DM ? pr.DM[k] : 0);
   }
+  // fim dos arcos de meio-fio das esquinas (classe 21, 2 pontos: as tangências nos dois braços): a pintura
+  // transversal e os postes do cruzamento ficam na parte RETA da borda, depois deles (life/net.js)
+  for (const f of fillets) out.push(2, 21, 0, 0, 0, 0, 0, 0, f[2], 0, f[3], 1, 1, 0, 0, f[4], 0, f[5], 1, 1, 0, 0);
   return new Float32Array(out);
 }
 

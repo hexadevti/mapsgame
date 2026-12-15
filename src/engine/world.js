@@ -543,7 +543,9 @@ export class World {
   disposeObj(o) {
     if (o.geometry && o.geometry !== this.treeGeo && o.geometry !== this.shrubGeo && o.geometry !== this.aoGeo && o.geometry !== this.trunkGeo) o.geometry.dispose();
     if (o.material && o.material !== this.matRoad && o.material !== this.matWalk && o.material !== this.matBld && o.material !== this.matTree && o.material !== this.matAO && o.material !== this.matStruct && o.material !== this.matDbg && o.material !== this.matWater && o.material !== this.matCanopy && o.material !== this.matTrunk) {
-      o.material.map?.dispose(); o.material.dispose();
+      // a textura do chão é um ImageBitmap do worker: dispose() só solta a cópia da GPU; close() solta a imagem
+      // decodificada (4 MB no z16) na hora, sem esperar o GC, que não enxerga essa memória
+      o.material.map?.dispose(); o.material.map?.image?.close?.(); o.material.dispose();
     }
     if (o.isInstancedMesh) o.dispose();
   }
