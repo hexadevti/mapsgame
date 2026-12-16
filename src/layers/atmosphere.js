@@ -348,6 +348,47 @@ const GRASS = `
 }
 #endif`;
 
+// Asfalto (malha das ruas realistas): a pista vem numa cor só por vértice; asfalto de verdade não é liso. Em coordenadas
+// do mundo: desgaste/idade em manchas grandes (claro = velho e oxidado, escuro = recapeado), remendos de borda reta
+// (recortes de reparo, mais escuros), manchas de óleo e sujeira de ~1 m e, de perto, o salpicado do agregado (pedrinhas
+// claras e escuras). Reconhecido pela cor (cinza neutro, nem claro como a faixa pintada nem escuro demais) em faces
+// quase horizontais; cada escala some quando fica menor que o pixel (fwidth).
+const ASPHALT = `
+#ifdef A_ASPHALT
+{
+  vec3 c = diffuseColor.rgb;
+  float mx = max(c.r, max(c.g, c.b)), mn = min(c.r, min(c.g, c.b));
+  float am = (1.0 - smoothstep(0.02, 0.05, mx - mn)) * smoothstep(0.04, 0.08, mx) * (1.0 - smoothstep(0.32, 0.42, mx));
+  vec3 an = normalize(cross(dFdx(vAtmoWP), dFdy(vAtmoWP)));
+  am *= smoothstep(0.75, 0.9, abs(an.y));
+  if (am > 0.0) {
+    vec2 p = vAtmoWP.xz; float px = length(fwidth(p));
+    float big = aNoise(p * 0.045 + 11.0) * 0.6 + aNoise(p * 0.13 + 47.0) * 0.4;
+    float k = 1.0 + (big - 0.5) * 0.30;
+#ifndef A_LITE
+    float fM = 1.0 - smoothstep(0.4, 2.0, px), fF = 1.0 - smoothstep(0.03, 0.12, px);
+    if (fM > 0.0) {
+      // remendos: em células de ~5 m, alguns retângulos de reparo, bordas nítidas (AA pelo fwidth)
+      vec2 cs = vec2(5.0, 3.5), ci = floor(p / cs), cf = fract(p / cs);
+      float h = aHashL(ci + 3.0), hs = aHashL(ci + 9.0);
+      vec2 hw = mix(vec2(0.18), vec2(0.42), vec2(hs, aHashL(ci + 13.0))), aa = fwidth(p / cs) + 1e-4;
+      vec2 e = 1.0 - smoothstep(hw - aa, hw + aa, abs(cf - 0.5));
+      float patchM = step(0.88, h) * e.x * e.y;
+      k *= 1.0 - patchM * mix(0.10, 0.22, hs) * fM;
+      float stain = smoothstep(0.62, 0.85, aNoise(p * 0.7 + 5.0) * 0.7 + aNoise(p * 2.1) * 0.3);
+      k *= 1.0 - stain * 0.16 * fM;
+      k *= 1.0 + (aNoise(p * 1.6 + 23.0) - 0.5) * 0.14 * fM;
+      if (fF > 0.0) {
+        float g1 = aHashL(floor(p * 28.0)), g2 = aNoise(p * 9.0 + 1.0);
+        k *= 1.0 + ((g1 - 0.5) * 0.30 + (g2 - 0.5) * 0.12) * fF;
+      }
+    }
+#endif
+    diffuseColor.rgb = mix(c, c * k, am);
+  }
+}
+#endif`;
+
 const CANOPY_SIDE = `
 #ifdef A_CANOPY
 {
@@ -402,7 +443,7 @@ float aCloudShadow() {
     // sombra do sol em cascata (perto: mapa fino; longe: mapa grosso) + sombra das nuvens (só a luz do sol)
     .replace('#include <shadowmap_pars_fragment>', '#include <shadowmap_pars_fragment>\n' + SUN_SHADOW)
     .replace('#include <lights_fragment_begin>', LIGHTS_BEGIN)
-    .replace('#include <color_fragment>', '#include <color_fragment>\n#ifdef A_WATER\n  vec3 aAlbedo = diffuseColor.rgb;\n#endif\n' + GRASS + CANOPY_SIDE + '\n  diffuseColor.rgb *= 1.0 - 0.3 * uRain;')
+    .replace('#include <color_fragment>', '#include <color_fragment>\n#ifdef A_WATER\n  vec3 aAlbedo = diffuseColor.rgb;\n#endif\n' + GRASS + ASPHALT + CANOPY_SIDE + '\n  diffuseColor.rgb *= 1.0 - 0.3 * uRain;')
     // neblina antes do tone mapping, na mesma cor do céu daquela direção
     .replace('#include <tonemapping_fragment>', `${REFLECT}
 #ifdef USE_FOG

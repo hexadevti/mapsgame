@@ -27,6 +27,7 @@ import { soft, softFail, chunkKey, loadChunk, saveChunk } from './chunkstore.js'
 import { regionOf } from '../life/common.js';
 import { satImage, classify, groundPaint, canopyMesh, singleTrees, freeGround, beachSand, greenPlants } from './vegetation.js';
 import { archiSetup, archiBuilding, lotsFilter, dropHidden } from './archi.js';
+import { groundVariation } from './groundtex.js';
 import { biomeAt, treeKind, treeScale, plantKind, packKind } from './biome.js';
 
 // rede sem resposta não prende o bloco: toda requisição feita no worker (tiles, relevo, satélite, Overture…)
@@ -587,6 +588,8 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
     if (flatBridges && r.p.brunnel === 'bridge') continue;
     ctx.strokeStyle = COL.rail; ctx.lineWidth = wU(3); path(r.geom); ctx.stroke();
   }
+  // variação natural (engine/groundtex.js): manchas e grão por cima das cores chapadas do mapa
+  { const im = ctx.getImageData(0, 0, T, T); groundVariation(im, x * S, y * S, S); ctx.putImageData(im, 0, 0); }
 
   stage(id, 'prédios (planta)');
   // ---- prédios
