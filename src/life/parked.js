@@ -20,10 +20,16 @@ const NT = 5;      // tipos que estacionam: os 5 primeiros de VTYPES (hatch, sed
 const STRIDE = 8;  // [x, y, z, rumo, nx, nz, tipo, ordem]
 
 let st = null;
+// carros que o usuário tirou da vaga para dirigir (MODO DIRIGIR): não voltam a ser desenhados ali, nem se o bloco for remontado
+const taken = new Set();
+let takeVer = 0;   // muda quando um carro sai da vaga: a colisão do modo dirigir livre é refeita
+const takeKey = (x, z) => Math.round(x * 4) + ',' + Math.round(z * 4);
+const ZERO = new Float32Array(16);
 
 function setup(ctx) {
   const group = new THREE.Group(); ctx.scene.add(group);
   const matPaint = new THREE.MeshLambertMaterial({ vertexColors: true }), matDetail = new THREE.MeshLambertMaterial({ vertexColors: true });
+  matPaint.defines = { A_PAINT: '1.25' }; matDetail.defines = { A_PAINT: '0.5' };   // verniz da lataria (atmosphere.js)
   const matShadow = new THREE.MeshBasicMaterial({
     map: shadowTex(), transparent: true, premultipliedAlpha: true, blending: THREE.MultiplyBlending, depthWrite: false, fog: false, toneMapped: false,
     polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4,
@@ -52,11 +58,13 @@ function build(c) {
   const P = c.parked, n = P.length / STRIDE, x0 = c.box.x0, z0 = c.box.z0;
   const order = Array.from({ length: n }, (_, i) => i).sort((a, b) => P[a * STRIDE + 7] - P[b * STRIDE + 7]);
   const g = new THREE.Group(), sets = [];
-  const sh = new Float32Array(n * 16), rank = new Float32Array(n);
+  const sh = new Float32Array(n * 16), rank = new Float32Array(n), pos = new Int32Array(n);
   order.forEach((i, k) => {
+    pos[i] = k;
     const o = i * STRIDE, T = st.types[P[o + 6]] || st.types[0];
     pose(sh, k * 16, x0 + P[o], P[o + 1] + 0.05, z0 + P[o + 2], P[o + 3], P[o + 4], P[o + 5], T.W * 1.75, T.L * 1.22);
     rank[k] = P[o + 7];
+    if (taken.size && taken.has(takeKey(x0 + P[o], z0 + P[o + 2]))) sh.set(ZERO, k * 16);
   });
   const shadow = new THREE.InstancedMesh(st.plane, st.matShadow, n);
   shadow.instanceMatrix.array.set(sh); shadow.renderOrder = 2;
@@ -76,20 +84,21 @@ function build(c) {
       const j = 0.88 + 0.24 * (Math.abs(Math.sin(P[o] * 39.3468 + P[o + 2] * 11.135) * 24634.6345) % 1);
       C[k * 3] = st.cols[ci][0] * j; C[k * 3 + 1] = st.cols[ci][1] * j; C[k * 3 + 2] = st.cols[ci][2] * j;
       r[k] = P[o + 7];
+      if (taken.size && taken.has(takeKey(x0 + P[o], z0 + P[o + 2]))) M.set(ZERO, k * 16);
     });
     paint.instanceColor = new THREE.InstancedBufferAttribute(C, 3);
     detail.instanceMatrix = paint.instanceMatrix;
     paint.receiveShadow = detail.receiveShadow = true;
     tag(paint, 'parked'); tag(detail, 'parked');
     g.add(paint, detail);
-    sets.push({ paint, detail, rank: r });
+    sets.push({ paint, detail, rank: r, ids, ti });
   }
   // o bloco inteiro some de uma vez quando sai da vista
   const sphere = new THREE.Sphere(new THREE.Vector3(x0 + c.box.S / 2, P[1], z0 + c.box.S / 2), c.box.S);
   for (const m of g.children) { m.boundingSphere = sphere; m.matrixAutoUpdate = false; }
   g.userData.chunk = c.key;
   st.group.add(g);
-  return { src: P, g, sets, shadow, shRank: rank, sphere, fill: -1 };
+  return { src: P, g, sets, shadow, shRank: rank, pos, sphere, fill: -1, x0, z0 };
 }
 
 const below = (rank, v) => { let a = 0, b = rank.length; while (a < b) { const m = (a + b) >> 1; if (rank[m] < v) a = m + 1; else b = m; } return a; };
@@ -97,6 +106,49 @@ const below = (rank, v) => { let a = 0, b = rank.length; while (a < b) { const m
 function drop(b) {
   st.group.remove(b.g);
   for (const m of b.g.children) m.dispose(); // só os atributos por instância: geometria e material são de todos
+}
+
+/** MODO DIRIGIR: o carro estacionado (desenhado agora) que o raio (origem o, direção d: THREE.Vector3) acerta primeiro;
+ *  null se nenhum. t = distância ao longo do raio, para comparar com os veículos da simulação */
+export function parkedPick(o, d) {
+  if (!st || !st.group.visible) return null;
+  let best = null, bt = Infinity;
+  for (const b of st.built.values()) {
+    if (!b.g.visible) continue;
+    const P = b.src;
+    for (const s of b.sets) {
+      const T = st.types[s.ti], rr = T.L * 0.55 + 0.6;
+      for (let k = 0; k < s.paint.count; k++) {
+        const o8 = s.ids[k] * STRIDE, x = b.x0 + P[o8], y = P[o8 + 1], z = b.z0 + P[o8 + 2];
+        const px = x - o.x, py = y + 0.8 - o.y, pz = z - o.z, t = px * d.x + py * d.y + pz * d.z;
+        if (t <= 0 || t >= bt || Math.hypot(px - d.x * t, py - d.y * t, pz - d.z * t) >= rr + t * 0.004) continue;
+        const key = takeKey(x, z); if (taken.has(key)) continue;
+        const C = s.paint.instanceColor.array;
+        bt = t; best = { t, x, y, z, yaw: P[o8 + 3], type: T.id, col: [C[k * 3], C[k * 3 + 1], C[k * 3 + 2]], key, b, s, k, i: s.ids[k] };
+      }
+    }
+  }
+  return best;
+}
+/** o carro escolhido acima saiu da vaga (virou um veículo da simulação): some dali */
+export function parkedTake(p) {
+  taken.add(p.key); takeVer++;
+  p.s.paint.instanceMatrix.array.set(ZERO, p.k * 16); p.s.paint.instanceMatrix.needsUpdate = true;
+  p.b.shadow.instanceMatrix.array.set(ZERO, p.b.pos[p.i] * 16); p.b.shadow.instanceMatrix.needsUpdate = true;
+}
+
+/** MODO DIRIGIR LIVRE: chave do que está estacionado agora (lotação da hora, carros que saíram); '' com a camada desligada */
+export function parkedObsKey() { return st && st.group.visible && st.fill != null ? Math.round(st.fill * 50) + '|' + takeVer : ''; }
+/** os carros desenhados agora no bloco c, para a colisão: [x, z (m do bloco), y, rumo, meio comprimento, meia largura] cada */
+export function parkedBoxes(c) {
+  const P = c.parked; if (!P || !parkedObsKey()) return null;
+  const out = [], x0 = c.box.x0, z0 = c.box.z0;
+  for (let o = 0; o < P.length; o += STRIDE) {
+    if (P[o + 7] >= st.fill || (taken.size && taken.has(takeKey(x0 + P[o], z0 + P[o + 2])))) continue;
+    const T = VTYPES[P[o + 6]] || VTYPES[0];
+    out.push(P[o], P[o + 2], P[o + 1], P[o + 3], T.L / 2, T.W / 2);
+  }
+  return out.length ? new Float32Array(out) : null;
 }
 
 export const parkedLayer = {
@@ -112,6 +164,7 @@ export const parkedLayer = {
   update(ctx) {
     if (!st) return;
     const world = ctx.world, fill = tab(FILL, ctx.hour()), cam = ctx.camera.position;
+    st.fill = fill;
     for (const [c, b] of st.built) {
       if (world.chunks.get(c.key) === c && c.parked === b.src) continue;
       drop(b); st.built.delete(c); // bloco descartado ou refeito

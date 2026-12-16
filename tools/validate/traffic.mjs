@@ -24,7 +24,7 @@ import path from 'node:path';
 import { ROOT, net as netStat } from './env.mjs';
 import { loadModel, buildChunk, mercX, mercY, lngOf, latOf, MZ, F } from './tile.mjs';
 import { Soup } from './soup.mjs';
-import { Net, sample, laneOffset, movements, junctionCurve, exitLane, BUSWAY } from '../../src/life/net.js';
+import { Net, sample, laneOffset, movements, junctionCurve, bezAt, exitLane, BUSWAY } from '../../src/life/net.js';
 import { CITIES } from '../../src/cities.js';
 
 const STEP = 0.5, LEAD = 60;                      // m entre amostras; m percorridos antes e depois do nó
@@ -94,7 +94,7 @@ async function runTile(tx, ty) {
       const p = sample(g, gd > 0 ? s : g.len - s, ag), tx = p.tx * gd, tz = p.tz * gd;
       let x = p.x - tz * o * p.sc, z = p.z + tx * o * p.sc, y = p.y, u = -1;
       if (g === e && g.len - s < cv.ra) u = (cv.ra - (g.len - s)) / cv.tot; else if (g === f && s < cv.tot - cv.ra) u = (cv.ra + s) / cv.tot;
-      if (u >= 0 && u < 1) { const w = 1 - u, b0 = w * w * w, b1 = 3 * w * w * u, b2 = 3 * w * u * u, b3 = u * u * u; x = b0 * cv.x0 + b1 * cv.x1 + b2 * cv.x2 + b3 * cv.x3; z = b0 * cv.z0 + b1 * cv.z1 + b2 * cv.z2 + b3 * cv.z3; y = cv.y0 + (cv.y3 - cv.y0) * u; }
+      if (u >= 0 && u < 1) { const B = bezAt(cv, u); x = B.x; z = B.z; y = cv.y0 + (cv.y3 - cv.y0) * u; }
       const rem = g === e ? g.len - s : -s; // distância até o nó (negativa: já passou)
       // como o jogo: freia antes do trecho mais lento e da curva do nó, faz a curva na velocidade dela, acelera depois
       const vc = mv.vc, rb = cv.tot - cv.ra;

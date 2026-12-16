@@ -277,10 +277,56 @@ body[data-cam="look"] #scene3d { cursor: move; }
 #minimap .mm-dist { position: absolute; left: 50%; bottom: -4px; transform: translateX(-50%); font: 600 12px system-ui, sans-serif; color: #fff; background: rgba(11, 61, 145, 0.92); padding: 2px 10px; border-radius: 10px; white-space: nowrap; pointer-events: none; }
 #minimap .mm-dist:empty { display: none; }
 #minimap .mm-attr { position: absolute; right: 0; top: -14px; font-size: 9px; color: rgba(255,255,255,.75); text-shadow: 0 1px 2px #000; pointer-events: none; white-space: nowrap; }
+/* ---------- Painel do veículo (modo dirigir) ---------- */
+#drive-dash { position: absolute; right: 280px; bottom: 18px; z-index: 6; width: 220px; padding: 10px 12px 9px; color: #fff; background: rgba(14, 24, 44, 0.9); border: 1px solid rgba(140, 180, 255, 0.4); border-radius: 14px; box-shadow: 0 8px 30px rgba(0,0,0,.45); pointer-events: none; font-family: system-ui, sans-serif; }
+#drive-dash .dd-top { display: flex; align-items: center; justify-content: space-between; }
+#drive-dash .dd-speed { text-align: center; line-height: 1; }
+#drive-dash .dd-speed b { display: block; font-size: 44px; font-weight: 700; font-variant-numeric: tabular-nums; }
+#drive-dash .dd-speed b.over { color: #ff8a80; }
+#drive-dash .dd-speed small { font-size: 11px; opacity: .7; letter-spacing: .08em; }
+#drive-dash .dd-arrow { font-size: 26px; color: rgba(255,255,255,.16); }
+#drive-dash .dd-arrow.on { color: #2fe36b; text-shadow: 0 0 10px #2fe36b; animation: dd-blink .7s steps(1) infinite; }
+@keyframes dd-blink { 50% { color: rgba(255,255,255,.16); text-shadow: none; } }
+#drive-dash .dd-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-top: 8px; }
+#drive-dash .dd-limit { flex: none; width: 30px; height: 30px; border-radius: 50%; background: #fff; color: #111; border: 3px solid #d32f2f; font: 700 12px/24px system-ui, sans-serif; text-align: center; box-sizing: border-box; }
+#drive-dash .dd-lanes { display: flex; gap: 3px; align-items: flex-end; height: 26px; }
+#drive-dash .dd-lanes i { width: 14px; height: 24px; border-radius: 3px; background: rgba(255,255,255,.14); border: 1px solid rgba(255,255,255,.3); box-sizing: border-box; }
+#drive-dash .dd-lanes i.opp { border-style: dashed; background: transparent; margin: 0 3px; }
+#drive-dash .dd-lanes i.me { background: #ff8a00; border-color: #fff; }
+#drive-dash .dd-lanes i.want { border-color: #ffd23a; box-shadow: 0 0 0 1px #ffd23a; }
+#drive-dash .dd-pedal { flex: none; min-width: 46px; text-align: center; font: 700 11px system-ui, sans-serif; padding: 4px 6px; border-radius: 6px; background: rgba(255,255,255,.1); color: rgba(255,255,255,.5); }
+#drive-dash .dd-pedal.gas { background: #1e8e3e; color: #fff; }
+#drive-dash .dd-pedal.brake { background: #c62828; color: #fff; }
+#drive-dash .dd-pedal.auto { background: #b8860b; color: #fff; }
+#drive-dash .dd-pedal.rev { background: #eee; color: #111; }
+#drive-dash .dd-msg { margin-top: 8px; font-size: 12px; line-height: 1.35; text-align: center; color: #dfe8ff; }
+#drive-dash .dd-msg kbd { font: 600 11px system-ui, sans-serif; background: rgba(255,255,255,.16); padding: 0 4px; border-radius: 3px; }
+@media (max-width: 760px) { #drive-dash { right: 18px; bottom: 270px; } }
+#drive-opts { position: absolute; right: 280px; bottom: 190px; z-index: 6; width: 220px; padding: 8px 12px; color: #fff; background: rgba(14, 24, 44, 0.9); border: 1px solid rgba(140, 180, 255, 0.4); border-radius: 12px; box-shadow: 0 8px 30px rgba(0,0,0,.45); font: 12px/1.3 system-ui, sans-serif; }
+#drive-opts .do-head { font-weight: 700; font-size: 11px; letter-spacing: .06em; text-transform: uppercase; opacity: .7; margin-bottom: 4px; }
+#drive-opts label { display: flex; align-items: center; gap: 6px; padding: 3px 0; cursor: pointer; }
+#drive-opts input { margin: 0; accent-color: #ff8a00; }
+#drive-opts .do-rail.off { opacity: .4; pointer-events: none; }   /* no modo GTA o carro sai do trilho: essas não valem */
+#drive-opts .do-gta { margin-top: 8px; padding-top: 8px; border-top: 1px solid rgba(140, 180, 255, 0.3); }
+#drive-opts .do-gta-btn { display: flex; justify-content: space-between; align-items: center; width: 100%; padding: 6px 10px; color: #fff; background: rgba(255, 255, 255, 0.08); border: 1px solid rgba(255, 138, 0, 0.6); border-radius: 8px; font: 700 12px system-ui, sans-serif; letter-spacing: .04em; cursor: pointer; }
+#drive-opts .do-gta-btn b { font-weight: 600; font-size: 11px; opacity: .8; }
+#drive-opts .do-gta-btn.on { background: #ff8a00; border-color: #ff8a00; color: #1a1000; }
+#drive-opts .do-gta .do-range { padding: 6px 0 2px; }
+#drive-opts .do-gta .do-sub { padding-top: 6px; }
+#drive-opts .do-gta .do-sub.hidden { display: none; }
+#drive-opts .do-range { padding: 2px 0 4px 22px; }
+#drive-opts .do-range span { display: flex; justify-content: space-between; opacity: .85; }
+#drive-opts .do-range input { width: 100%; }
+#drive-opts .do-range.hidden { display: none; }
+@media (max-width: 760px) { #drive-opts { right: 18px; bottom: 442px; } }
 #scene-ctx button[data-w=ll] { font-variant-numeric: tabular-nums; }
 
 /* ---------- Menu de opções e ajuda ---------- */
 #opts-btn.open { background: #2f4a80; }
+#snd-ctl { display: flex; align-items: center; gap: 6px; }
+#snd-vol { width: 80px; accent-color: #ffb648; cursor: pointer; }
+#snd-ctl.off #snd-vol { opacity: 0.35; }
+#viewer-ui #snd-btn.locked { background: #b8860b; }
 #opts-menu { position: absolute; right: 0; bottom: calc(100% + 8px); display: flex; flex-direction: column; gap: 2px; min-width: 210px; padding: 6px; background: rgba(14, 24, 44, 0.96); border: 1px solid rgba(140, 180, 255, 0.3); border-radius: 10px; box-shadow: 0 8px 30px rgba(0,0,0,.45); }
 #viewer-ui #opts-menu button { display: flex; align-items: center; justify-content: space-between; gap: 12px; text-align: left; background: transparent; }
 #viewer-ui #opts-menu button:hover { background: #24365e; }

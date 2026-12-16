@@ -39,6 +39,16 @@ export const TP_DEFS = [
   { id: 'patience', group: 'Motoristas', name: 'Paciência', desc: 'tempo parado (fora do sinal) até o veículo ser retirado da rua', min: 20, max: 300, step: 5, def: 90, unit: ' s' },
   { id: 'keepClear', group: 'Motoristas', name: 'Não fechar o cruzamento', desc: 'com o trânsito parado do outro lado, o motorista espera na retenção (mesmo no verde) até caber inteiro depois do cruzamento', type: 'bool', def: true },
   { id: 'busStops', group: 'Motoristas', name: 'Paradas de ônibus', desc: 'ônibus param nos pontos de ônibus do mapa (onde o mapa não tem pontos, a cada poucas quadras)', type: 'bool', def: true },
+  { id: 'driveFast', group: 'Modo dirigir', name: 'Acelerar acima do limite da via', desc: 'o veículo que você dirige passa do limite de velocidade: o teto é o do próprio veículo (~190 km/h no carro, ~220 na moto, ~110 no ônibus e no caminhão). Curva ainda freia, a não ser na direção livre', type: 'bool', def: false },
+  { id: 'driveRed', group: 'Modo dirigir', name: 'Passar no sinal vermelho', desc: 'o semáforo não segura o veículo que você dirige; ele ainda espera quem já está atravessando o cruzamento', type: 'bool', def: false },
+  { id: 'driveFree', group: 'Modo dirigir', name: 'Direção livre (sem freio automático)', desc: 'só você freia (S): o veículo não freia sozinho atrás de outro, no cruzamento, no sinal, no PARE nem na curva. Bateu, para. O limite da via continua valendo, a não ser com "Acelerar acima do limite"', type: 'bool', def: false },
+  { id: 'driveGTA', group: 'Modo dirigir', name: 'Direção totalmente livre (estilo GTA)', desc: 'o carro sai do trilho: A/D é o volante, W acelera, S freia e dá ré, Espaço é o freio de mão, Q/E liga a seta (esquerda/direita; desliga sozinha depois da curva, como num carro de verdade). Anda por onde quiser (calçada, praça, contramão) e bate nos outros veículos. Desligada, ele volta para a faixa ao passar por uma rua', type: 'bool', def: false },
+  { id: 'driveSteer', group: 'Modo dirigir', name: 'Sensibilidade do volante (estilo GTA)', desc: 'na direção totalmente livre: quanto e quão depressa o volante esterça. O volante já fica mais leve sozinho conforme a velocidade sobe (o quanto o pneu aguenta de curva). Menos que 1 é mais suave, mais que 1 vira mais fechado e mais rápido', min: 0.2, max: 3, step: 0.05, def: 1, unit: '×' },
+  { id: 'driveCurve', group: 'Modo dirigir', name: 'Curva do volante (estilo GTA)', desc: 'como a esterçada cresce enquanto a tecla fica apertada: 1 é linear; maior começa suave (toque curto corrige pouco) e só chega ao máximo segurando; menor vira forte logo de cara', min: 0.5, max: 3, step: 0.1, def: 1.8, unit: '' },
+  { id: 'driveAssist', group: 'Modo dirigir', name: 'Ajuste fino na via (estilo GTA)', desc: 'na direção totalmente livre: sobre uma rua e quase no rumo dela, o volante só mantém a direção, paralelo à rua (inclusive nas curvas), sem puxar de volta para a faixa; esterçando, a correção some. Desligado, só você dirige', type: 'bool', def: false },
+  { id: 'driveAssistK', group: 'Modo dirigir', name: 'Intensidade do ajuste fino (estilo GTA)', desc: 'quanto o ajuste fino segura a direção da rua: menos que 1 só dá uma ajuda leve, mais que 1 segura firme', min: 0.2, max: 2, step: 0.05, def: 1, unit: '×' },
+  { id: 'driveOpp', group: 'Modo dirigir', name: 'Ultrapassar pela contramão sem restrição', desc: 'Q/E (para o lado do eixo) entra na contramão a qualquer hora: mesmo com alguém vindo de frente ou perto do cruzamento, e só volta quando você pedir (ou atravessando o cruzamento)', type: 'bool', def: false },
+  { id: 'soundVol', group: 'Som', name: 'Volume do som', desc: 'motores, pneus, buzinas, freios e trens, ouvidos da câmera (a camada "Som", em Trânsito, liga e desliga)', min: 0, max: 2, step: 0.05, def: 1, unit: '×' },
   { id: 'green', group: 'Semáforos', name: 'Tempo de verde', desc: 'sobre o verde de cada cruzamento (que depende das vias)', min: 0.3, max: 3, step: 0.05, def: 1, unit: '×', sig: 1 },
   { id: 'yellow', group: 'Semáforos', name: 'Amarelo', desc: 'duração do amarelo', min: 2, max: 8, step: 0.5, def: 4, unit: ' s', sig: 1 },
   { id: 'allRed', group: 'Semáforos', name: 'Vermelho geral', desc: 'todos fechados entre um tempo e outro, para esvaziar o cruzamento', min: 0, max: 6, step: 0.5, def: 2, unit: ' s', sig: 1 },
@@ -46,6 +56,24 @@ export const TP_DEFS = [
   { id: 'sigBack', group: 'Cruzamentos', name: 'Recuo do semáforo', desc: 'metros a mais (ou a menos) entre a faixa de pedestres e a linha de retenção dos braços com semáforo, onde ficam o poste e os veículos parados; nunca passa para cima da faixa', min: -1, max: 12, step: 0.5, def: 0, unit: ' m', geo: 1 },
   { id: 'trainHeadway', group: 'Trens e metrôs', name: 'Intervalo entre trens', desc: 'tempo entre uma composição e a próxima em cada via', min: 20, max: 300, step: 5, def: 90, unit: ' s' },
   { id: 'trainSpeed', group: 'Trens e metrôs', name: 'Velocidade dos trens', desc: 'sobre 72 km/h (trem), 61 km/h (metrô) e 32 km/h (bonde/VLT)', min: 0.3, max: 2, step: 0.05, def: 1, unit: '×' },
+  { id: 'vlCount', group: 'Luzes dos veículos', name: 'Luzes de veículos', desc: 'quantas luzes de veículos iluminam a cena à noite (farol e traseira contam uma cada); menos = mais leve', min: 0, max: 120, step: 4, def: 120, unit: '' },
+  { id: 'vlNear', group: 'Luzes dos veículos', name: 'Distância dos faróis', desc: 'até onde, da câmera, os faróis dos veículos iluminam a cena', min: 100, max: 2000, step: 50, def: 1200, unit: ' m' },
+  { id: 'vlRear', group: 'Luzes dos veículos', name: 'Distância das lanternas', desc: 'até onde as lanternas, o freio e as setas de trás iluminam a cena (gastam uma luz a mais por veículo)', min: 0, max: 600, step: 10, def: 240, unit: ' m' },
+  { id: 'litBehind', group: 'Luzes dos veículos', name: 'Faróis fora da vista', desc: 'à noite, até essa distância os veículos atrás e ao lado da câmera também iluminam (o farol acende antes de o carro aparecer)', min: 0, max: 400, step: 10, def: 140, unit: ' m' },
+  { id: 'vlRange', group: 'Luzes dos veículos', name: 'Alcance do farol', desc: 'até onde o facho de cada farol chega', min: 40, max: 400, step: 10, def: 180, unit: ' m' },
+  { id: 'vlHead', group: 'Luzes dos veículos', name: 'Força do farol', desc: 'intensidade do facho dos faróis', min: 0, max: 6000, step: 50, def: 2000, unit: '' },
+  { id: 'vlTail', group: 'Luzes dos veículos', name: 'Lanterna', desc: 'luz vermelha da lanterna no chão atrás do veículo', min: 0, max: 20, step: 0.5, def: 3, unit: '' },
+  { id: 'vlBrake', group: 'Luzes dos veículos', name: 'Freio', desc: 'luz vermelha do freio aceso', min: 0, max: 60, step: 1, def: 14, unit: '' },
+  { id: 'vlSig', group: 'Luzes dos veículos', name: 'Seta', desc: 'luz âmbar das setas (frente e trás)', min: 0, max: 40, step: 0.5, def: 9, unit: '' },
+  { id: 'vlSide', group: 'Luzes dos veículos', name: 'Seta lateral', desc: 'luz da seta pequena do lado, em relação à seta da frente', min: 0, max: 1, step: 0.05, def: 0.3, unit: '×' },
+  { id: 'vlVar', group: 'Luzes dos veículos', name: 'Variação da força', desc: 'faróis mais fortes e mais fracos de um carro para outro (0,4 = de 0,55 a 1,35)', min: 0, max: 0.9, step: 0.05, def: 0.4, unit: '' },
+  { id: 'vlTone', group: 'Luzes dos veículos', name: 'Variação do tom', desc: 'faróis de branco quente (halógeno) a branco frio (LED) de um carro para outro; 0 = todos iguais', min: 0, max: 1, step: 0.05, def: 1, unit: '×' },
+  { id: 'vlAim', group: 'Luzes dos veículos', name: 'Variação da regulagem', desc: 'facho mais alto ou mais baixo, mais para um lado ou para o outro, de um carro para outro (1 = até ±0,7° de altura e ±1° de lado)', min: 0, max: 3, step: 0.1, def: 1, unit: '×' },
+  { id: 'haloK', group: 'Luzes dos veículos', name: 'Halo das lâmpadas', desc: 'brilho em volta das lâmpadas acesas, à noite', min: 0, max: 3, step: 0.05, def: 1, unit: '×' },
+  { id: 'haloFar', group: 'Luzes dos veículos', name: 'Halo ao fundo', desc: 'a cada tantos metros além de 15 m o halo perde força (menor = some mais rápido ao fundo)', min: 5, max: 300, step: 5, def: 40, unit: ' m' },
+  { id: 'paint', group: 'Luzes dos veículos', name: 'Brilho da lataria', desc: 'verniz da pintura: reflexo do céu e brilho do sol e dos postes', min: 0, max: 2, step: 0.05, def: 1, unit: '×' },
+  { id: 'slI', group: 'Luzes dos veículos', name: 'Luz dos postes', desc: 'intensidade da luz dos postes no chão', min: 0, max: 800, step: 10, def: 100, unit: '' },
+  { id: 'slNear', group: 'Luzes dos veículos', name: 'Distância dos postes', desc: 'até onde, da câmera, os postes (os 32 mais perto) iluminam a cena', min: 50, max: 800, step: 10, def: 260, unit: ' m' },
   { id: 'timeScale', group: 'Simulação', name: 'Ritmo da simulação', desc: '0 = parada; 1 = tempo real', min: 0, max: 30, step: 0.25, def: 1, unit: '×' },
 ];
 export const tpDefaults = () => Object.fromEntries(TP_DEFS.map((d) => [d.id, d.def]));
@@ -97,24 +125,24 @@ export function sigClear(ctl, ph, t) {
 export const LAMP = [[1.0, 0.07, 0.04], [1.0, 0.6, 0.04], [0.08, 1.0, 0.42]]; // vermelho, amarelo, verde (de cima para baixo)
 
 // ------------------------------------------------------------------------------------------------ frota
-// tipos de veículo: medidas, `ra` (do meio do veículo ao eixo de trás, m — o ponto em torno do qual ele vira; na carreta, que
+// tipos de veículo: medidas, `wr`/`wb` (raio da roda e entre-eixos, m: giro e esterço das rodas, life.js), `ra` (do meio do veículo ao eixo de trás, m — o ponto em torno do qual ele vira; na carreta, que
 // é uma peça só, um meio-termo), aceleração (m/s²), fator sobre a velocidade da via (a forma de cada um: life.js)
 export const KIND = { hatch: 'cars', sedan: 'cars', suv: 'cars', pickup: 'cars', van: 'cars', bus: 'bus', truck: 'trucks', semi: 'trucks', moto: 'motos', motobox: 'motos' };
 export const VTYPES = [
-  { id: 'hatch', L: 3.9, W: 1.72, ra: 1, acc: 2.4, vf: 1 },
-  { id: 'sedan', L: 4.5, W: 1.78, ra: 1.3, acc: 2.4, vf: 1 },
-  { id: 'suv', L: 4.6, W: 1.86, ra: 1.35, acc: 2.3, vf: 1 },
-  { id: 'pickup', L: 5.2, W: 1.9, ra: 1.65, acc: 2.1, vf: 0.97 },
-  { id: 'van', L: 5.0, W: 1.95, ra: 1.55, acc: 1.9, vf: 0.95 },
-  { id: 'bus', L: 12, W: 2.55, ra: 2.8, acc: 1.1, vf: 0.85 },
-  { id: 'truck', L: 7.6, W: 2.4, ra: 1.9, acc: 1.0, vf: 0.82 },
-  { id: 'semi', L: 15.5, W: 2.6, ra: 3.6, acc: 0.7, vf: 0.78, kp: 3.15, so: 1.7, sl: 5.9 },   // desenhado: só o cavalo
-  { id: 'moto', L: 2.0, W: 0.75, ra: 0.66, acc: 3.2, vf: 1.08, moto: true },
-  { id: 'motobox', L: 2.0, W: 0.75, ra: 0.66, acc: 3.0, vf: 1.05, moto: true },
+  { id: 'hatch', L: 3.9, W: 1.72, wr: 0.31, wb: 2.26, ra: 1, acc: 2.4, vf: 1 },
+  { id: 'sedan', L: 4.5, W: 1.78, wr: 0.31, wb: 2.86, ra: 1.3, acc: 2.4, vf: 1 },
+  { id: 'suv', L: 4.6, W: 1.86, wr: 0.36, wb: 2.96, ra: 1.35, acc: 2.3, vf: 1 },
+  { id: 'pickup', L: 5.2, W: 1.9, wr: 0.38, wb: 3.56, ra: 1.65, acc: 2.1, vf: 0.97 },
+  { id: 'van', L: 5.0, W: 1.95, wr: 0.34, wb: 3.1, ra: 1.55, acc: 1.9, vf: 0.95 },
+  { id: 'bus', L: 12, W: 2.55, wr: 0.5, wb: 6.4, ra: 2.8, acc: 1.1, vf: 0.85 },
+  { id: 'truck', L: 7.6, W: 2.4, wr: 0.5, wb: 4.35, ra: 1.9, acc: 1.0, vf: 0.82 },
+  { id: 'semi', L: 15.5, W: 2.6, wr: 0.5, wb: 3.3, ra: 3.6, acc: 0.7, vf: 0.78, kp: 3.15, so: 1.7, sl: 5.9 },   // desenhado: só o cavalo
+  { id: 'moto', L: 2.0, W: 0.75, wr: 0.3, wb: 1.34, ra: 0.66, acc: 3.2, vf: 1.08, moto: true },
+  { id: 'motobox', L: 2.0, W: 0.75, wr: 0.3, wb: 1.34, ra: 0.66, acc: 3.0, vf: 1.05, moto: true },
   // a CARRETA da carreta: não é um veículo (não nasce, não conta), é a segunda peça de cada `semi`, com direção própria.
   // kp = do meio do conjunto ao pino de engate (m, para a frente): as duas peças são desenhadas com origem no pino.
   // so/sl = centro (a partir do pino) e comprimento da sombra de cada peça. Fica por último: não muda o índice dos outros.
-  { id: 'trailer', part: 'semi', L: 15.5, W: 2.6, kp: 3.15, so: -4.85, sl: 12.1 },
+  { id: 'trailer', part: 'semi', L: 15.5, W: 2.6, wr: 0.5, wb: 0, kp: 3.15, so: -4.85, sl: 12.1 },
 ];
 export const CAR_COL = [['#e9e9e6', 30], ['#b9bcc0', 21], ['#101113', 17], ['#5b5f64', 14], ['#a3141a', 6], ['#1d3f7a', 5], ['#3b2416', 1.5], ['#c9b48a', 1.5], ['#2f5a3c', 1.2], ['#d4611c', 0.9], ['#e0b81c', 0.9], ['#7a1f3d', 1]];
 export const TRUCK_COL = [['#ececea', 50], ['#b9bcc0', 10], ['#a3141a', 12], ['#1d3f7a', 12], ['#e0a41c', 6], ['#2f6a3c', 6], ['#e86a1c', 4]];

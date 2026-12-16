@@ -36,7 +36,11 @@
 //    Desenho: caixa fechada só onde há terra sobre o teto; o resto é trincheira a céu aberto (furo no chão +
 //    muros de contenção), com parede de emboque onde a caixa começa. Túnel nunca aparece acima da terra.
 
-const KVERT = 0.008;     // curva vertical mínima: a rampa muda no máximo 0,8 % por metro (estrutura e plataforma no chão)
+const KVERT = 0.008;     // curva vertical mínima das estruturas: a rampa muda no máximo 0,8 % por metro
+// curva vertical da PLATAFORMA no chão, por classe (DNIT/AASHTO: o parâmetro K = metros por 1 % de variação de
+// rampa cresce com a velocidade de projeto; aqui a taxa 1/(100 K)). Rua local 30 km/h K~2,5; coletora 40-50 km/h
+// K~3,5-4; arterial/expressa K~5. Mais brando que isso o greide copiava as ondulações do relevo.
+const KPLAT = { motorway: 0.002, trunk: 0.002, primary: 0.002, secondary: 0.0025, tertiary: 0.003, minor: 0.004, busway: 0.003, ramp: 0.004 };
 const CROSS = 0.08;      // caimento máximo da seção transversal (superelevação máxima de norma, DNIT/AASHTO)
 const DENS = 8;          // m entre pontos ao longo das vias
 // limite rígido de declividade: em trecho apertado a rampa pode chegar a GLIM x a rampa de projeto da classe
@@ -184,16 +188,16 @@ function relaxCorrection(iters, NV, isCon, off, nbV, nbL, nbP, top, FZ, ZV, fixe
     }
   }
 }
-// passo 4: curva vertical — a rampa muda no máximo KVERT por metro ao longo de cada via (cV/cL por via, em cOff)
-function verticalCurve(iters, fixed, TW, isCon, ZV, top, cOff, cV, cL, cLo) {
+// passo 4: curva vertical — a rampa muda no máximo cK[via] por metro ao longo de cada via (cV/cL por via, em cOff)
+function verticalCurve(iters, fixed, TW, isCon, ZV, top, cOff, cV, cL, cLo, cK) {
   for (let it = 0; it < iters; it++) {
     clampFixed(fixed, ZV);
     let worst = twinPass(TW, isCon, ZV);
     for (let ci = 0; ci + 1 < cOff.length; ci++) {
-      const s = cOff[ci], n = cOff[ci + 1], lo = cLo[ci];
+      const s = cOff[ci], n = cOff[ci + 1], lo = cLo[ci], kv = cK[ci];
       for (let i = s + 1; i < n - 1; i++) {
         const v0 = cV[i - 1], v1 = cV[i], v2 = cV[i + 1], a = cL[i], b = cL[i + 1];
-        const d = ZV[v1] - (ZV[v0] * b + ZV[v2] * a) / (a + b), lim = KVERT * a * b / 2;
+        const d = ZV[v1] - (ZV[v0] * b + ZV[v2] * a) / (a + b), lim = kv * a * b / 2;
         if (d <= lim && d >= -lim) continue;
         const e = d > 0 ? d - lim : d + lim;
         const g0 = top[v0] <= lo ? b / (a + b) : 0, g1 = top[v1] <= lo ? 1 : 0, g2 = top[v2] <= lo ? a / (a + b) : 0, den = g1 + g0 * g0 + g2 * g2;
@@ -293,21 +297,38 @@ function buildModel(tiles, G, mRaw) {
   // em até 14 trechos, com raio de 5 a 45 m, todos os pontos à mesma distância do centro (±15%) e perímetro de UMA
   // volta. Na rotatória não se estaciona (CTB art. 181, I e XVIII: nas interseções e onde a via é a própria
   // interseção): ela fica SEM a faixa de estacionamento (E2), o leito é o das pistas de rolamento.
+  // O tile vetorial FUNDE as vias de mesmos atributos: o anel quase nunca vem como trecho próprio — cada braço
+  // chega, dá um quarto de volta e termina onde começa o seguinte (Dublin, 53.4032,-6.2584: quatro "minor" de
+  // 280–530 m). Por isso a face é procurada em PEDAÇOS: cada via cortada nos vértices que ela divide com outra
+  // (ponta ou vértice comum). Achado o anel, as vias que o carregam são cortadas ali de verdade, e só o pedaço
+  // do anel perde a faixa de estacionamento (o braço segue como era).
   {
     const TOL = 0.6 / mRaw, kq = (q) => Math.round(q[0] / TOL) * 1048573 + Math.round(q[1] / TOL);
-    const node = new Map(), key = (q) => {
+    const node = new Map(), find = (q) => {
       // a mesma ponta (até ~0,6 m) é o mesmo nó, mesmo caindo em células vizinhas
       const i = Math.round(q[0] / TOL), j = Math.round(q[1] / TOL);
       for (let di = -1; di <= 1; di++) for (let dj = -1; dj <= 1; dj++) { const k = (i + di) * 1048573 + j + dj; if (node.has(k)) return k; }
-      const k = kq(q); node.set(k, []); return k;
+      return null;
     };
-    const ok = (ln) => !ln.st.rail && !ln.kind && ln.L <= 150;
+    const key = (q) => { let k = find(q); if (k === null) node.set((k = kq(q)), []); return k; };
+    const ok = (ln) => !ln.st.rail && !ln.kind;
+    const cand = lines.filter(ok);
+    // nós: as pontas e os vértices internos que aparecem em duas vias ou mais
+    for (const ln of cand) { key(ln.raw[0]); key(ln.raw[ln.raw.length - 1]); }
+    const shared = new Map();
+    for (const ln of cand) for (let i = 1; i < ln.raw.length - 1; i++) { const k = kq(ln.raw[i]), s = shared.get(k); if (!s) shared.set(k, ln); else if (s !== ln) key(ln.raw[i]); }
     const E0 = [];
-    for (const ln of lines) {
-      if (!ok(ln)) continue;
-      const r = ln.raw, a = key(r[0]), b = key(r[r.length - 1]);
-      const e = { ln, a, b, r }; E0.push(e);
-      node.get(a).push(e, 0); node.get(b).push(e, 1);
+    for (const ln of cand) {
+      const r = ln.raw; let i0 = 0;
+      for (let i = 1; i < r.length; i++) {
+        if (i < r.length - 1 && find(r[i]) === null) continue;
+        let L = 0; for (let k = i0 + 1; k <= i; k++) L += Math.hypot(r[k][0] - r[k - 1][0], r[k][1] - r[k - 1][1]) * mRaw;
+        if (L <= 150) {
+          const pr = r.slice(i0, i + 1), a = key(pr[0]), b = key(pr[pr.length - 1]), e = { ln, a, b, r: pr, L, i0, i1: i };
+          E0.push(e); node.get(a).push(e, 0); node.get(b).push(e, 1);
+        }
+        i0 = i;
+      }
     }
     // direção de saída da ponta `end` (0 = começo, 1 = fim) para dentro do trecho
     const out = (e, end) => { const r = e.r, L = r.length - 1, [p, q] = end === 0 ? [r[0], r[1]] : [r[L], r[L - 1]], l = Math.hypot(q[0] - p[0], q[1] - p[1]) || 1; return [(q[0] - p[0]) / l, (q[1] - p[1]) / l]; };
@@ -317,7 +338,7 @@ function buildModel(tiles, G, mRaw) {
       for (let sense = -1; sense <= 1 && !done.has(e0); sense += 2) {
         const path = []; let e = e0, d = 1, len = 0, closed = false;
         for (let step = 0; step < 14; step++) {
-          path.push(e, d); len += e.ln.L; if (len > 290) break;
+          path.push(e, d); len += e.L; if (len > 290) break;
           const n = d > 0 ? e.b : e.a, [ox, oy] = out(e, d > 0 ? 1 : 0), hx = -ox, hy = -oy, l = node.get(n);
           if (n === e0.a && step >= 0 && (e !== e0 || e0.a === e0.b)) { closed = true; break; }
           let be = null, bd = 0, ba = -Infinity;
@@ -344,11 +365,23 @@ function buildModel(tiles, G, mRaw) {
         for (let i = 0; i < N; i++) { const q = Math.hypot(px[i] - cx, py[i] - cy) * mRaw; rr += q / N; if (q < r0) r0 = q; if (q > r1) r1 = q; }
         const turns = len / (2 * Math.PI * rr);
         if (rr < 5 || rr > 45 || (r1 - r0) / rr > 0.3 || turns < 0.9 || turns > 1.2) continue;
-        for (let i = 0; i < path.length; i += 2) {
-          const ln = path[i].ln; done.add(path[i]);
-          ln.rnd = true; if (ln.pk) { ln.w -= 2 * ln.pk; ln.pk = 0; }
-        }
+        for (let i = 0; i < path.length; i += 2) { const e = path[i]; done.add(e); (e.ln.rr ??= []).push([e.i0, e.i1]); }
       }
+    }
+    // corta as vias que carregam pedaços de anel: o pedaço do anel vira via própria, sem faixa de estacionamento
+    for (let li = lines.length - 1; li >= 0; li--) {
+      const ln = lines[li], rr = ln.rr; if (!rr) continue;
+      delete ln.rr;
+      const R = ln.raw, n = R.length - 1, cuts = [...new Set([0, n, ...rr.flat()])].sort((a, b) => a - b), parts = [];
+      for (let c = 0; c < cuts.length - 1; c++) {
+        const i0 = cuts[c], i1 = cuts[c + 1], raw = R.slice(i0, i1 + 1), rnd = rr.some(([a, b]) => a <= i0 && i1 <= b);
+        let L = 0; for (let k = 1; k < raw.length; k++) L += Math.hypot(raw[k][0] - raw[k - 1][0], raw[k][1] - raw[k - 1][1]) * mRaw;
+        const p = parts.length ? { ...ln, seq: seq++ } : ln; // o primeiro pedaço é a própria via
+        p.raw = parts.length ? raw.map((q) => q.slice()) : raw; p.L = L; // ponto próprio: as fases seguintes anotam nele
+        if (rnd) { p.rnd = true; if (p.pk) { p.w -= 2 * p.pk; p.pk = 0; } }
+        parts.push(p);
+      }
+      lines.splice(li, 1, ...parts);
     }
   }
   mark('rotatórias');
@@ -821,7 +854,7 @@ function buildModel(tiles, G, mRaw) {
   mark('terraplenagem 1ª escala');
   // 2ª ESCALA — toda via de carro no nível do chão (rua local, coletora, alça; a via larga entra de novo, já
   // sobre a própria plataforma). O relevo de partida é o da 1ª escala.
-  //  - greide Z ao longo do eixo: o mesmo ajuste linear local, com peso gaussiano de 25 m (curva vertical de rua
+  //  - greide Z ao longo do eixo: o mesmo ajuste linear local, com peso gaussiano de 40 m (curva vertical de rua
   //    local), sobre o relevo medido ao longo de todas essas vias. Função da posição: o nó comum a duas vias sai
   //    com a mesma cota nas duas, e os dois lados de uma divisa de tile também.
   //  - INTERSEÇÃO (regra de projeto: a via secundária chega na seção transversal da principal). Dentro do
@@ -838,7 +871,7 @@ function buildModel(tiles, G, mRaw) {
   {
     const roads = lines.filter((l) => !l.kind && l.fam === 0 && l.st.rank >= 1);
     if (roads.length) {
-      const G1 = G, g1 = grade, SIG = 25, RK = 2.5 * SIG / mRaw, TAPER = 12, STEP = 12 / mRaw, CS = 48 / mRaw;
+      const G1 = G, g1 = grade, SIG = 40, RK = 2.5 * SIG / mRaw, TAPER = 12, STEP = 12 / mRaw, CS = 48 / mRaw;
       const kg = new Map(), sg = new Map(), cg = new Map(), LD = 30;
       const put = (g, i, j, v) => { const k = i * 4096 + j; let a = g.get(k); if (!a) g.set(k, (a = [])); a.push(v); };
       const cells = (ax, ay, bx, by, fn) => {
@@ -1010,15 +1043,16 @@ function buildModel(tiles, G, mRaw) {
       {
         let nP = 0;
         for (const c of chains) nP += c.path.length;
-        const cOff = new Int32Array(chains.length + 1), cV = new Int32Array(nP), cL = new Float64Array(nP), cLo = new Float64Array(chains.length);
+        const cOff = new Int32Array(chains.length + 1), cV = new Int32Array(nP), cL = new Float64Array(nP), cLo = new Float64Array(chains.length), cK = new Float64Array(chains.length);
         chains.forEach((c, ci) => {
           const P = c.path, o = cOff[ci];
           for (let i = 0; i < P.length; i++) { const v = P[i]; cV[o + i] = v; cL[o + i] = i ? Math.max(0.05, Math.hypot(VX[v] - VX[P[i - 1]], VY[v] - VY[P[i - 1]]) * mRaw) : 0; }
-          cOff[ci + 1] = o + P.length; cLo[ci] = c.pr + 0.5;
+          cOff[ci + 1] = o + P.length; cLo[ci] = c.pr + 0.5; cK[ci] = (c.l.p.ramp ? KPLAT.ramp : KPLAT[c.l.key]) || 0.004;
         });
-        verticalCurve(120, fixed, TWa, isCon, ZV, TOP, cOff, cV, cL, cLo);
+        // curva mais longa = mais vértices a acomodar: o relaxamento local precisa de mais passadas (para cedo se convergir)
+        verticalCurve(400, fixed, TWa, isCon, ZV, TOP, cOff, cV, cL, cLo, cK);
       }
-      mark('2ª: curva vertical 120×');
+      mark('2ª: curva vertical');
       // trechos da plataforma: vértices de subdivisão que ficaram na reta entre os vizinhos não viram trecho
       for (const c of chains) {
         const P = c.path, sub = c.sub, a0 = abut.has(ck(c.V[0])), a1 = abut.has(ck(c.V[c.V.length - 1]));

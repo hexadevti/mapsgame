@@ -13,7 +13,7 @@ import { roadsLayer, sidewalkLayer, roadMapLayer, trafficDebugLayer, roadTypeLay
 import { heightsLayer, overtureLayer } from './layers/buildings.js';
 import { parkedLayer } from './life/parked.js';
 import { lightingLayer, powerLayer } from './layers/lighting.js';
-import { lifeLayers, trafficFrame, trafficTakePick, trafficSelectedPose, trafficSelected, trafficDebugHide, trafficFollow, trafficWaiting, trafficRoute, startTrip, cancelTrip } from './life/life.js';
+import { lifeLayers, soundLayer, soundHorn, soundUnlock, soundState, trafficFrame, trafficTakePick, trafficSelectedPose, trafficSelected, trafficDebugHide, trafficFollow, trafficWaiting, trafficRoute, startTrip, cancelTrip, trafficDrivePick, trafficTakeDrivePick, trafficDrive, setTraffic, trafficParams } from './life/life.js';
 import { initMinimap } from './minimap.js';
 import { fetchRoutes, searchPlaces, reversePlace } from './life/trip.js';
 import { initTrafficPanel } from './life/traffic-panel.js';
@@ -119,7 +119,7 @@ sunNear.shadow.autoUpdate = false;
 scene.add(sunNear, sunNear.target);
 // Hora do dia: o sol segue a hora solar local, a latitude do cenário e a época do ano (declinação de hoje).
 // SUN_DIR = onde o sol está de verdade (céu físico); LIGHT_DIR = de onde vem a luz direta e a sombra
-// (o sol de dia, a lua à noite — a troca acontece no crepúsculo, quando nenhuma das duas ilumina).
+// (o sol; à noite não há luz direta, só a direção da sombra muda no crepúsculo, quando ela já não aparece).
 const SUN_DIR = new THREE.Vector3(), LIGHT_DIR = new THREE.Vector3();
 const DECL = (() => {
   const d = new Date(), n = Math.floor((d - new Date(d.getFullYear(), 0, 0)) / 864e5);
@@ -250,7 +250,7 @@ function endCamDrag(e) {
   if (!camDrag || (e && e.pointerId !== camDrag.id)) return;
   const d = camDrag; camDrag = null;
   // botão direito sem arrastar (clique, não giro): menu do ponto
-  if (e?.type === 'pointerup' && d.mode === 'look' && Math.hypot(e.clientX - d.x0, e.clientY - d.y0) < 5 && performance.now() - d.t0 < 600) sceneCtxShow(e.clientX, e.clientY);
+  if (e?.type === 'pointerup' && d.mode === 'look' && Math.hypot(e.clientX - d.x0, e.clientY - d.y0) < 5 && performance.now() - d.t0 < 600 && !trafficDrivePick(e.clientX, e.clientY)) sceneCtxShow(e.clientX, e.clientY);   // com trânsito: num veículo, dirigir (a resposta chega em updateDrive); fora dele, o menu
   delete document.body.dataset.cam;
 }
 canvas.addEventListener('pointerup', endCamDrag);
@@ -310,7 +310,7 @@ const MOVE_KEYS = new Set(['KeyW', 'KeyA', 'KeyS', 'KeyD', 'KeyQ', 'KeyE',
   'ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'ShiftLeft', 'ShiftRight', 'ControlLeft', 'ControlRight']);
 window.addEventListener('keydown', (e) => {
   if (e.target instanceof HTMLInputElement || e.metaKey || e.altKey) return;
-  if (!MOVE_KEYS.has(e.code)) return;
+  if (!MOVE_KEYS.has(e.code) && !(drive && e.code === 'Space')) return;   // Espaço: freio de mão do modo livre
   // com Ctrl só valem as setas (giram a visão); outros atalhos Ctrl+tecla ficam livres
   if (e.ctrlKey && !e.code.startsWith('Arrow') && !e.code.startsWith('Control')) return;
   keys.add(e.code);
@@ -537,7 +537,7 @@ const shadowNearLayer = {
 const layers = new LayerManager({
   THREE, scene, renderer, camera, world, sky, sun, hemi, keys, cam, sunDir: SUN_DIR, lightDir: LIGHT_DIR,
   active: () => state === 'exploring', hour: () => timeH,
-}, layersPanel).add(roadsLayer, sidewalkLayer, ...roadTypeLayers, roadMapLayer, riverBedLayer, airportLayer, vegLayer, satGroundLayer, heightsLayer, overtureLayer, archiLayer, skyLayer, fogLayer, shadowLayer, shadowNearLayer, cloudsLayer, cloudShadowLayer, reflectLayer, windowsLayer, toneLayer, vignetteLayer, flareLayer, ...lifeLayers, parkedLayer, lightingLayer, powerLayer, trafficDebugLayer, liteLayer);
+}, layersPanel).add(roadsLayer, sidewalkLayer, ...roadTypeLayers, roadMapLayer, riverBedLayer, airportLayer, vegLayer, satGroundLayer, heightsLayer, overtureLayer, archiLayer, skyLayer, fogLayer, shadowLayer, shadowNearLayer, cloudsLayer, cloudShadowLayer, reflectLayer, windowsLayer, toneLayer, vignetteLayer, flareLayer, ...lifeLayers, soundLayer, parkedLayer, lightingLayer, powerLayer, trafficDebugLayer, liteLayer);
 layersPanel.querySelector('.lp-head').after($('time-ctl')); // hora do dia no topo do painel de camadas
 const toggleLayers = () => layersPanel.classList.toggle('hidden');
 const trafficPanel = initTrafficPanel($('traffic-panel'), [roadMapLayer, trafficDebugLayer].map((l) => ({ ...l, get: () => layers.on.has(l.id), set: (on) => layers.set(l.id, on) })));
@@ -557,6 +557,19 @@ optsMenu.addEventListener('click', (e) => { if (e.target.closest('button')) setO
 $('help-btn').addEventListener('click', (e) => { e.currentTarget.blur(); toggleHelp(); });
 helpPanel.querySelector('[data-close]').addEventListener('click', () => helpPanel.classList.add('hidden'));
 window.addEventListener('pointerdown', (e) => { if (!optsMenu.contains(e.target) && e.target !== optsBtn) setOpts(false); });
+// ---------------------------------------------------------------- som (life/sound.js): botão e volume na barra
+const sndCtl = $('snd-ctl'), sndBtn = $('snd-btn'), sndVol = $('snd-vol');
+function toggleSound() { layers.set(soundLayer.id, !layers.on.has(soundLayer.id)); soundUnlock(); syncSound(); }
+function syncSound() {
+  const { st, voices } = soundState();
+  sndBtn.textContent = st === 'off' ? '🔇' : st === 'locked' ? '🔈 ativar' : '🔊';
+  sndBtn.classList.toggle('locked', st === 'locked'); sndCtl.classList.toggle('off', st === 'off');
+  sndBtn.title = st === 'off' ? 'Som desligado: clique para ligar (K)' : st === 'locked' ? 'O navegador espera um clique para tocar' : `Som ligado (${voices} fontes perto): clique para desligar (K)`;
+  if (document.activeElement !== sndVol) sndVol.value = trafficParams.soundVol;
+}
+sndBtn.addEventListener('click', (e) => { e.currentTarget.blur(); if (soundState().st === 'locked') { soundUnlock(); setTimeout(syncSound, 100); } else toggleSound(); });
+sndVol.addEventListener('input', () => { setTraffic('soundVol', +sndVol.value); soundUnlock(); });
+setInterval(syncSound, 500); syncSound();
 window.addEventListener('keydown', (e) => {
   if (state !== 'exploring' || e.target instanceof HTMLInputElement || e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.code === 'KeyL') toggleLayers();
@@ -567,6 +580,10 @@ window.addEventListener('keydown', (e) => {
   else if (e.code === 'KeyO') setOpts(optsMenu.classList.contains('hidden'));
   else if (e.code === 'KeyF') toggleVcam('follow');
   else if (e.code === 'KeyC') toggleVcam('ride');
+  else if (e.code === 'KeyG' && drive && !e.repeat) soundHorn();   // buzina
+  else if (e.code === 'KeyK' && !e.repeat) toggleSound();
+  else if (drive && !e.repeat && trafficParams.driveGTA && (e.code === 'KeyQ' || e.code === 'KeyE')) trafficDrive({ blink: e.code === 'KeyQ' ? -1 : 1 });   // modo livre: Q/E é a alavanca da seta
+  else if (drive && !e.repeat && DRIVE_KEYS[e.code] && !trafficParams.driveGTA) trafficDrive(DRIVE_KEYS[e.code]);   // no modo livre A/D é o volante
 });
 
 // ---------------------------------------------------------------- câmera presa a um veículo
@@ -575,7 +592,7 @@ window.addEventListener('keydown', (e) => {
 let vcam = null, vehHintKey = '', tripAuto = false;
 const vehHint = $('veh-hint');
 const VEH_EYE = { cars: [1.22, 0.04], motos: [1.45, -0.1], bus: [2.25, 0.38], trucks: [2.45, 0.34] }; // altura do olho e avanço (× comprimento)
-function stopVcam(back) { if (!vcam) return; if (back) { const b = vcam.back; cam.pos.copy(b.pos); cam.heading = b.h; cam.pitch = b.p; } vcam = null; camVel.set(0, 0, 0); camZoom.set(0, 0, 0); cam.pitch = Math.max(CAM_MIN_PITCH, Math.min(CAM_MAX_PITCH, cam.pitch)); }
+function stopVcam(back) { if (!vcam) return; stopDrive(); if (back) { const b = vcam.back; cam.pos.copy(b.pos); cam.heading = b.h; cam.pitch = b.p; } vcam = null; camVel.set(0, 0, 0); camZoom.set(0, 0, 0); cam.pitch = Math.max(CAM_MIN_PITCH, Math.min(CAM_MAX_PITCH, cam.pitch)); }
 function toggleVcam(mode) {
   if (vcam?.mode === mode) { stopVcam(); return; }
   const p = trafficSelectedPose(); if (!p) return;
@@ -584,7 +601,12 @@ function toggleVcam(mode) {
 function updateVcam(dt) {
   const p = trafficSelectedPose(), v = vcam;
   if (!p) { stopVcam(); return false; }
-  for (const c of MOVE_KEYS) if (keys.has(c) && !c.startsWith('Shift')) { stopVcam(); return false; }
+  if (drive) {   // dirigindo: as teclas são do carro
+    const thr = (keys.has('KeyW') || keys.has('ArrowUp') ? 1 : 0) - (keys.has('KeyS') || keys.has('ArrowDown') ? 1 : 0); if (thr !== drive.thr) trafficDrive({ thr: (drive.thr = thr) });
+    // direção totalmente livre: volante (A/D, setas), freio de mão (Espaço) e a cota do terreno debaixo do carro, a cada quadro
+    if (trafficParams.driveGTA) trafficDrive({ steer: (keys.has('KeyD') || keys.has('ArrowRight') ? 1 : 0) - (keys.has('KeyA') || keys.has('ArrowLeft') ? 1 : 0), hb: keys.has('Space') ? 1 : 0, gy: world.heightAt(p.x, p.z) ?? null });
+  }
+  else for (const c of MOVE_KEYS) if (keys.has(c) && !c.startsWith('Shift')) { stopVcam(); return false; }
   if (v.lh != null) { v.yaw += ((cam.heading - v.lh + 540) % 360) - 180; v.pitch = Math.max(-80, Math.min(40, v.pitch + cam.pitch - v.lp)); } // o que o botão direito girou desde o último quadro
   let dh = 180 - p.yaw / DEG - v.h; dh -= Math.round(dh / 360) * 360; v.h += dh * (1 - Math.exp(-dt * (v.mode === 'ride' ? 14 : 4)));
   const ride = v.mode === 'ride', heading = (((v.h + v.yaw) % 360) + 360) % 360, pitch = v.pitch + (ride ? Math.atan(p.g) / DEG * Math.cos(v.yaw * DEG) : 0);
@@ -601,6 +623,73 @@ function updateVcam(dt) {
   cam.heading = v.lh = heading; cam.pitch = v.lp = pitch;
   return true;
 }
+// ---------------------------------------------------------------- modo dirigir
+// Botão direito num veículo: ele passa a ser dirigido pelo usuário, sempre no trilho (a simulação continua cuidando
+// de faixa, curva, distância, sinal e preferência — ver MODO DIRIGIR em life/sim.js). W acelera, S freia; A / D ligam
+// a seta para a próxima esquina (de novo: outra saída do mesmo lado; a tecla do outro lado: desliga); Q / E trocam
+// de faixa ou, em mão dupla, ultrapassam pela contramão e voltam. A câmera é a de seguir (ou a de dentro, com C).
+let drive = null;
+const DRIVE_KEYS = { KeyA: { turn: -1 }, KeyD: { turn: 1 }, KeyQ: { lane: -1 }, KeyE: { lane: 1 } };
+const dash = $('drive-dash'), dashEl = (c) => dash.querySelector(c);
+const dashSpeed = dashEl('.dd-speed b'), dashUnit = dashEl('.dd-speed small'), dashL = dashEl('.dd-l'), dashR = dashEl('.dd-r'), dashLimit = dashEl('.dd-limit'), dashLanes = dashEl('.dd-lanes'), dashPedal = dashEl('.dd-pedal'), dashMsg = dashEl('.dd-msg');
+let dashKey = '';
+// opções de direção (acima do limite, passar no vermelho, direção livre): parâmetros do trânsito, valem só para o veículo dirigido
+const driveOpts = $('drive-opts'), driveBoxes = [...driveOpts.querySelectorAll('input[data-tp]')];
+for (const b of driveBoxes) b.addEventListener('change', () => { setTraffic(b.dataset.tp, b.checked); b.blur(); });   // blur: o teclado volta para o carro
+// modo GTA: botão à parte (o carro sai do trilho; as opções de cima deixam de valer e ficam apagadas)
+const gtaBtn = driveOpts.querySelector('.do-gta-btn'), gtaState = gtaBtn.querySelector('b'), railBox = driveOpts.querySelector('.do-rail');
+gtaBtn.addEventListener('click', () => { setTraffic('driveGTA', !trafficParams.driveGTA); gtaBtn.blur(); });
+// sensibilidade e curva do volante (só aparecem com a direção totalmente livre)
+const steerBoxes = [...driveOpts.querySelectorAll('.do-range')].map((box) => {
+  const inp = box.querySelector('input'), val = box.querySelector('b'), id = inp.dataset.tpr, fmt = (v) => v.toFixed(2) + (id === 'driveCurve' ? '' : '×');
+  inp.addEventListener('input', () => { setTraffic(id, +inp.value); val.textContent = fmt(+inp.value); });
+  inp.addEventListener('change', () => inp.blur());
+  return { box, inp, val, id, fmt };
+});
+function startDrive() {
+  if (!vcam) toggleVcam('follow');
+  if (!vcam) return;
+  drive = { thr: 0, t: performance.now() }; keys.clear();
+  trafficDrive({ on: true, thr: 0 });
+}
+function stopDrive() { if (!drive) return; drive = null; trafficDrive({ on: false }); }
+function updateDrive() {
+  const dp = trafficTakeDrivePick();
+  if (dp) { if (dp.hit && state === 'exploring') startDrive(); else if (state === 'exploring') sceneCtxShow(dp.x, dp.y); }
+  const info = drive ? trafficSelected() : null, d = info?.drive;
+  if (drive && !d && performance.now() - drive.t > 800) drive = null;   // a simulação já não o dirige (outro veículo escolhido, veículo perdido)
+  const on = !!drive && !!d && state === 'exploring';
+  dash.classList.toggle('hidden', !on); driveOpts.classList.toggle('hidden', !on);
+  if (!on) { dashKey = ''; return; }
+  for (const b of driveBoxes) b.checked = !!trafficParams[b.dataset.tp];   // também mudam no painel de trânsito
+  const gta = !!trafficParams.driveGTA;
+  gtaBtn.classList.toggle('on', gta); gtaState.textContent = gta ? 'ligado' : 'desligado'; railBox.classList.toggle('off', gta);
+  driveOpts.querySelector('.do-sub').classList.toggle('hidden', !gta);
+  for (const r of steerBoxes) {
+    r.box.classList.toggle('hidden', !gta || (r.id === 'driveAssistK' && !trafficParams.driveAssist));   // a intensidade só com o ajuste fino ligado
+    if (document.activeElement !== r.inp) { const sv = +(trafficParams[r.id] ?? r.inp.value); if (+r.inp.value !== sv) { r.inp.value = sv; r.val.textContent = r.fmt(sv); } }
+  }
+  const k = d.mph ? 1 / 1.609 : 1, sp = Math.round((d.rev ? d.rkmh : info.kmh) * k), far = d.dist >= 0 ? fmtDist(d.dist) : '';
+  const pedal = d.rev ? 'rev' : d.thr < 0 ? 'brake' : d.auto ? 'auto' : d.thr > 0 ? 'gas' : '';
+  const msg = d.free ? 'Direção livre · <kbd>A</kbd>/<kbd>D</kbd> volante, <kbd>W</kbd>/<kbd>S</kbd> acelera, freia e ré, <kbd>Espaço</kbd> freio de mão' : d.rev ? 'Marcha ré · <kbd>S</kbd> anda para trás, <kbd>W</kbd> freia e engata a frente' : d.deny ? '⛔ Sem espaço para ultrapassar agora'
+    : d.ovt === 1 ? `Ultrapassando · <kbd>${d.left ? 'Q' : 'E'}</kbd> volta para a faixa` : d.ovt === 2 ? 'Voltando para a faixa assim que couber…'
+    : d.turn ? (d.dist >= 0 ? `${d.turn < 0 ? '↰ Esquerda' : '↱ Direita'} em ${far}` + (d.n > 1 ? ` · saída ${d.opt + 1} de ${d.n} (<kbd>${d.turn < 0 ? 'A' : 'D'}</kbd> troca)` : '') : `Seta ligada: sem ${d.turn < 0 ? 'esquerda' : 'direita'} permitida à vista`)
+    : d.auto ? (d.sig ? '🚦 Parando no sinal' : '🛑 Freio automático') : '';
+  const key = [sp, d.blink, d.turn, d.limit, d.lane, d.want, d.nd, d.ow, d.ovt, pedal, msg].join('|');
+  if (key === dashKey) return;
+  dashKey = key;
+  dashSpeed.textContent = sp; dashUnit.textContent = d.mph ? 'mph' : 'km/h'; dashLimit.textContent = d.limit;
+  dashSpeed.classList.toggle('over', sp > d.limit + 2);
+  dashL.className = 'dd-arrow dd-l' + (d.blink < 0 ? ' on' : ''); dashR.className = 'dd-arrow dd-r' + (d.blink > 0 ? ' on' : '');
+  // faixas, da esquerda para a direita de quem dirige: as do seu sentido e, em mão dupla, a da contramão ao lado do eixo
+  const cells = [];
+  for (let l = 0; l < d.nd; l++) cells.push(`<i class="${l === d.lane && !d.ovt ? 'me' : l === d.want ? 'want' : ''}"></i>`);
+  if (!d.ow) cells.unshift(`<i class="opp${d.ovt ? ' me' : ''}"></i>`);
+  if (d.left) cells.reverse();
+  dashLanes.innerHTML = cells.join('');
+  dashPedal.className = 'dd-pedal ' + pedal; dashPedal.textContent = pedal === 'rev' ? 'RÉ' : pedal === 'brake' ? 'FREIO' : pedal === 'auto' ? 'AUTO' : pedal === 'gas' ? 'ACEL' : '—';
+  dashMsg.innerHTML = msg; dashMsg.classList.toggle('hidden', !msg);
+}
 const minimap = initMinimap({ world });
 function updateMinimap(dt) {
   const on = state === 'exploring' && !!vcam, tr = on ? trafficSelected()?.trip : null;
@@ -613,13 +702,14 @@ function updateVehHint() {
   if (tripAuto && tr) { if (vcam?.mode !== 'follow') toggleVcam('follow'); if (vcam) tripAuto = false; }
   if (trafficTakePick() && on && !vcam) toggleVcam('follow'); // clique num veículo: já passa a segui-lo (já seguindo ou dentro de outro, troca de veículo e fica no modo)
   const tripTxt = (vcam && trafficWaiting() ? '⏳ Parado: carregando o mapa à frente' + (tr ? ' · ' : '') : '') + (!tr ? '' : tr.done ? '🏁 Você chegou ao destino' : `🧭 Faltam ${fmtDist(tr.rem)} de ${fmtDist(tr.tot)}`);
-  const mode = !on ? '' : vcam ? vcam.mode : 'sel', key = mode && mode + '|' + tripTxt;
+  const mode = !on ? '' : drive ? 'drive' : vcam ? vcam.mode : 'sel', key = mode && mode + '|' + tripTxt;
   trafficFollow(!!vcam); trafficDebugHide(!!vcam); // seguindo ou de dentro do veículo, sem os desenhos de depuração na frente
   if (key === vehHintKey) return;
   vehHintKey = key; vehHint.classList.toggle('hidden', !key);
-  vehHint.innerHTML = (tripTxt ? `<b>${tripTxt}</b> · ` : '') + (mode === 'follow' ? 'Seguindo o veículo · <kbd>F</kbd> soltar · <kbd>C</kbd> câmera do veículo · <kbd>Esc</kbd> voltar · Botão direito: girar · Roda: distância · <kbd>M</kbd> minimapa'
+  vehHint.innerHTML = (tripTxt ? `<b>${tripTxt}</b> · ` : '') + (mode === 'drive' ? '🚗 Dirigindo · <kbd>W</kbd> acelera · <kbd>S</kbd> freia · <kbd>A</kbd> <kbd>D</kbd> seta para a próxima esquina · <kbd>Q</kbd> <kbd>E</kbd> faixa / ultrapassar · <kbd>Esc</kbd> soltar o volante'
+    : mode === 'follow' ? 'Seguindo o veículo · <kbd>F</kbd> soltar · <kbd>C</kbd> câmera do veículo · <kbd>Esc</kbd> voltar · Botão direito: girar · Roda: distância · <kbd>M</kbd> minimapa'
     : mode === 'ride' ? 'Câmera do veículo · <kbd>C</kbd> soltar · <kbd>F</kbd> seguir · <kbd>Esc</kbd> voltar · Botão direito: olhar em volta · <kbd>M</kbd> minimapa'
-    : mode ? 'Veículo selecionado · <kbd>F</kbd> seguir · <kbd>C</kbd> câmera do veículo' : '');
+    : mode ? 'Veículo selecionado · <kbd>F</kbd> seguir · <kbd>C</kbd> câmera do veículo · Botão direito nele: dirigir' : '');
 }
 
 // ---------------------------------------------------------------- laço
@@ -681,7 +771,7 @@ renderer.setAnimationLoop(() => {
     if (state === 'exploring' && (keys.size || camDrag || vcam || camZoom.lengthSq() > 0.01)) safeUntil = 0; // o usuário assumiu
     else keepCameraClear();
   }
-  applyCamera(); updateVehHint(); updateMinimap(dt);
+  applyCamera(); updateDrive(); updateVehHint(); updateMinimap(dt);
   updateSunAndView(g);
   atmo.uTime.value += dt; updateClouds(dt); atmo.uFogBase.value = g; atmo.uFogFar.value = scene.fog.far;
   pmark('sol');
@@ -1118,6 +1208,7 @@ window.addEventListener('keydown', (e) => {
     if (!sceneCtx.classList.contains('hidden')) sceneCtxHide();
     else if (!optsMenu.classList.contains('hidden')) setOpts(false);
     else if (!helpPanel.classList.contains('hidden')) helpPanel.classList.add('hidden');
+    else if (state === 'exploring' && drive) stopDrive(); // Esc dirigindo: solta o volante (o veículo volta a andar sozinho, a câmera continua nele)
     else if (state === 'exploring' && vcam) stopVcam(true); // Esc primeiro solta a câmera do veículo e volta para a visão de antes
     else if (state === 'exploring') toMap();
     else if (state === 'picking') resume();

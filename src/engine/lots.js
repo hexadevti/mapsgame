@@ -159,10 +159,11 @@ function fenceRun(A, G, Lp, ax, az, bx, bz, posts) {
     for (let i = 0; i < n; i++) { const x = ax + ux * (len * (i + 0.5)) / n, z = az + uz * (len * (i + 0.5)) / n; out.push(x, gh(x, z), z, GK_HEDGE, hd, rnd(Math.round(x * 7) ^ Math.round(z * 13), 3)); }
     return;
   }
-  const np = Math.max(1, Math.ceil(len / 2.5)), sl = len / np;
+  const np = Math.max(1, Math.ceil(len / 2.5)), sl = len / np, fw = A.lot.out.fences;
   for (let i = 0; i < np; i++) {
     const xa = ax + ux * sl * i, za = az + uz * sl * i, xb = xa + ux * sl, zb = za + uz * sl, cx = (xa + xb) / 2, cz = (za + zb) / 2;
     const g0 = gh(xa, za), g1 = gh(xb, zb), gm = gh(cx, cz), lo = Math.min(g0, g1, gm) - 0.25, yt = gm + h;
+    if (fw) fw.push(xa, za, xb, zb, lo, yt);   // colisão do modo dirigir livre (life/sim.js), como os lados dos prédios
     if (ft === 'wall' || ft === 'low') {
       BOX(G, cx, cz, ux, uz, sl / 2, 0.09, lo, yt, fc, top, true, false);
       BOX(G, cx, cz, ux, uz, sl / 2, 0.13, yt, yt + 0.06, top, top, true, true);

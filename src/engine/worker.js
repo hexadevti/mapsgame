@@ -1039,10 +1039,20 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
     };
     // camada "Arquitetura procedural": o prédio sai do gerador de estilos (archi.js) no lugar da caixa extrudada
     // e o lote da frente (lots.js): acesso de carro / rampa, caminho, degraus, muro, jardim — só no detalhe máximo
-    if (opts?.archi && full) lotOut = { mesh: new Mesh(true), garden: [], trees: [], cars: [], holes: [] };
+    if (opts?.archi && full) lotOut = { mesh: new Mesh(true), garden: [], trees: [], cars: [], holes: [], fences: [] };
     const AR = opts?.archi ? archiSetup({ P: opts.archi, earcut, blds, m, E, gh, full, z, x, y, roads: roadsList, landuse: feats('landuse'),
       lot: lotOut, lotCfg: { sidewalk: !!(opts?.sidewalk && pm), parking: !!opts?.parking } }) : null;
     if (AR?.lot) lotAR = AR; else lotOut = null;
+    // paredes para colisão (modo dirigir livre, life/sim.js): cada lado do contorno [x0, z0, x1, z1, pé, topo] em m do bloco
+    const WL = [];
+    for (const b of blds) {
+      const rings = [b.poly.outer, ...b.poly.holes];
+      let gmin = Infinity, gsum = 0; const o = b.poly.outer;
+      for (let k = 0; k < o.length - 1; k++) { const g = gh(o[k][0] * m, o[k][1] * m); if (g < gmin) gmin = g; gsum += g; }
+      const gavg = gsum / Math.max(1, o.length - 1), yt = gavg + b.h, yb = b.mh > 0 ? gavg + b.mh : gmin - 1.2;
+      for (const r of rings) for (let k = 0; k < r.length - 1; k++) WL.push(r[k][0] * m, r[k][1] * m, r[k + 1][0] * m, r[k + 1][1] * m, yb, yt);
+    }
+    if (WL.length) { result.walls = new Float32Array(WL); transfer.push(result.walls.buffer); }
     for (const b of blds) {
       if (AR) { archiBuilding(AR, b, bucket(b)); continue; }
       const { bm, win } = bucket(b);
@@ -1302,6 +1312,7 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
       result.holes = true;
     }
     if (lotOut.cars.length) parkCars = parkCars ? [...parkCars, ...lotOut.cars] : lotOut.cars;
+    if (lotOut.fences.length) { const w = new Float32Array((result.walls ? result.walls.length : 0) + lotOut.fences.length); if (result.walls) w.set(result.walls); w.set(lotOut.fences, w.length - lotOut.fences.length); result.walls = w; transfer.push(w.buffer); }   // muros e cercas dos lotes: colisão, com os prédios
   }
 
   // furo da trincheira dos túneis (o chão some ali; os muros de contenção fecham as bordas)

@@ -61,6 +61,7 @@
   <div id="viewer-ui" class="hidden">
     <div id="veh-hint" class="hidden"></div>
     <span id="place-name"></span>
+    <span id="snd-ctl"><button id="snd-btn" type="button" title="Som do trânsito: liga e desliga (K)">🔊</button><input id="snd-vol" type="range" min="0" max="2" step="0.05" title="Volume do som"></span>
     <button id="opts-btn" type="button" title="Camadas, trânsito, inspetor, cache e ajuda (O)">⚙️ Opções</button>
     <div id="opts-menu" class="hidden">
       <button id="layers-btn" type="button" title="Liga e desliga as melhorias visuais e muda a hora do dia">🗂️ Camadas <kbd>L</kbd></button>
@@ -69,6 +70,29 @@
       <button id="inspect-btn" type="button" title="Modo depuração: clique em qualquer elemento da cena para ver a origem dos dados, a camada e onde o código o desenha">🔎 Inspetor <kbd>I</kbd></button>
       <button id="cache-btn" type="button" title="O que está guardado em disco neste navegador: ver, exportar, importar, limpar">💾 Cache</button>
       <button id="help-btn" type="button" title="Teclas e comandos">❓ Ajuda e teclas <kbd>H</kbd></button>
+    </div>
+  </div>
+  <!-- Painel do veículo no modo dirigir (src/app.js: updateDrive) -->
+  <div id="drive-dash" class="hidden">
+    <div class="dd-top"><span class="dd-arrow dd-l">◀</span><div class="dd-speed"><b>0</b><small>km/h</small></div><span class="dd-arrow dd-r">▶</span></div>
+    <div class="dd-row"><span class="dd-limit" title="Limite da via">50</span><div class="dd-lanes" title="Faixas (a tracejada é a contramão)"></div><span class="dd-pedal">—</span></div>
+    <div class="dd-msg hidden"></div>
+  </div>
+  <!-- Opções do modo dirigir (os mesmos parâmetros do grupo "Modo dirigir" no painel de trânsito) -->
+  <div id="drive-opts" class="hidden">
+    <div class="do-head">Opções de direção</div>
+    <div class="do-rail">
+      <label title="O veículo passa do limite da via: o teto é o do próprio veículo (~190 km/h no carro)"><input type="checkbox" data-tp="driveFast" /> Acelerar acima do limite</label>
+      <label title="O semáforo não segura; ainda espera quem já está atravessando"><input type="checkbox" data-tp="driveRed" /> Passar no sinal vermelho</label>
+      <label title="Só você freia (S): nada de freio automático atrás de outro veículo, no cruzamento, no sinal ou na curva. Bateu, para"><input type="checkbox" data-tp="driveFree" /> Direção livre (sem freio automático)</label>
+      <label title="Q/E para o lado do eixo: entra na contramão a qualquer hora, mesmo com alguém vindo de frente ou perto do cruzamento; só volta quando você pedir"><input type="checkbox" data-tp="driveOpp" /> Ultrapassar pela contramão (sem restrição)</label>
+    </div>
+    <div class="do-gta">
+      <button type="button" class="do-gta-btn" data-tp="driveGTA" title="O carro sai do trilho: A/D volante, W acelera, S freia e dá ré, Espaço freio de mão. Anda por onde quiser e bate nos outros veículos, nos prédios, nos postes, nas placas e nas árvores">Modo GTA <b>desligado</b></button>
+      <div class="do-range" title="Quanto e quão depressa o volante esterça na direção totalmente livre; fica mais leve sozinho conforme a velocidade sobe"><span>Sensibilidade do volante <b data-tpv="driveSteer">1.00×</b></span><input type="range" data-tpr="driveSteer" min="0.2" max="3" step="0.05" value="1" /></div>
+      <div class="do-range" title="Como a esterçada cresce enquanto a tecla fica apertada: 1 = linear; maior = começa suave (toque curto corrige pouco) e só chega ao máximo segurando; menor = vira forte logo de cara"><span>Curva do volante <b data-tpv="driveCurve">1.80</b></span><input type="range" data-tpr="driveCurve" min="0.5" max="3" step="0.1" value="1.8" /></div>
+      <label class="do-sub" title="Sobre uma rua e quase no rumo dela, o volante só mantém a direção, paralelo à rua (facilita dirigir com teclado), sem puxar de volta para a faixa; esterçando, a correção some, e dá para sair da rua normalmente"><input type="checkbox" data-tp="driveAssist" /> Ajuste fino na via</label>
+      <div class="do-range do-assist" title="Quanto o ajuste fino segura a direção da rua: menos que 1 só ajuda de leve, mais que 1 segura firme"><span>Intensidade do ajuste <b data-tpv="driveAssistK">1.00×</b></span><input type="range" data-tpr="driveAssistK" min="0.2" max="2" step="0.05" value="1" /></div>
     </div>
   </div>
   <!-- Painel de camadas (preenchido por src/layers/manager.js) -->
@@ -90,8 +114,20 @@
       <dt>Clique</dt><dd>escolhe um veículo</dd>
       <dt><kbd>F</kbd></dt><dd>seguir o veículo (roda: distância)</dd>
       <dt><kbd>C</kbd></dt><dd>câmera de dentro do veículo</dd>
+      <dt>Botão direito</dt><dd>num veículo (andando ou estacionado): dirigir</dd>
       <dt><kbd>M</kbd></dt><dd>mostrar / esconder o minimapa</dd>
       <dt><kbd>+</kbd> / <kbd>−</kbd></dt><dd>zoom do minimapa (ou a roda sobre ele)</dd>
+    </dl>
+    <div class="lp-group">Dirigindo</div>
+    <dl>
+      <dt><kbd>W</kbd> / <kbd>S</kbd></dt><dd>acelerar / frear (atrás de outro veículo e no sinal ele freia sozinho)</dd>
+      <dt><kbd>S</kbd> parado</dt><dd>engata a ré (S anda para trás; W freia e volta para a frente)</dd>
+      <dt><kbd>Espaço</kbd></dt><dd>freio de mão (direção totalmente livre)</dd>
+      <dt><kbd>A</kbd> / <kbd>D</kbd></dt><dd>seta: vira na próxima esquina permitida · de novo: outra saída do mesmo lado · a tecla oposta: desliga</dd>
+      <dt><kbd>Q</kbd> / <kbd>E</kbd></dt><dd>trocar de faixa · em mão dupla: ultrapassar pela contramão e voltar</dd>
+      <dt><kbd>C</kbd> / <kbd>F</kbd></dt><dd>câmera de dentro / de seguir</dd>
+      <dt><kbd>G</kbd></dt><dd>buzina</dd>
+      <dt><kbd>Esc</kbd></dt><dd>soltar o volante (o veículo volta a andar sozinho)</dd>
     </dl>
     <div class="lp-group">Painéis</div>
     <dl>
@@ -100,6 +136,7 @@
       <dt><kbd>T</kbd></dt><dd>trânsito</dd><dt><kbd>B</kbd></dt><dd>arquitetura dos prédios</dd>
       <dt><kbd>I</kbd></dt><dd>inspetor</dd>
       <dt><kbd>H</kbd></dt><dd>esta ajuda</dd>
+      <dt><kbd>K</kbd></dt><dd>som liga / desliga</dd>
       <dt><kbd>Esc</kbd></dt><dd>solta o veículo; sem veículo, volta ao mapa</dd>
     </dl>
   </div>

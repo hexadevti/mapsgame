@@ -2,7 +2,7 @@
 // no Web Worker (life/sim-worker.js). A página só manda a câmera e os blocos com rede e recebe, a cada quadro, as
 // matrizes prontas para as malhas instanciadas (life/life.js).
 
-import { BUSWAY, hash2, sample, Net, laneOffset, junctionCurve, movements, exitLane } from './net.js';
+import { BUSWAY, hash2, sample, Net, laneOffset, junctionCurve, bezPrep, bezAt, surfY, surfK, movements, exitLane } from './net.js';
 import { MAXV, MAXC, LOD_NEAR, V_DENS, ROUTE_W, DAY_V, END_V, BUS_F, TRUCK_F, tpDefaults, tab, hexLin, regionOf, tuneCtl, sigState, sigClear,
   KIND, VTYPES, CAR_COL, TRUCK_COL, MOTO_COL, RAILT, RAIL_KEYS, MAXT, GB, WHITE, Frust } from './common.js';
 
@@ -11,6 +11,293 @@ const TRAC = 1.5, TRAIL = 7.5;   // carreta: m de caminho em que o cavalo alinha
 const MIX = { cars: 'mixCars', motos: 'mixMotos', bus: 'mixBus', trucks: 'mixTrucks' };
 const WEEKEND = [0, 6].includes(new Date().getDay());
 const rnd = Math.random;
+
+// ------------------------------------------------------------------------------------------------ rodas e suspensão
+// Só desenho: nada aqui muda o andar do veículo. A partir do movimento do quadro (posição, rumo, rampa) cada
+// veículo desenhado de perto ganha: o giro das rodas (distância andada ÷ raio), o esterço das da frente (modelo de
+// bicicleta: entre-eixos × curvatura do caminho) e a carroceria sobre molas com amortecedor — afunda a frente na
+// freada e a traseira na arrancada (arfagem), deita para fora da curva (rolagem) e quica nas lombadas, nas
+// emendas do asfalto e na troca de rampa (o fim da descida comprime, o topo da subida alivia). A moto não rola
+// para fora: inclina para dentro da curva, o ângulo que equilibra a força centrífuga.
+// Saída por veículo (6 números): giro (rad), velocidade do giro (rad/s, a página adianta entre quadros), esterço
+// (rad), deslocamento vertical da carroceria (m), arfagem (rad, + = frente para baixo), rolagem (rad, + = lado
+// direito para baixo).
+const SUS = {   // f = frequência da mola (Hz), z = amortecimento (fração do crítico), kp/kr = rad por m/s² de aceleração
+  car: { f: 1.45, z: 0.32, kp: 0.0065, kr: 0.0105, bump: 0.035 },
+  heavy: { f: 1.1, z: 0.28, kp: 0.0045, kr: 0.0125, bump: 0.05 },
+  moto: { f: 2.2, z: 0.4, kp: 0.012, kr: 0, bump: 0.025 },
+};
+const TAU = Math.PI * 2;
+const wrapPi = (a) => a - TAU * Math.floor((a + Math.PI) / TAU);
+function susNew() { return { n: -2, x: 0, y: 0, z: 0, yaw: 0, g: 0, v: NaN, ax: 0, ay: 0, ang: rnd() * TAU, rate: 0, st: 0, nb: 3 + rnd() * 20, h: 0, hv: 0, p: 0, pv: 0, r: 0, rv: 0 }; }
+function suspend(s, T, rn, dt, yw, px, py, pz, g, W, k) {
+  const fx = Math.sin(yw), fz = Math.cos(yw), P = T.moto ? SUS.moto : T.L > 6 ? SUS.heavy : SUS.car;
+  const dx = px - s.x, dz = pz - s.z, ds = dx * fx + dz * fz;
+  if (s.n !== rn - 1 || Math.abs(ds) > 40 || !(dt > 0)) {   // primeiro quadro de perto (ou salto): parte do repouso
+    if (s.n !== rn - 1 || Math.abs(ds) > 40) { s.v = NaN; s.ax = s.ay = s.st = s.h = s.hv = s.p = s.pv = s.r = s.rv = 0; }
+    s.x = px; s.y = py; s.z = pz; s.yaw = yw; s.g = g; s.n = rn; s.rate = 0;
+  } else {
+    const v = ds / dt, dyaw = wrapPi(yw - s.yaw), lo = Math.min(1, dt * 7);
+    if (s.v !== s.v) s.v = v;                                                                        // primeiro passo: já vinha andando
+    s.ax += (Math.max(-12, Math.min(8, (v - s.v) / dt)) - s.ax) * lo;                                 // aceleração ao longo do veículo
+    s.ay += (Math.max(-10, Math.min(10, v * dyaw / dt)) - s.ay) * lo;                                  // aceleração centrípeta (+ = para a esquerda)
+    if (Math.abs(ds) > 0.02 && T.wb) s.st += (Math.max(-0.62, Math.min(0.62, Math.atan(T.wb * dyaw / ds))) - s.st) * Math.min(1, dt * 9);
+    s.ang = (s.ang + ds / T.wr) % TAU; s.rate = v / T.wr;
+    // forças na carroceria: troca de rampa (aceleração vertical da pista ≈ v·dg/dt) e lombadas/emendas a cada tantos m
+    s.hv -= Math.max(-4, Math.min(4, v * (g - s.g) / dt)) * dt;                                        // a pista sobe por baixo: a mola comprime
+    if ((s.nb -= Math.abs(ds)) <= 0) {                                                                 // lombada/emenda: pancada para cima, a frente antes
+      s.nb = 6 + rnd() * 30; const b = P.bump * Math.min(1, Math.abs(v) / 12) * (0.4 + rnd());
+      s.hv += b * 8; s.pv -= b * 3 * Math.sign(v);
+    }
+    s.v = v; s.x = px; s.y = py; s.z = pz; s.yaw = yw; s.g = g; s.n = rn;
+    const w = TAU * P.f, w2 = w * w, c = 2 * P.z * w, kp = T.kp ? 0 : P.kp;
+    const pT = Math.max(-0.06, Math.min(0.06, -s.ax * kp)) * (T.moto ? 0.6 : 1);
+    const rT = T.moto ? -Math.atan(s.ay / 9.81) : Math.max(-0.07, Math.min(0.07, s.ay * P.kr));
+    for (let t = dt; t > 1e-6; t -= 1 / 90) {                                                          // mola + amortecedor, passos curtos
+      const h = Math.min(t, 1 / 90);
+      s.hv += (-w2 * s.h - c * s.hv) * h; s.h += s.hv * h;
+      s.pv += (w2 * (pT - s.p) - c * s.pv) * h; s.p += s.pv * h;
+      if (T.moto) { s.r += (rT - s.r) * Math.min(1, h * 6); s.rv = 0; }                               // a moto deita sem balançar
+      else { s.rv += (w2 * (rT - s.r) - c * s.rv) * h; s.r += s.rv * h; }
+    }
+    s.h = Math.max(-0.09, Math.min(0.09, s.h)); s.p = Math.max(-0.08, Math.min(0.08, s.p)); s.r = Math.max(-0.8, Math.min(0.8, s.r));
+  }
+  const o = k * 8;
+  W[o] = s.ang; W[o + 1] = s.rate; W[o + 2] = s.st; W[o + 3] = s.h; W[o + 4] = T.kp ? 0 : s.p; W[o + 5] = s.r;
+}
+// LUZES de cada veículo (W[k·8 + 6..7], ver life.js): seta e freio. Seta (−1 esquerda, +1 direita, o sinal de `sd`
+// das conversões e de d.turn): a pedida no modo dirigir; senão a conversão que a rota faz no próximo cruzamento (a
+// 60 m dele e durante a curva) ou a troca de faixa em curso. Sai com o lado do modelo (+x = esquerda) e a fase do
+// pisca de cada veículo: ±(1 + fase). Freio: parado, ou desacelerando mais que ~0,8 m/s² (segura 0,35 s, sem piscar).
+// lado da seta de uma saída `m` vista da chegada `me` (−1 esquerda, 1 direita, 0 em frente): conversão (ts) ou saída
+// de bifurcação (div), a mesma conta para quem é dirigido e para os outros veículos
+function turnSide(m, me) {
+  return m.ts !== 0 ? m.ts : m.div ? (me.dz * m.en.dx - me.dx * m.en.dz > 0 ? 1 : -1) : 0;
+}
+function lightsOf(a, rn, dt, W, k) {
+  let L = a.lt;
+  if (!L || L.n < rn - 1) L = a.lt = { n: rn - 1, v: NaN, ac: 0, h: 0, b: 0, ph: ((a.sid * 0.618) % 1) * 0.9 };
+  if (L.n !== rn) {                                                    // a carreta pede de novo no mesmo quadro: já está pronto
+    const d = a.drv, v = a.fr ? a.fr.v : d && d.rev ? -(d.rv || 0) : a.v;
+    if (dt > 0) {
+      if (L.v === L.v) L.ac += ((v - L.v) / dt - L.ac) * Math.min(1, dt * 6);
+      L.h = Math.abs(v) < 0.3 || L.ac < -0.8 ? 0.35 : L.h - dt;
+    }
+    L.v = v; L.n = rn;
+    const nx = a.route && a.route[0], e = a.edge, near = nx && nx.sd && e && e.len - a.s < (d ? 70 : 60) ? nx.sd : 0;
+    L.b = (d && (a.fr ? d.gb : d.turn)) || (a.cv ? a.cvsd || 0 : near) || (a.fr ? 0 : a.lc || 0);
+  }
+  const o = k * 8;
+  W[o + 6] = L.b ? -L.b * (1 + L.ph) : 0; W[o + 7] = L.h > 0 ? 1 : 0;
+}
+// PÉ NO FREIO (e no acelerador) de um motorista: a aceleração não salta para o que a velocidade-alvo pede — cresce
+// aos poucos (limite de "tranco", m/s³) e, perto de parar, ele alivia o freio para o carro não dar o solavanco do fim.
+// Cada freada tem seu jeito: firmeza e alívio variam (B.f), e de vez em quando (~12%) o motorista se distrai — demora
+// um instante e freia brusco, sem aliviar no fim (o carro balança). O limite de espaço (gap) continua valendo por fora.
+// velocidade para parar em g m atrás de quem anda a vl: freada constante (v² = k·g) de longe e, no último ~1,2 m, a
+// freada vai sumindo aos poucos (v² = k·g²/(g + 1,2)) — o carro encosta sem o tranco do fim
+function stopV(g, k, vl) { return g <= 0 ? 0 : Math.sqrt(vl * vl * 0.9 + (k * g * g) / (g + 1.2)); }
+// O QUE O MOTORISTA VÊ do carro da frente (lead): cada um tem seu tempo de reação (dr.rt, 0,3–1,2 s — a velocidade
+// do da frente chega a ele atrasada: quem demora, freia tarde e mais forte) e sua antecipação (dr.an, 0–1: quem é
+// atento já tira o pé ao ver a luz de freio do da frente ou o carro logo adiante dele — no máximo um à frente — frear)
+function leadSeen(a, lead, vl, dt) {
+  let r = a.dr; if (!r) r = a.dr = { rt: 0.3 + rnd() * 0.9, an: rnd() < 0.3 ? 0 : rnd(), pv: vl, ld: null };
+  if (r.ld !== lead) { r.ld = lead; r.pv = vl; }
+  r.pv += (vl - r.pv) * Math.min(1, dt / r.rt);
+  let p = Math.max(vl - 1.5, Math.min(vl + 3, r.pv));
+  if (r.an > 0) {
+    const bk = lead.bk; if (bk && bk.ac < -0.8) p = Math.min(p, vl + bk.ac * r.an * 0.9);   // luz de freio acesa: prevê a queda
+    const l2 = lead.gl; if (l2 && l2.alive && l2.v < vl - 1) p = Math.min(p, vl - (vl - l2.v) * 0.6 * r.an);   // o de lá na frente já está parando
+  }
+  return Math.max(0, p);
+}
+function footStep(a, vt, dt) {
+  let B = a.bk; if (!B) B = a.bk = { ac: 0, f: 1, m: 0, on: false, w: 0, pv: vt, dv: 0 };
+  const amax = a.T.acc * TP.accel, v = a.v;
+  // o alvo já vem caindo (aproximando-se de quem está parado): acompanha a queda dele, sem ficar para trás
+  if (dt > 0) B.dv += (Math.max(-6, Math.min(0, (vt - B.pv) / dt)) - B.dv) * Math.min(1, dt * 8); B.pv = vt;
+  let want = Math.max(-9, Math.min(amax, (vt - v) / (B.m ? 0.22 : 0.45 * B.f) + (v > vt - 0.5 ? B.dv : 0)));
+  if (want < -0.5 && !B.on) {                                                      // começa uma freada: sorteia o jeito dela
+    B.on = true; B.d = 0; B.f = 0.75 + rnd() * 0.6; B.m = v > 3 && rnd() < 0.12 ? 1 : 0; B.w = B.m ? 0.2 + rnd() * 0.35 : 0;
+  } else if (want > 0.3 && !B.d) B.on = false;
+  if (B.w > 0) { B.w -= dt; if (want > -6) want = Math.max(want, 0); }             // distraído: ainda não tirou o pé (a não ser em emergência)
+  if (B.m && B.on && v < 4 && (B.d || vt < v + 0.5)) {                                       // brusco: não alivia — freada constante até o ponto, para de uma vez (balança)
+    if (!B.d) { const k = 5.2 / TP.gap, v2 = vt * vt, g = (v2 + Math.sqrt(v2 * v2 + 4.8 * k * v2)) / (2 * k); B.d = Math.min(5, (v * v) / (2 * Math.max(g, 0.3))); }   // g: a distância que o alvo (stopV) supõe
+    want = Math.min(want, -B.d);
+  } else {
+    B.d = 0;
+    if (want < 0 && v < 2.5 && vt < v - 0.05) want = Math.max(want, -(0.4 + 1.5 * v) * B.f);   // parando: alivia o freio no fim
+  }
+  const J = want < B.ac ? (B.m || want < -5 ? 20 : 7 / B.f) : 5;                    // tranco: firme no freio brusco/emergência
+  B.ac += Math.max(-J * dt, Math.min(J * dt, want - B.ac));
+  let nv = v + B.ac * dt;
+  if (nv <= 0 || (vt < 0.1 && nv < 0.1 && B.ac > -0.8)) { nv = 0; if (B.ac < 0) B.ac = 0; B.d = 0; B.on = false; }
+  return nv;
+}
+let SID = 0;   // id de cada veículo e composição, para o som (life/sound.js) seguir a mesma fonte de um quadro a outro
+const VIDX = Object.fromEntries(VTYPES.map((t, i) => [t.id, i]));
+const SND_V = 12, SND_T = 3, SND_R = 900;   // som: quantos veículos e trens mais perto da câmera, e até onde
+// velocidade máxima do próprio veículo (m/s), o teto do modo dirigir com "acelerar acima do limite": ~190 km/h no
+// carro, ~220 na moto, ~110 no ônibus e no caminhão
+// MODO LIVRE (estilo GTA): ruas perto de (x, z) — as que podem estar debaixo do carro nos próximos segundos
+function nearEdges(edges, x, z, r, out) {
+  out.length = 0;
+  for (const e of edges) if (!e.dead && Math.hypot(e.x[0] - x, e.z[0] - z) < e.len + r) out.push(e);
+  return out;
+}
+// cota da pista debaixo de (x, z) mais perto da cota atual y0 (viaduto ou rua de baixo); null fora da pista
+// SUPERFÍCIE DO ASFALTO em (x, z): cada via é a sua seção (eixo + caimento até cada borda, surfY em net.js), e no
+// cruzamento as seções das vias que chegam se sobrepõem até o centro do nó — o que se vê é a DE CIMA (a secundária
+// fica no plano da principal até o caimento máximo, roads.js). Medido contra a malha desenhada (Finglas, Dublin):
+// ±2 cm em 98 % das rodas, contra até 0,5 m da reta entre as cotas de entrada e saída da curva.
+// secY: cota da seção do trecho k de e em (x, z), ou NaN fora dela (pad = folga além da borda do asfalto)
+function secY(e, k, x, z, pad) {
+  const x0 = e.x[k], z0 = e.z[k], sx = e.x[k + 1] - x0, sz = e.z[k + 1] - z0, L2 = sx * sx + sz * sz || 1e-9, tr = ((x - x0) * sx + (z - z0) * sz) / L2;
+  if ((tr < -0.01 && k > 0) || (tr > 1.01 && k < e.n - 2)) return NaN;            // o pé cai em outro trecho da mesma via
+  const t = tr < 0 ? 0 : tr > 1 ? 1 : tr, u = 1 - t, qx = x0 + sx * t, qz = z0 + sz * t, sl = Math.sqrt(L2);
+  const o = ((z - qz) * sx - (x - qx) * sz) / sl, ao = Math.abs(o);
+  if (Math.hypot(x - qx, z - qz) - ao > 0.3) return NaN;                           // além da ponta da via
+  const hb = (e.w / 2) * ((e.pv[k] * u + e.pv[k + 1] * t) || 1) || 1;
+  if (ao > hb + pad) return NaN;
+  const dd = o >= 0 ? e.dp[k] * u + e.dp[k + 1] * t : e.dm[k] * u + e.dm[k + 1] * t;
+  return e.y[k] * u + e.y[k + 1] * t + (dd || 0) * Math.min(1, ao / hb);
+}
+// topo do asfalto entre os pedaços `cov` ([via, k0, k1, ...]) com cota a até tol m de yh; null se nenhum cobre
+function topY(cov, x, z, yh, tol, pad) {
+  let best = null;
+  for (let i = 0; i < cov.length; i += 3) {
+    const e = cov[i], k1 = cov[i + 2];
+    for (let k = cov[i + 1]; k < k1; k++) { const y = secY(e, k, x, z, pad); if (y === y && Math.abs(y - yh) <= tol && (best === null || y > best)) best = y; }
+  }
+  return best;
+}
+// pedaços das vias de um nó até R m dele (as seções que formam o piso do cruzamento)
+function nodeCov(n, R) {
+  const out = [];
+  for (const en of n.e) {
+    const g = en.edge; if (!g) continue;
+    if (en.end === 0) { let k = 0; while (k < g.n - 2 && g.cum[k + 1] < R) k++; out.push(g, 0, k + 1); }
+    else { let k = g.n - 2; while (k > 0 && g.len - g.cum[k] < R) k--; out.push(g, k, g.n - 1); }
+  }
+  return out;
+}
+// modo livre: o nível da pista mais perto de y0 (viaduto e rua de baixo são níveis diferentes) e, nele, o topo
+const RCOV = [];
+function roadY(cand, x, z, y0) {
+  let near = null, bd = 2.5;
+  RCOV.length = 0;
+  for (const e of cand) {
+    RCOV.push(e, 0, e.n - 1);
+    for (let k = 0; k < e.n - 1; k++) { const y = secY(e, k, x, z, 0.5); if (y === y && Math.abs(y - y0) < bd) { bd = Math.abs(y - y0); near = y; } }
+  }
+  return near === null ? null : topY(RCOV, x, z, near, 0.5, 0.5);
+}
+// APOIO NAS RODAS: o veículo é rígido e fica sobre os pneus, não com o meio cravado na cota da pista. Na faixa, os
+// eixos (a meio entre-eixos para a frente e para trás, na mesma distância do eixo da via) ficam na superfície
+// (surfY): a altura do meio é a da reta entre eles e a arfagem é a inclinação dela — numa lombada ou baixada o meio
+// não afunda as rodas. A rolagem vem do caimento da seção (surfK), convertida para o lado +x do modelo (esquerda).
+const AXL = { k: 0 }, REST = { y: 0, g: 0 }, NODE_R = 20;
+function laneRest(e, dir, s, o, h) {
+  const len = e.len, sF = Math.min(len, s + h), sR = Math.max(0, s - h);
+  let p = sample(e, dir > 0 ? sF : len - sF, AXL); const yF = surfY(e, p, o);
+  p = sample(e, dir > 0 ? sR : len - sR, AXL); const yR = surfY(e, p, o);
+  const L = sF - sR;
+  if (L < 0.3) return false;
+  REST.g = (yF - yR) / L; REST.y = yR + REST.g * (s - sR);
+  return true;
+}
+// MODO LIVRE: obstáculos de cada bloco numa grade de 8 m (coordenadas do bloco). walls: [x0, z0, x1, z1, pé, topo] por
+// lado de prédio; poles: tudo o que é redondo e fino, [x, y, z, raio, altura] (postes de luz, de semáforo e de placa,
+// troncos de árvore) — montado por obsPoles com o que cada camada manda
+const OC = 8, OK = 4096, POLE_S = 5;
+function obsPoles(lights, trees, trunks, shrubs, garden) {
+  const out = [];
+  if (lights) for (let i = 0; i < lights.length; i += 9) out.push(lights[i], lights[i + 1], lights[i + 2], 0.18, lights[i + 6]);   // layers/lighting.js: x, y, z, ax, az, tipo, altura, ...
+  if (trees) for (let i = 0; i < trees.length; i += 5) out.push(trees[i], trees[i + 1], trees[i + 2], 0.3 * Math.min(1.4, trees[i + 3]), 4);   // engine/world.js: x, y, z, escala, espécie
+  if (trunks) for (let i = 0; i < trunks.length; i += 5) out.push(trunks[i], trunks[i + 1], trunks[i + 2], 0.3 * trunks[i + 4], trunks[i + 3]);   // tronco de copa: x, y, z, altura, raio (×0,25..0,4)
+  if (shrubs) for (let i = 0; i < shrubs.length; i += 5) out.push(shrubs[i], shrubs[i + 1], shrubs[i + 2], 0.45 * Math.min(1.5, shrubs[i + 3]), 1.2);   // moitas: x, y, z, escala, espécie
+  if (garden) for (let i = 0; i < garden.length; i += 6) if (garden[i + 3] !== 1) out.push(garden[i], garden[i + 1], garden[i + 2], garden[i + 3] === 2 ? 0.55 : 0.45, 1.1);   // jardim (sidewalk.js GARDEN): arbusto, cerca viva, floreira; a touceira de flores é baixa e passa
+  return out.length ? new Float32Array(out) : null;
+}
+// carros estacionados (parked.js parkedBoxes: x, z, y, rumo, meio comprimento, meia largura) viram quatro paredes
+// baixas cada, junto com as dos prédios e dos muros
+function obsWalls(walls, boxes) {
+  if (!boxes) return walls;
+  const n0 = walls ? walls.length : 0, w = new Float32Array(n0 + (boxes.length / 6) * 24);
+  if (walls) w.set(walls);
+  let j = n0;
+  for (let i = 0; i < boxes.length; i += 6) {
+    const x = boxes[i], z = boxes[i + 1], y = boxes[i + 2], fx = Math.sin(boxes[i + 3]), fz = Math.cos(boxes[i + 3]), hl = boxes[i + 4], hw = boxes[i + 5];
+    const cx = [hl, hl, -hl, -hl], cw = [hw, -hw, -hw, hw];
+    for (let k = 0; k < 4; k++) {
+      const k1 = (k + 1) & 3;
+      w[j++] = x + fx * cx[k] + fz * cw[k]; w[j++] = z + fz * cx[k] - fx * cw[k];
+      w[j++] = x + fx * cx[k1] + fz * cw[k1]; w[j++] = z + fz * cx[k1] - fx * cw[k1];
+      w[j++] = y - 0.3; w[j++] = y + 1.5;
+    }
+  }
+  return w;
+}
+function obsIndex(walls, poles) {
+  const cells = new Map(), put = (ix, iz, v) => { const k = ix * OK + iz; let l = cells.get(k); if (!l) cells.set(k, (l = [])); l.push(v); };
+  if (walls) for (let i = 0; i < walls.length; i += 6) {
+    const x0 = walls[i], z0 = walls[i + 1], x1 = walls[i + 2], z1 = walls[i + 3];
+    for (let ix = Math.floor(Math.min(x0, x1) / OC); ix <= Math.floor(Math.max(x0, x1) / OC); ix++)
+      for (let iz = Math.floor(Math.min(z0, z1) / OC); iz <= Math.floor(Math.max(z0, z1) / OC); iz++) put(ix, iz, i);
+  }
+  if (poles) for (let i = 0; i < poles.length; i += POLE_S) put(Math.floor(poles[i] / OC), Math.floor(poles[i + 2] / OC), -1 - i);   // negativo: poste
+  return cells;
+}
+// o retângulo do carro (centro x, z; frente fx, fz; meio comprimento hl, meia largura hw; da cota y a y + 1,6) bate
+// em parede ou poste? Sim: true e out.nx/out.nz = normal (do obstáculo para o carro)
+function obsHit(obs, x, z, y, fx, fz, hl, hw, out) {
+  const r = Math.hypot(hl, hw) + 0.3, yt = y + 1.6;
+  for (const o of obs.values()) {
+    const lx = x - o.x0, lz = z - o.z0;
+    for (let ix = Math.floor((lx - r) / OC); ix <= Math.floor((lx + r) / OC); ix++) for (let iz = Math.floor((lz - r) / OC); iz <= Math.floor((lz + r) / OC); iz++) {
+      const l = o.cells.get(ix * OK + iz); if (!l) continue;
+      for (const v of l) {
+        if (v < 0) {                                                                    // poste: círculo contra o retângulo
+          const P = o.poles, i = -1 - v, py = P[i + 1];
+          if (y > py + P[i + 4] || yt < py) continue;
+          const dx = P[i] - lx, dz = P[i + 2] - lz, u = dx * fx + dz * fz, w = dx * fz - dz * fx;
+          const cu = Math.max(-hl, Math.min(hl, u)), cw = Math.max(-hw, Math.min(hw, w)), du = u - cu, dw = w - cw;
+          if (du * du + dw * dw > P[i + 3] * P[i + 3]) continue;
+          const nx = -dx, nz = -dz, nl = Math.hypot(nx, nz) || 1; out.nx = nx / nl; out.nz = nz / nl; return true;
+        }
+        const W = o.walls; if (y > W[v + 5] || yt < W[v + 4]) continue;                 // passa por baixo (prédio suspenso) ou por cima
+        // segmento no referencial do carro (u: para a frente, w: para o lado) recortado pela caixa [-hl, hl] × [-hw, hw]
+        const ax = W[v] - lx, az = W[v + 1] - lz, bx = W[v + 2] - lx, bz = W[v + 3] - lz;
+        const u0 = ax * fx + az * fz, w0 = ax * fz - az * fx, du = (bx * fx + bz * fz) - u0, dw = (bx * fz - bz * fx) - w0;
+        let t0 = 0, t1 = 1, ok = true;
+        for (const [p, q] of [[-du, u0 + hl], [du, hl - u0], [-dw, w0 + hw], [dw, hw - w0]]) {
+          if (Math.abs(p) < 1e-9) { if (q < 0) { ok = false; break; } continue; }
+          const t = q / p; if (p < 0) { if (t > t1) { ok = false; break; } if (t > t0) t0 = t; } else { if (t < t0) { ok = false; break; } if (t < t1) t1 = t; }
+        }
+        if (!ok) continue;
+        const sx = bx - ax, sz = bz - az, sl = Math.hypot(sx, sz) || 1;
+        let nx = -sz / sl, nz = sx / sl; if (nx * -ax + nz * -az < 0) { nx = -nx; nz = -nz; }   // virada para o lado do carro
+        out.nx = nx; out.nz = nz; return true;
+      }
+    }
+  }
+  return false;
+}
+const OHIT = { nx: 0, nz: 0 }, OHIT2 = { nx: 0, nz: 0 };
+// MODO LIVRE, ajuste fino na via: trecho e ponto (u, m desde a ponta A) do eixo mais perto de (x, z) na cota y,
+// dentro da pista; false se o carro não está sobre rua nenhuma
+function onRoad(cand, x, z, y, out) {
+  let bd = Infinity;
+  for (const e of cand) for (let k = 0; k < e.n - 1; k++) {
+    const sx = e.x[k + 1] - e.x[k], sz = e.z[k + 1] - e.z[k], t = Math.min(1, Math.max(0, ((x - e.x[k]) * sx + (z - e.z[k]) * sz) / (sx * sx + sz * sz || 1e-9)));
+    const d = Math.hypot(e.x[k] + sx * t - x, e.z[k] + sz * t - z);
+    if (d >= bd || d > e.w / 2 + 0.5 || Math.abs(e.y[k] + (e.y[k + 1] - e.y[k]) * t - y) > 2.5) continue;
+    bd = d; out.e = e; out.u = e.cum[k] + (e.cum[k + 1] - e.cum[k]) * t;
+  }
+  return bd < Infinity;
+}
+const ROAD = { e: null, u: 0 }, FAG = { k: 0 };
+const vTop = (a) => (a.T.moto ? 61 : a.T.id === 'bus' || a.T.id === 'truck' || a.T.id === 'semi' ? 30 : 53 * a.T.vf);
 const SHORT = 60, RH = { x: 0, z: 1 };   // m: trecho mais curto que isso é miolo de cruzamento/canteiro (ver RETORNO PROIBIDO em pick)
 const pickW = (items, wOf) => { let t = 0; for (const it of items) t += wOf(it); let r = rnd() * t; for (const it of items) { r -= wOf(it); if (r <= 0) return it; } return items[items.length - 1]; };
 
@@ -64,7 +351,7 @@ class Vehicles {
   onRelink() {
     for (let i = this.list.length - 1; i >= 0; i--) { const a = this.list[i]; a.hold = null; a.route.length = 0; a.prev.length = 0; a.rEnd = false; a.cv = null;
       if (!a.edge.dead) continue;
-      if (a !== this.sel) this.remove(a, true); else if (!this.reseat(a)) { a.lost = true; a.v = 0; }
+      if (a !== this.sel) this.remove(a, true); else if (a.fr) a.fr.ct = 0; else if (!this.reseat(a)) { a.lost = true; a.v = 0; }
     }
     this.busy = new Set(this.list.map((a) => a.edge));
     this.spawnT = 0;
@@ -99,9 +386,156 @@ class Vehicles {
     }
     return best ? { e: best, dir: bdir, u: bu } : null;
   }
+  // ------------------------------------------------------------------------------- MODO LIVRE (estilo GTA)
+  // O dirigido deixa a rede: não está em fila nenhuma (os outros o veem pela grade de posições, como obstáculo) e
+  // anda como um carro de verdade — modelo de bicicleta: volante (A/D) que esterça menos quanto mais depressa,
+  // acelerador e freio (W/S; parado, S é ré), freio de mão (Espaço). Cota: a da pista debaixo dele (viaduto incluído)
+  // ou a do terreno que a página manda (d.gy); sem chão debaixo, cai. Bateu em outro veículo: volta e quica.
+  freeOn(a) {
+    this.unq(a); this.release(a);
+    a.route.length = 0; a.rEnd = false; a.cv = null; a.ov = false; a.cor = false; a.laneOld = -1; a.tp = null;
+    const d = a.drv, v = d && d.rev ? -(d.rv || 0) : a.v;
+    if (d) { d.rev = false; d.rv = 0; d.turn = 0; d.lane = -1; d.ovt = false; d.n = 0; d.opts = null; d.gb = 0; d.gba = 0; }
+    a.prev.length = 0; a.fr = { v, st: 0, vy: 0, rt: 0.4, ct: 0, cand: [] };
+  }
+  freeStep(a, d, dt, GR) {
+    const f = a.fr, T = a.T, thr = d ? d.thr : 0, steer = d ? d.steer || 0 : 0, hb = d ? d.hb : 0, top = vTop(a);
+    // ---- velocidade (m/s, negativa = ré)
+    let v = f.v;
+    if (thr > 0) v += v < -0.3 ? 10 * dt : T.acc * 1.6 * TP.accel * Math.max(0.15, 1 - v / top) * dt;
+    else if (thr < 0) v += v > 0.3 ? -10 * dt : -3 * dt;
+    else v -= Math.sign(v) * Math.min(Math.abs(v), (1.2 + 0.004 * v * v) * dt);
+    if (hb) v -= Math.sign(v) * Math.min(Math.abs(v), 7 * dt);
+    v = Math.max(-8, Math.min(top, v));
+    // ---- volante: a tecla enche um "quanto esterçar" (f.si, 0..1 por lado) em ~0,5 s / sensibilidade; o ângulo segue a
+    // curva f.si^curva (curva > 1: toque curto corrige pouco, segurar chega ao máximo); ao soltar volta ao centro mais
+    // rápido do que foi. A SENSIBILIDADE CAI COM A VELOCIDADE, como num carro de verdade: o ângulo máximo é o que a
+    // aderência aguenta — aceleração lateral v²·tan(δ)/entre-eixos <= AL (~0,8 g; freio de mão: derrapa, o dobro) —,
+    // então o raio mínimo cresce com v² (54 km/h ≈ 30 m, 100 km/h ≈ 100 m); e a tecla enche o volante mais devagar
+    // em alta (a 100 km/h, ~3× mais devagar que parado), para corrigir de leve sem guinada.
+    const k = TP.driveSteer || 1, cu = TP.driveCurve || 1, va = Math.abs(v), wb = Math.max(1.2, a.L * 0.6), AL = (T.moto ? 9 : 8) * (hb ? 2 : 1);
+    const smax = Math.min(1, k * (T.moto ? 0.7 : 0.6), Math.atan(k * AL * wb / Math.max(1, va * va)));
+    const fill = 2 * k * dt / (1 + va / 14), back = 5 * dt;
+    if (steer && (f.si || 0) * steer >= 0) f.si = Math.max(-1, Math.min(1, (f.si || 0) + steer * fill));
+    else f.si = Math.sign(f.si || 0) * Math.max(0, Math.abs(f.si || 0) - back);     // soltou ou trocou de lado: volta ao centro antes
+    const want = Math.sign(f.si) * Math.pow(Math.abs(f.si), cu) * smax, rate = 6 * k;
+    // ajuste fino na via (opção): andando para a frente sobre uma rua, quase no rumo dela, o volante só mantém a
+    // DIREÇÃO — corrige o erro de rumo para seguir paralelo à rua (inclusive nas curvas), onde quer que o carro
+    // esteja na largura dela: não puxa de volta para a faixa nem para o trilho. Some na proporção em que você
+    // esterça, e longe do rumo da rua (> 35°) não age — dá para trocar de faixa, ir para a contramão ou sair dela.
+    let aim = want;
+    if (TP.driveAssist && v > 1.5 && f.cand.length && onRoad(f.cand, a.x, a.z, a.y, ROAD)) {
+      const e = ROAD.e, p = sample(e, ROAD.u, FAG), fx0 = Math.sin(a.yaw), fz0 = Math.cos(a.yaw), dir = p.tx * fx0 + p.tz * fz0 >= 0 ? 1 : -1;
+      const tx = p.tx * dir, tz = p.tz * dir;
+      let dyaw = Math.atan2(tx, tz) - a.yaw; dyaw = Math.atan2(Math.sin(dyaw), Math.cos(dyaw));
+      if (Math.abs(dyaw) < 0.6) {
+        const ak = TP.driveAssistK ?? 1;   // intensidade (painel): ganho da correção e o teto dela
+        const fix = -dyaw * Math.min(1, ak), lim = smax * Math.min(0.9, 0.6 * ak), ast = Math.max(-lim, Math.min(lim, fix));   // st > 0 vira à direita
+        aim = want + ast * (1 - Math.min(1, Math.abs(f.si || 0) * 1.5)) * (1 - Math.abs(dyaw) / 0.6);
+      }
+    }
+    f.st += Math.max(-rate * dt, Math.min(rate * dt, aim - f.st));
+    const ox = a.x, oz = a.z, oy = a.yaw;
+    a.yaw -= (v * Math.tan(f.st) / wb) * dt;                                         // rumo cresce de +z para +x, que é a ESQUERDA de quem olha para +z: direita (st > 0) diminui o rumo
+    // seta (Q/E): desarma sozinha como num carro de verdade — só depois de o carro ter virado de fato para o lado dela
+    // (> ~25° de rumo, o que uma troca de faixa não chega a fazer) e o volante voltar ao centro
+    if (d && d.gb) {
+      d.gba = Math.max(0, (d.gba || 0) + (oy - a.yaw) * d.gb);
+      if (d.gba > 0.44 && f.st * d.gb < 0.03 && (f.si || 0) * d.gb <= 0) { d.gb = 0; d.gba = 0; }
+    }
+    a.x += Math.sin(a.yaw) * v * dt; a.z += Math.cos(a.yaw) * v * dt;
+    // ---- batida: outro veículo (de qualquer trecho, pela grade) ocupando o lugar novo
+    const fx = Math.sin(a.yaw), fz = Math.cos(a.yaw), gx = Math.floor(a.x / 16), gz = Math.floor(a.z / 16);
+    let hit = false;
+    for (let ix = gx - 1; ix <= gx + 1 && !hit; ix++) for (let iz = gz - 1; iz <= gz + 1 && !hit; iz++) {
+      const cell = GR.get(ix * 8192 + iz); if (!cell) continue;
+      for (const b of cell) {
+        if (b === a || !b.alive || Math.abs(b.y - a.y) > 2.5) continue;
+        const dx = b.x - a.x, dz = b.z - a.z, bx = Math.sin(b.yaw), bz = Math.cos(b.yaw), ac = Math.abs(fx * bx + fz * bz), as = Math.sqrt(Math.max(0, 1 - ac * ac));
+        if (Math.abs(dx * fx + dz * fz) < a.L / 2 + ac * b.L / 2 + as * b.T.W / 2 && Math.abs(dx * fz - dz * fx) < T.W / 2 + as * b.L / 2 + ac * b.T.W / 2) { hit = true; break; }
+      }
+    }
+    if (hit) { a.x = ox; a.z = oz; a.yaw = oy; v *= -0.25; f.st *= 0.5; }
+    // ---- prédio ou poste: de frente para, quica pouco; de raspão, escorrega junto da parede perdendo velocidade
+    else if (this.L.obs.size && obsHit(this.L.obs, a.x, a.z, a.y, fx, fz, a.L / 2, T.W / 2, OHIT) && !obsHit(this.L.obs, ox, oz, a.y, Math.sin(oy), Math.cos(oy), a.L / 2, T.W / 2, OHIT2)) {   // já preso antes (entrou no modo livre encostado): deixa sair
+      const c = -(fx * OHIT.nx + fz * OHIT.nz) * Math.sign(v || 1);                       // 1: de frente para a parede
+      a.x = ox; a.z = oz; a.yaw = oy;
+      if (c > 0.6) { v *= -0.2; f.st *= 0.5; }
+      else {
+        v *= Math.max(0.3, 1 - c * 1.2);
+        const tx = OHIT.nz, tz = -OHIT.nx, sg = Math.sign(tx * Math.sin(oy) + tz * Math.cos(oy)) || 1;   // tangente da parede no sentido do carro
+        let dy = Math.atan2(tx * sg, tz * sg) - oy; dy = Math.atan2(Math.sin(dy), Math.cos(dy));
+        if (v < 0) dy = Math.atan2(Math.sin(dy + Math.PI), Math.cos(dy + Math.PI));
+        a.yaw = oy + dy * 0.35;
+        a.x = ox + OHIT.nx * 0.03; a.z = oz + OHIT.nz * 0.03;                                // descola um pouco
+        if (obsHit(this.L.obs, a.x, a.z, a.y, Math.sin(a.yaw), Math.cos(a.yaw), a.L / 2, T.W / 2, OHIT)) { a.x = ox; a.z = oz; a.yaw = oy; v *= -0.2; }
+      }
+    }
+    f.v = v; a.v = v;
+    a.rx = a.x - Math.sin(a.yaw) * T.ra; a.rz = a.z - Math.cos(a.yaw) * T.ra;
+    // ---- cota: pista debaixo (as candidatas mudam a cada segundo), senão o terreno; sem chão, cai
+    if ((f.ct -= dt) <= 0) { f.ct = 1; nearEdges(this.L.net.edges, a.x, a.z, 120, f.cand); }
+    // apoio nas 4 rodas (APOIO NAS RODAS): na pista, a altura e a arfagem saem dos eixos e a rolagem das rodas de cada lado
+    const sh = Math.sin(a.yaw), ch = Math.cos(a.yaw), h2 = (T.wb || a.L * 0.6) / 2, w2 = T.W * 0.4;
+    const yF = roadY(f.cand, a.x + sh * h2, a.z + ch * h2, a.y), yB = roadY(f.cand, a.x - sh * h2, a.z - ch * h2, a.y);
+    const yL = T.moto ? null : roadY(f.cand, a.x + ch * w2, a.z - sh * w2, a.y), yR = yL == null ? null : roadY(f.cand, a.x - ch * w2, a.z + sh * w2, a.y);
+    const ry = yF != null && yB != null ? (yF + yB) / 2 : roadY(f.cand, a.x, a.z, a.y), gy = ry != null ? ry : d && d.gy != null ? d.gy : a.y, y0 = a.y;
+    // SEM ATRASO: a cota vem das rodas, que já andam contínuas sobre a pista; perseguir a cota com atraso (como
+    // antes, ~1/12 s) deixava o carro dirigido 10 cm abaixo do asfalto subindo a ladeira e acima dele descendo — os
+    // do trilho não têm esse atraso. Só um degrau de verdade (meio-fio, > 0,3 m) é vencido aos poucos, ou em queda.
+    const wheels = yF != null && yB != null;
+    a.cr = yL != null && yR != null ? (yL - yR) / (2 * w2) : (a.cr || 0) * Math.max(0, 1 - dt * 10);
+    if (gy < a.y - 0.3) { f.vy -= 9.8 * dt; a.y = Math.max(gy, a.y + f.vy * dt); if (a.y === gy) f.vy = 0; }
+    else if (gy > a.y + 0.3) { f.vy = 0; a.y += (gy - a.y) * Math.min(1, dt * 12); }
+    else { f.vy = 0; a.y = gy; }
+    if (wheels && !f.vy) a.g = (yF - yB) / (2 * h2);
+    else { const ds = Math.abs(v * dt); if (ds > 1e-3 && !f.vy) a.g += ((a.y - y0) / (v * dt) - a.g) * Math.min(1, dt * 4); }
+    a.sc = 1; a.dying = false; a.wt = 0;
+  }
+  // volta para a rede: sobre uma rua (até 6 m do eixo), entra na faixa mais perto por uma curva desde onde está
+  freeOff(a) {
+    const f = a.fr; if (f.v < -0.5 || f.vy) return false;                              // de ré ou caindo: espera
+    const hx = Math.sin(a.yaw), hz = Math.cos(a.yaw), hit = this.nearest(a.x, a.z, a.y, hx, hz, false, 6);
+    if (!hit) return false;
+    const e = hit.e, dir = hit.dir, di = dir > 0 ? 0 : 1, su = dir > 0 ? hit.u : e.len - hit.u, side = this.L.region.side, ag = { k: 0 }, v = Math.max(0, f.v);
+    const p0 = sample(e, hit.u, ag), t0x = p0.tx * dir, t0z = p0.tz * dir, oc = ((a.z - p0.z) * t0x - (a.x - p0.x) * t0z) / (p0.sc || 1);
+    let lane = 0, lb = Infinity; for (let l = 0; l < e.nd; l++) { const dl = Math.abs(laneOffset(e, l, false, 0, side) - oc); if (dl < lb) { lb = dl; lane = l; } }
+    const s1 = Math.max(0.02, Math.min(e.len - 0.5, su + 4 + v * 1.2)), q3 = sample(e, dir > 0 ? s1 : e.len - s1, ag);
+    const off = laneOffset(e, lane, false, 0, side), tx = q3.tx * dir, tz = q3.tz * dir;
+    const x3 = q3.x - tz * off * q3.sc, z3 = q3.z + tx * off * q3.sc, ch = Math.hypot(x3 - a.x, z3 - a.z);
+    const s0 = Math.max(0.01, Math.min(s1 - 0.01, s1 - Math.max(4, ch * 1.2))), k = Math.max(2, 0.38 * ch);
+    a.fr = null; a.edge = e; a.dir = dir; a.di = di; a.s = s0; a.k = 0; a.lane = lane; a.laneOld = -1; a.off = this.laneOff(e, lane, -1, a); a.ol = 0; a.v = v;
+    a.prev.length = 0; a.route.length = 0; a.rEnd = false; a.stopped = false; a.replan = false;
+    a.cv = bezPrep({ x0: a.x, z0: a.z, x1: a.x + hx * k, z1: a.z + hz * k, x2: x3 - tx * k, z2: z3 - tz * k, x3, z3, y0: a.y, y3: surfY(e, q3, dir * off * q3.sc), ra: -s0, tot: s1 - s0, from: null, to: e, vc: Math.max(5, v) });
+    if (a.drv) { a.drv.re = false; a.drv.lane = -1; }
+    e.q[di].push(a); a.qi = e.q[di].length - 1; this.busy.add(e);
+    return true;
+  }
+  // MODO DIRIGIR: o carro estacionado p (parked.js: x, y, z, yaw, type, col) vira veículo da simulação, parado. Ele
+  // fica na faixa de fora da rua mais perto e SAI DA VAGA por uma curva (a.cv, como a do nó) que começa no lugar e no
+  // rumo do carro parado e termina na faixa alguns metros adiante. null se não há rua perto.
+  unpark(p) {
+    const T = this.T[p.type] || this.T.sedan; if (!T) return null;
+    const hx = Math.sin(p.yaw), hz = Math.cos(p.yaw);
+    const hit = this.nearest(p.x, p.z, p.y, hx, hz, false, 60) || this.nearest(p.x, p.z, p.y, -hx, -hz, false, 60);
+    if (!hit) return null;
+    const e = hit.e, dir = hit.dir, di = dir > 0 ? 0 : 1, su = dir > 0 ? hit.u : e.len - hit.u, lane = e.nd - 1, ag = { k: 0 };
+    const s1 = Math.max(0.02, Math.min(e.len - 0.5, su + 5 + T.L / 2)), q3 = sample(e, dir > 0 ? s1 : e.len - s1, ag);
+    const off = laneOffset(e, lane, false, 0, this.L.region.side), tx = q3.tx * dir, tz = q3.tz * dir;
+    const x3 = q3.x - tz * off * q3.sc, z3 = q3.z + tx * off * q3.sc, y3 = surfY(e, q3, dir * off * q3.sc), ch = Math.hypot(x3 - p.x, z3 - p.z);
+    const s0 = Math.max(0.01, Math.min(s1 - 0.01, s1 - Math.max(6, ch * 1.25))), k = Math.max(2.5, 0.38 * ch);
+    const a = this.make(T, e, dir, s0);
+    a.lane = lane; a.off = this.laneOff(e, lane, -1, a); a.fac = T.vf; a.v = 0;
+    for (let i = e.q[di].length - 1; i >= 0; i--) { const b = e.q[di][i]; if (Math.abs(b.s - s1) < (a.L + b.L) / 2 + 2 && (b.lane === lane || b.laneOld === lane)) this.remove(b); }   // abre lugar na saída
+    a.cv = bezPrep({ x0: p.x, z0: p.z, x1: p.x + hx * k, z1: p.z + hz * k, x2: x3 - tx * k, z2: z3 - tz * k, x3, z3, y0: p.y, y3, ra: -s0, tot: s1 - s0, from: null, to: e, vc: 5 });
+    a.has = true; a.x = p.x; a.y = p.y; a.z = p.z; a.yaw = p.yaw; a.rx = p.x - hx * T.ra; a.rz = p.z - hz * T.ra;
+    this.enter(a);
+    if (p.col) a.col = p.col;                                                         // a mesma cor que tinha na vaga
+    return a;
+  }
   remove(a, deadEdge = false) {
     if (!deadEdge) this.unq(a);
-    this.release(a); a.alive = false;
+    this.release(a); a.alive = false; if (this.drv === a) { this.drv = null; a.drv = null; }
     const T = a.T, l = T.list.pop();
     if (l !== a) { T.list[a.slot] = l; l.slot = a.slot; }
     const g = this.list.pop(); if (g !== a) { this.list[a.gi] = g; g.gi = a.gi; }
@@ -130,7 +564,14 @@ class Vehicles {
   }
   // distância do eixo até o meio da faixa (positivo = à direita de quem anda); faixa 0 = a de dentro (junto ao eixo)
   // `cl` >= 0: no corredor entre as faixas cl e cl+1 (só moto); senão no meio da faixa (a moto, num dos lados dela: a.mo)
-  laneOff(e, lane, cl, a) { const sd = this.L.region.side; return cl >= 0 ? laneOffset(e, cl + 0.5, false, 0, sd) : laneOffset(e, lane, false, a.mo, sd); }
+  // posição na faixa: o meio dela, mais o "jeito" de cada motorista (a.lb): uns andam um pouco mais para a direita,
+  // outros mais para a esquerda — até ±30 cm no carro, ±12 cm no veículo largo; a moto já tem o seu lado (a.mo)
+  laneOff(e, lane, cl, a) {
+    const sd = this.L.region.side; if (cl >= 0) return laneOffset(e, cl + 0.5, false, 0, sd);
+    let o = laneOffset(e, lane, false, a.mo, sd);
+    if (!a.T.moto && !a.drv) { if (a.lb === undefined) a.lb = (rnd() * 2 - 1) * (a.T.W > 2.2 ? 0.12 : 0.3) * Math.sqrt(rnd()); o += a.lb; }
+    return o;
+  }
   corOf(cl, f, lane) { return Math.max(0, Math.min(f.nd - 2, Math.max(lane - 1, Math.min(cl, lane)))); }   // o corredor de (f) ao lado da faixa `lane`, o mais perto do atual
   // MOTOS. Andam na faixa como carro (e trocam de faixa como eles); duas motos dividem a faixa, cada uma de um
   // lado (sinal de a.mo). Com o trânsito parado entram no corredor entre duas faixas (a.cor, a.cl) e passam; quem
@@ -179,8 +620,8 @@ class Vehicles {
   // veículo novo no metro s do trecho (e), sentido dir — ainda fora das listas (enter)
   make(T, e, dir, s) {
     const di = dir > 0 ? 0 : 1, heavy = T.id === 'bus' || T.id === 'truck' || T.id === 'semi';
-    const a = { T, edge: e, dir, di, s, k: 0, lane: 0, laneOld: -1, cor: false, cl: 0, corT: 0, moT: 0, mo: T.moto ? (rnd() < 0.5 ? -1 : 1) * (0.5 + 0.15 * rnd()) : 0, heavy, v: 0, alive: true, sc: 0, dying: false, hold: null,
-      route: [], rEnd: false, cv: null, sig: false, blk: 0, replan: false, stopped: false, wt: 0, slowT: 0, off: 0, ol: 0, yaw: 0, g: 0, x: 0, y: 0, z: 0, rx: 0, rz: 0, ux: 0, uz: 1, kx: 0, kz: 0, qx: 0, qz: 0, bx: 0, bz: 0, tyaw: 0, lyaw: 0, has: false,
+    const a = { sid: ++SID, T, edge: e, dir, di, s, k: 0, lane: 0, laneOld: -1, cor: false, cl: 0, corT: 0, moT: 0, mo: T.moto ? (rnd() < 0.5 ? -1 : 1) * (0.5 + 0.15 * rnd()) : 0, heavy, v: 0, alive: true, sc: 0, dying: false, hold: null,
+      route: [], rEnd: false, cv: null, sig: false, blk: 0, replan: false, stopped: false, wt: 0, slowT: 0, off: 0, ol: 0, yaw: 0, g: 0, x: 0, y: 0, z: 0, rx: 0, rz: 0, ux: 0, uz: 1, kx: 0, kz: 0, qx: 0, qz: 0, bx: 0, bz: 0, tyaw: 0, lyaw: 0, has: false, ov: false, drv: null,
       bus: T.id === 'bus' ? 150 + rnd() * 350 : 0, dwell: 0, L: T.L, col: null, qi: 0, hx: 0, hz: 0, lcT: rnd() * 1.5, prev: [], pullT: 0, pullG: 0, byp: false };
     a.fac = (0.84 + rnd() * 0.24) * T.vf;
     a.lane = heavy ? e.nd - 1 : (rnd() * e.nd) | 0;
@@ -199,6 +640,7 @@ class Vehicles {
   // `re` = saída que ele tinha escolhido e está parada: reconsidera, pesando contra ela e contra as saídas com fila
   // `ri` = posição de (e) no caminho já planejado (-1: o trecho em que ele está), para saber de onde ele vem.
   pick(a, e, dir, lane, strict, re = null, ri = -1) {
+    if (a.drv) return this.pickDrive(a, e, dir, lane, strict, ri);
     let c = [];
     const alt = [], side = this.L.region.side, ms = this.L.region.ms, bus = a.T.id === 'bus';
     let anyLegal = false;
@@ -273,7 +715,153 @@ class Vehicles {
     }
     return { edge: f, dir: p.en.end === 0 ? 1 : -1, en: p.en, turn: Math.acos(Math.min(1, Math.max(-1, p.cs))), inner: p.ts !== 0 && p.inner, st: p.ts === 0,
       lane: ln, pre, tl,
-      need: p.m.need, ra: p.m.ra, rb: p.m.rb, vc: p.m.vc, m: p.m };                                    // faixa em que tem de estar antes; transição da alça
+      need: p.m.need, ra: p.m.ra, rb: p.m.rb, vc: p.m.vc, m: p.m,                                     // faixa em que tem de estar antes; transição da alça
+      sd: turnSide(p.m, dir > 0 ? e.enb : e.ena) };                                                   // seta: o lado da conversão (lightsOf)
+  }
+  // ---------------------------------------------------------------------------------------- MODO DIRIGIR
+  // Um veículo (this.drv, sempre o escolhido) é dirigido pelo usuário, SEMPRE NO TRILHO: ele continua sendo um veículo
+  // da simulação (faixa, curva do cruzamento, distância do da frente, sinal, preferência — tudo automático) e o
+  // motorista só decide quatro coisas, guardadas em a.drv:
+  //   thr   acelerador (1), solto (0: perde velocidade aos poucos) ou freio (-1). A velocidade que as regras permitem
+  //         é o teto; o motorista escolhe quanto dele usar. É por isso que ele freia sozinho atrás de quem parou.
+  //   turn  seta: -1 esquerda, 1 direita, 0 nenhuma. Vale para a PRÓXIMA esquina do caminho em que existe conversão
+  //         permitida para aquele lado (pickDrive); `opt` escolhe entre as saídas daquele lado. Feita a conversão, apaga.
+  //   lane  faixa pedida (-1: nenhuma): a troca é a mesma dos outros veículos, quando houver espaço.
+  //   ovt   ultrapassagem em via de mão dupla: anda pela faixa de dentro da contramão (a.ov) até pedir para voltar
+  //         (`back`) — ou até vir alguém de frente ou o cruzamento chegar, quando volta sozinho assim que couber.
+  driveStart(a) {
+    if (this.drv === a) return;
+    this.driveEnd();
+    a.drv = { thr: 0, turn: 0, opt: 0, n: 0, opts: null, lane: -1, ovt: false, back: false, re: true, auto: false, deny: -9, fac: a.fac, bus: a.bus };
+    a.fac = 1.15 * a.T.vf; a.bus = 0; a.dwell = 0; a.byp = false; a.dying = false; this.drv = a;
+  }
+  driveEnd() {
+    const a = this.drv; if (!a) return;
+    const d = a.drv; this.drv = null; a.drv = null; a.fac = d.fac; a.bus = d.bus; a.tp = null;
+    if (!a.cv) { this.release(a); a.route.length = 0; a.rEnd = false; }             // volta a escolher o caminho como os outros
+  }
+  // tecla da seta (sd = -1 esquerda, 1 direita): liga; de novo para o mesmo lado, a saída seguinte; para o outro lado, desliga
+  driveTurn(a, sd) {
+    if (a.fr) return;                                                                   // modo livre: A/D é o volante
+    const d = a.drv, h = a.route[0];
+    if (a.cv && h && h.int && a.cv.from === a.edge) return;                           // já está fazendo a conversão
+    if (!d.turn) { d.turn = sd; d.opt = 0; } else if (d.turn === sd) d.opt++; else { d.turn = 0; d.opt = 0; }
+    d.n = 0; d.opts = null; d.re = true;
+  }
+  // tecla de faixa (k = -1 para a esquerda, 1 para a direita)
+  driveLane(a, k) {
+    if (a.fr) return;
+    const d = a.drv, e = a.edge, st = k * this.L.region.side, en = a.dir > 0 ? e.enb : e.ena;   // st < 0: para o lado do eixo (da contramão)
+    if (a.cv || a.cor) return;
+    if (a.ov) { if (d.ovt) d.back = st > 0; return; }                                   // ultrapassando: volta (ou desiste de voltar)
+    const nl = (d.lane >= 0 ? d.lane : a.lane) + st;
+    if (nl >= 0 && nl < e.nd) { d.lane = nl === a.lane ? -1 : nl; return; }
+    if (nl < 0 && !e.ow && a.lane === 0 && a.laneOld < 0) {
+      // ULTRAPASSAGEM: só com pista adiante (longe do cruzamento) e sem ninguém vindo de frente perto
+      if (TP.driveOpp || (e.len - a.s > en.sl + 70 && this.oncoming(a, e) > 40 + (a.v + this.onV) * 4)) { a.ov = true; d.ovt = true; d.back = false; d.lane = -1; }   // opção driveOpp: sem restrição
+      else d.deny = this.L.t;
+    }
+  }
+  // quem vem de frente pela faixa de dentro da contramão, adiante de (a): distância livre até ele (m); this.onV = velocidade dele
+  oncoming(a, e) {
+    let g = Infinity; this.onV = 0;
+    for (const b of e.q[1 - a.di]) {
+      if (b.cor || (b.lane !== 0 && b.laneOld !== 0)) continue;
+      const x = e.len - b.s - a.s - (a.L + b.L) / 2;
+      if (x > -2 && x < g) { g = x; this.onV = b.v; }
+    }
+    return g;
+  }
+  // a faixa `nl` tem lugar para (a) entrar? Ninguém ao lado, e quem vem atrás consegue frear sem susto
+  laneFree(a, q, nl) {
+    for (const b of q) if (b !== a && (b.cor ? Math.min(nl, a.lane) === b.cl : b.lane === nl || b.laneOld === nl) && b.s - a.s > -(8 + b.v * 1.2 + Math.max(0, b.v - a.v) * 1.5) - b.L / 2 && b.s - a.s < 8 + a.v * 1.2 + b.L / 2) return false;
+    return true;
+  }
+  // ultrapassando: volta para a mão quando pedido — ou sozinho, com o cruzamento chegando ou alguém vindo de frente
+  driveOvt(a, d, e, q, rem, en) {
+    if (!d.ovt) return;
+    if (!d.back && !TP.driveOpp && (rem < en.sl + 50 || a.ovG < 25 + (a.v + a.ovV) * 3)) d.back = true;
+    if (d.back && this.laneFree(a, q, 0)) { d.ovt = false; d.back = false; }
+  }
+  // velocidade pedida pelo motorista, dentro do que as regras permitem (vt)
+  driveSpeed(a, d, vt, vmax, dt, rem, zr, en, free) {
+    if (a.ov && !free && !TP.driveOpp) vt = Math.min(vt, Math.sqrt(5 * Math.max(0, rem - Math.max(zr, en.sl) - 5)));   // na contramão não entra no cruzamento: para antes e espera a vez de voltar
+    d.auto = a.blk > 0 && vt + 0.5 < vmax && vt < a.v + 0.3;                             // é o trânsito (não o motorista) que está segurando
+    if (d.thr < 0) vt = Math.min(vt, Math.max(0, a.v - 6.5 * dt)); else if (!d.thr) vt = Math.min(vt, Math.max(0, a.v - 0.45 * dt));
+    return vt;
+  }
+  // MARCHA RÉ: parado e com o freio (S) segurado um instante, engata a ré (d.rev). Na ré, S acelera para trás (até
+  // ~15 km/h), solto perde velocidade e W freia; parado de novo com W, volta para a frente. Carreta não dá ré.
+  driveGear(a, d, dt) {
+    if (d.thr < 0 && a.v < 0.15 && !a.T.kp) { if ((d.rt = (d.rt || 0) + dt) > 0.35) { d.rev = true; d.rv = 0; return true; } }
+    else d.rt = 0;
+    return false;
+  }
+  // metros que (a) anda para trás neste passo: para no veículo de trás (de qualquer trecho, pela grade) e no fim da rede
+  driveBack(a, d, dt, GR) {
+    const want = d.thr < 0 ? 4.2 : 0;
+    d.rv = Math.max(0, d.rv + Math.min(2.2 * dt, Math.max((d.thr > 0 ? -6.5 : -1.5) * dt, want - d.rv)));
+    if (d.thr > 0 && d.rv < 0.05) { d.rev = false; d.rv = 0; d.rt = 0; return 0; }   // parou com o acelerador: engata a frente
+    let back = d.rv * dt; if (back <= 0) return 0;
+    const fx = Math.sin(a.yaw), fz = Math.cos(a.yaw), gx = Math.floor(a.x / 16), gz = Math.floor(a.z / 16);
+    let g = Infinity;
+    for (let ix = gx - 1; ix <= gx + 1; ix++) for (let iz = gz - 1; iz <= gz + 1; iz++) {
+      const cell = GR.get(ix * 8192 + iz); if (!cell) continue;
+      for (const b of cell) {
+        if (b === a || !b.alive || Math.abs(b.y - a.y) > 2.5) continue;
+        const dx = b.x - a.x, dz = b.z - a.z, fw = -(dx * fx + dz * fz); if (fw <= 0) continue;   // fw: quanto atrás
+        const bx = Math.sin(b.yaw), bz = Math.cos(b.yaw), ac = Math.abs(fx * bx + fz * bz), as = Math.sqrt(Math.max(0, 1 - ac * ac));
+        const hb = ac * b.L / 2 + as * b.T.W / 2, wb = as * b.L / 2 + ac * b.T.W / 2;
+        if (Math.abs(dx * fz - dz * fx) > a.T.W / 2 + wb + 0.2) continue;
+        g = Math.min(g, fw - hb - a.L / 2);
+      }
+    }
+    if (back > g - 0.4) { back = Math.max(0, g - 0.4); d.rv = 0; }
+    if (a.s - back < 0.01 && !a.prev.length) { back = Math.max(0, a.s - 0.01); d.rv = 0; }   // atrás não há rede conhecida
+    return back;
+  }
+  // de ré passou do começo do trecho: volta para o trecho de onde veio (a.prev); o caminho adiante é escolhido de novo
+  backEdge(a, e) {
+    const p = a.prev[a.prev.length - 1], pe = p && p.edge;
+    if (!pe || pe.dead) { a.s = 0.01; if (a.drv) a.drv.rv = 0; return e; }
+    a.prev.pop(); this.unq(a); this.release(a);
+    a.edge = pe; a.dir = p.dir; a.di = p.dir > 0 ? 0 : 1; a.s = Math.max(0.01, pe.len + a.s); a.k = p.dir > 0 ? pe.n - 2 : 0;
+    a.lane = Math.min(a.lane, pe.nd - 1); a.laneOld = -1; a.off = p.off; a.ol = 0; a.ov = false; a.cor = false;
+    if (a.cv && a.cv.from !== pe) a.cv = null;                                         // a curva do nó de onde ele veio continua valendo
+    a.route.length = 0; a.rEnd = false; a.tp = null;
+    if (a.drv) { a.drv.lane = -1; a.drv.ovt = false; a.drv.back = false; a.drv.n = 0; a.drv.opts = null; }
+    pe.q[a.di].push(a); a.qi = pe.q[a.di].length - 1; this.busy.add(pe);
+    return pe;
+  }
+  // A SAÍDA DO MOTORISTA no fim de (e, dir). Sem seta: em frente (a continuação da pista; onde não há, a saída que
+  // menos vira). Com seta: a primeira esquina do caminho que tem saída para aquele lado — conversão ou saída de
+  // bifurcação (ts/div) — fica com a seta (`int`); as saídas daquele lado, da que menos vira para a que mais vira,
+  // são as opções (d.opt). Vale toda conversão que a rede permite (mão, alça); retorno só se não houver outra saída.
+  // `strict` (sem espaço para trocar de faixa): só o que a faixa atual permite — a seta fica para a esquina seguinte.
+  pickDrive(a, e, dir, lane, strict, ri) {
+    const d = a.drv, side = this.L.region.side, ms = this.L.region.ms, bus = a.T.id === 'bus', me = dir > 0 ? e.enb : e.ena;
+    const cm = Math.cos(TP.maxTurn * Math.PI / 180) - 1e-3;
+    this.ref(a, ri, 0); const rx = RH.x, rz = RH.z;
+    const all = [], ok = [];
+    for (const m of movements(e, dir, side, ms)) {
+      const en = m.en, f = en.edge;
+      if (f.cls === BUSWAY && !bus) continue;
+      const x = { m, sd: turnSide(m, me), legal: m.need < 0 || lane === m.need };
+      all.push(x);
+      if (m.ts !== 0 && !(e.ow && !f.ow) && rx * en.dx + rz * en.dz < cm) continue;      // retorno
+      ok.push(x);
+    }
+    const c = ok.length ? ok : all; if (!c.length) return null;
+    const pool = strict && c.some((x) => x.legal) ? c.filter((x) => x.legal) : c;
+    let p = null, int = false;
+    if (d.turn && !a.route.some((h) => h.int)) {
+      const o = pool.filter((x) => x.sd === d.turn).sort((x, y) => y.m.cs - x.m.cs);
+      if (o.length) { d.n = o.length; d.opt %= o.length; p = o[d.opt]; int = true; d.opts = o.map((x) => x.m.en); }
+    }
+    if (!p) for (const x of pool) if (!p || (x.sd === 0) > (p.sd === 0) || ((x.sd === 0) === (p.sd === 0) && x.m.cs > p.m.cs)) p = x;
+    const m = p.m;
+    return { edge: m.en.edge, dir: m.en.end === 0 ? 1 : -1, en: m.en, turn: Math.acos(Math.min(1, Math.max(-1, m.cs))), inner: m.ts !== 0 && m.inner, st: m.ts === 0,
+      lane: exitLane(e, m.need >= 0 ? m.need : lane, m, side), pre: -1, tl: null, need: m.need, ra: m.ra, rb: m.rb, vc: m.vc, m, int, sd: p.sd };
   }
   // VIAGEM: a saída a tomar no fim de (e, dir). A linha do roteador não é a malha do jogo (ruas a mais, a menos, nós em
   // outro lugar), então o caminho é PROCURADO na malha: o mais curto até um ponto da linha 400 m adiante (ou até o
@@ -432,7 +1020,7 @@ class Vehicles {
   // tem de parar na linha de retenção do nó da frente? 0 = segue, 1 = dá a vez, 2 = sinal fechado
   mustStop(a, n, en, nx, dist, now, far = -1, peek = false) {   // peek: só consulta (o nó seguinte de um trecho curto), sem reservar nem parar no PARE   // far >= 0: linha de espera `far` m antes do trecho que chega ao nó (alça que já anda na faixa da pista)
     const out = nx.en, ctl = n.ctl && en.ph >= 0 ? n.ctl : null, inner = nx.inner;
-    if (ctl) {
+    if (ctl && !(a.drv && TP.driveRed)) {   // modo dirigir com "passar no vermelho": o sinal não segura (a vez de quem atravessa, sim)
       const st = sigState(ctl, en.ph, now);
       if (st === 1 && dist > (a.v * a.v) / 7 && !(inner && a.wt > 2)) return 2;
       if (st === 2 && !(inner && a.wt > 2 && sigClear(ctl, en.ph, now))) return 2;
@@ -514,7 +1102,8 @@ class Vehicles {
   curve(a, e, dir, en, nx) {
     const f = nx.edge;
     a.cv = junctionCurve(e, dir, en, f, nx.dir, nx.en, a.off, a.ol, this.laneOff(f, nx.lane, a.cor && f.nd >= 2 ? this.corOf(a.cl, f, nx.lane) : -1, a), nx.ra, nx.rb);
-    a.cv.vc = nx.vc;
+    a.cv.vc = nx.vc; a.cvsd = nx.sd || 0;                 // a seta continua dentro da curva
+    a.cv.cov = nodeCov(dir > 0 ? e.nb : e.na, a.cv.tot + 8);   // o piso do cruzamento (SUPERFÍCIE DO ASFALTO)
   }
 
   update(dt, h, frustum, cam, focus, night) {
@@ -555,11 +1144,25 @@ class Vehicles {
     for (let i = this.list.length - 1; i >= 0; i--) {
       const a = this.list[i]; let e = a.edge;
       if (a.lost) continue; // o escolhido, sem rua debaixo dele: parado até a rede voltar (reseat)
+      // MODO LIVRE (opção "Direção totalmente livre"): o dirigido sai do trilho e anda pela física dele (freeStep).
+      // Desligada a opção, ou largado o volante, volta para a rua assim que estiver sobre uma (freeOff); fora dela fica parado ali.
+      if (a.drv && TP.driveGTA && !a.fr) this.freeOn(a);
+      if (a.fr) {
+        if (!(a.drv && TP.driveGTA) && (a.fr.rt -= dt) <= 0) { a.fr.rt = 0.4; if (this.freeOff(a)) continue; }
+        // em passos de no máximo 1/60 s: um passo longo (página ocupada) viraria um trecho reto seguido de um giro seco —
+        // um polígono em vez do arco —, e o carro "pularia de lado" ao esterçar muito
+        for (let r = dt; r > 1e-6; r -= 1 / 60) this.freeStep(a, a.drv, Math.min(r, 1 / 60), GR);
+        const fx = a.x - focus.x, fz = a.z - focus.z;
+        if (a !== this.sel && fx * fx + fz * fz > (TP.radius + 140) ** 2 && !frustum.containsPoint(a.x, a.y + 1, a.z)) this.remove(a);
+        continue;
+      }
       if (a.trip && a.has) this.tripStep(a, dt);
+      const dv = a.drv;                                                       // dirigido pelo usuário (MODO DIRIGIR)
+      if (dv && dv.re && !a.cv) { dv.re = false; this.release(a); a.route.length = 0; a.rEnd = false; }   // a seta mudou: escolhe o caminho de novo
       // TRÂNSITO PARADO HÁ TEMPO: o motorista muda de ideia. Se o cruzamento à frente tem outra saída, escolhe de
       // novo, fugindo da que não anda (e das que também têm fila); a troca de faixa para a nova saída vem depois,
       // pela regra normal. Sem alternativa (via sem saídas), continua na fila.
-      if (a.jam > TP.react && !a.trip && !a.cv && !a.dying && a.route.length && now >= (a.reT || 0)) {
+      if (a.jam > TP.react && !a.trip && !dv && !a.cv && !a.dying && a.route.length && now >= (a.reT || 0)) {
         a.reT = now + TP.react * (0.6 + 0.6 * rnd());
         const old = a.route[0], h = this.pick(a, e, a.dir, a.lane, e.len - a.s < 50, old.edge);
         if (h && h.edge !== old.edge) { this.release(a); a.route.length = 0; a.route.push(h); a.rEnd = false; a.replan = false; a.jam = 0; }
@@ -567,20 +1170,27 @@ class Vehicles {
       if (!a.rEnd && this.horizon(a)) this.plan(a);
       const nx = a.route[0], n = a.dir > 0 ? e.nb : e.na, en = a.dir > 0 ? e.enb : e.ena, rem = e.len - a.s, zr = Math.min(nx ? nx.ra : en.sd, e.len * 0.45);
       if (nx && nx.st && nx.m.need < 0 && nx.tl == null) nx.lane = exitLane(e, a.lane, nx.m, R.side);   // em frente: segue na faixa que está à sua frente
-      let vmax = R.ms[e.cls] * a.fac * TP.speed;
-      if (e.ramp) vmax = Math.min(vmax, 12.5);
-      if (a.trip) { const t = a.trip; if (t.done) vmax = 0; else if (t.off < 40) vmax = Math.min(vmax, Math.sqrt(3 * Math.max(0, t.tot - t.s - 8)) + 1.5); } // viagem: freia para parar no destino
-      if (a.vl < vmax) vmax = a.vl;                                         // curva do próprio eixo
-      if (a.cv && a.cv.vc < vmax) vmax = a.cv.vc * TP.speed;                // dentro da curva do nó: a velocidade que o raio permite
+      // OPÇÕES DO MODO DIRIGIR (painel "Modo dirigir", só para o veículo dirigido): fast = acima do limite da via (o teto
+      // é a velocidade do veículo); red = passa no vermelho (o sinal não segura, quem atravessa ainda segura); free =
+      // direção livre: nada freia sozinho — nem o veículo da frente, nem cruzamento, nem curva; só o choque para o carro
+      const fast = !!(dv && TP.driveFast), red = !!(dv && TP.driveRed), free = !!(dv && TP.driveFree);
+      let vmax = fast ? vTop(a) : R.ms[e.cls] * a.fac * TP.speed;
+      if (e.ramp && !fast) vmax = Math.min(vmax, 12.5);
+      if (a.trip && !dv) { const t = a.trip; if (t.done) vmax = 0; else if (t.off < 40) vmax = Math.min(vmax, Math.sqrt(3 * Math.max(0, t.tot - t.s - 8)) + 1.5); } // viagem: freia para parar no destino
+      if (a.vl < vmax && !free) vmax = a.vl;                                // curva do próprio eixo
+      if (a.cv && a.cv.vc < vmax && !free) vmax = a.cv.vc * TP.speed;                // dentro da curva do nó: a velocidade que o raio permite
       // ---- o que há à frente: veículo na mesma faixa (neste trecho ou nos próximos do caminho), retenção, sinal
       let gap = Infinity, vl = 0, why = 0; const q = e.q[a.di]; let lead = null; a.blk = 0;
-      for (let j = a.qi - 1; j >= 0 && j >= a.qi - 16; j--) { const b = q[j];   // 16: numa via de 3 faixas cheia (e motos no corredor) há muita gente ao lado de um ônibus antes de chegar nele
+      for (let j = a.qi - 1; j >= 0 && j >= a.qi - 16; j--) { const b = q[j]; if ((a.ov || b.ov) && Math.abs(a.off - b.off) > (a.T.W + b.T.W) / 2 + 0.3) continue;   // ultrapassando pela contramão: só segura quem está de fato na frente   // 16: numa via de 3 faixas cheia (e motos no corredor) há muita gente ao lado de um ônibus antes de chegar nele
         // mesma faixa — ou faixa vizinha que vai afunilar na mesma faixa do próximo trecho (um de cada vez)
         // no meio de uma troca de faixa, o da faixa antiga só segura enquanto os dois ainda se sobrepõem de lado
         const out = a.laneOld >= 0 && !a.cor && !b.cor && b.laneOld < 0 && b.lane === a.laneOld && b.lane !== a.lane && Math.abs(a.off - b.off) > (a.T.W + b.T.W) / 2 + 0.2;
         if ((this.conflict(a, b) && !out) || (nx && rem < 45 && !a.cor && !b.cor && b.route[0] && b.route[0].edge === nx.edge && b.route[0].lane === nx.lane) ||
             (a.cor && !b.cor && rem < 35 && b.v > 2 && (b.lane === a.cl || b.lane === a.cl + 1))) { gap = b.s - b.L / 2 - a.s - a.L / 2; vl = b.v; a.blk = 1; lead = b; break; }   // perto do cruzamento a moto do corredor não passa carro andando (fila parada, vai até a retenção); o carro nunca espera por ela
       }
+      // ULTRAPASSAGEM PELA CONTRAMÃO (modo dirigir): quem ultrapassa e quem vem de frente pela mesma faixa se veem e freiam
+      if (a.ov) { a.ovG = this.oncoming(a, e); a.ovV = this.onV; const g = a.ovG - a.ovV * 1.5; if (g < gap) { gap = g; vl = 0; a.blk = 4; lead = null; } }
+      else { const D = this.drv; if (D && D.ov && D.edge === e && D.dir !== a.dir && a.lane === 0 && !a.cor && e.len - D.s > a.s) { const g = e.len - D.s - a.s - (a.L + D.L) / 2 - D.v * 1.5; if (g < gap) { gap = g; vl = 0; a.blk = 4; lead = null; } } }
       // entrelaçamento: na pista vizinha que converge para o mesmo nó, quem está mais perto do nó passa primeiro (zíper)
       if (en.mg && a.has) {
         const fx = Math.sin(a.yaw), fz = Math.cos(a.yaw);
@@ -616,7 +1226,7 @@ class Vehicles {
               break;
             }
           }
-          if (gap === Infinity && r + 1 < a.route.length) {                                 // sinal fechado mais adiante
+          if (gap === Infinity && r + 1 < a.route.length && !red && !free) {                                 // sinal fechado mais adiante
             const n2 = hp.dir > 0 ? f.nb : f.na, e2 = hp.dir > 0 ? f.enb : f.ena;
             if (n2.ctl && e2.ph >= 0 && sigState(n2.ctl, e2.ph, now) === 2) { gap = d + f.len - e2.sl - a.L / 2 + 1.2; vl = 0; a.blk = 3; lead = null; why = 2; }
           }
@@ -642,7 +1252,7 @@ class Vehicles {
       // paro por conflito de verdade (veículo à frente, quem está atravessando, preferência) — nunca por falta de
       // lugar lá adiante: parado no miolo eu fecharia o próprio cruzamento que a regra quer livre.
       const en0 = a.dir > 0 ? e.ena : e.enb, inside = (a.dir > 0 ? e.na : e.nb).ve >= 3 && n.ve >= 3 && e.len - en.sl - 0.5 * en0.sd < a.L + 1;
-      if (TP.keepClear && nx && n.ve >= 3 && !inside && !a.cor && dist > -1 && dist < 45 && dist > (a.v * a.v) / 7 - 1) {
+      if (TP.keepClear && !free && nx && n.ve >= 3 && !inside && !a.cor && dist > -1 && dist < 45 && dist > (a.v * a.v) / 7 - 1) {
         const f0 = nx.edge, toMe = (c) => { const h = c.route[0]; return h && h.edge === f0 && !c.cor && (f0.nd === 1 || h.lane === nx.lane); };
         const sp = 2.2 * TP.gap + 0.8;                                                      // vão de fila parada, com folga
         let need = a.L + sp, room = 0, obst = false;
@@ -674,7 +1284,7 @@ class Vehicles {
               // conta do lugar exigido lá embaixo (eu + o vão de fila): com outra folga aqui, um trecho entre as duas
               // medidas segurava o veículo para sempre diante de uma pista vazia.
               if (e2.stop === 1) { if (room + (s1 - s0 >= a.L + 1 ? s1 - s0 : 0) >= a.L + sp) obst = true; else break; }
-              else if (n2.ctl && e2.ph >= 0 && sigState(n2.ctl, e2.ph, now) !== 0) obst = true;
+              else if (!red && n2.ctl && e2.ph >= 0 && sigState(n2.ctl, e2.ph, now) !== 0) obst = true;
             }
             if (end - s0 >= a.L + 1) room += end - s0;                                        // pedaço em que eu não caibo não é lugar
             box = n2.ve >= 3;
@@ -683,7 +1293,8 @@ class Vehicles {
         }
         if (obst) { kc = true; this.kept++; if (a.hold === n) this.release(a); }
       }
-      if (lone || gap > dist + 1.2) {
+      if (free) { if (!nx && !n.open && n.e.length === 1) vmax = Math.min(vmax, Math.sqrt(9 + 3 * Math.max(0, rem - 4))); }   // livre: só o fim da rua sem saída (é parede)
+      else if (lone || gap > dist + 1.2) {
         // NÃO PARAR SOBRE O CRUZAMENTO: se o próximo trecho é curto demais para o veículo caber antes da retenção do
         // nó seguinte (ilha, canteiro, cruzamentos colados), os dois nós são UM cruzamento só — só entra quem consegue
         // sair do outro lado: sem fila parada depois dele e sem ter de dar a vez (ou sinal fechado) no segundo nó.
@@ -697,10 +1308,10 @@ class Vehicles {
         }
         if (kc) full = true;
         // a reserva do cruzamento (feita de longe, no verde) não dispensa o sinal: fechou e ainda dá para parar, solta e para
-        if (a.hold === n && n.ctl && en.ph >= 0 && dist > (a.v * a.v) / 7 && sigState(n.ctl, en.ph, now) !== 0) this.release(a);
+        if (!red && a.hold === n && n.ctl && en.ph >= 0 && dist > (a.v * a.v) / 7 && sigState(n.ctl, en.ph, now) !== 0) this.release(a);
         if (nx && dist > -1 && dist < 110 && a.hold !== n) {
           // sem lugar do outro lado E sinal fechado: está parado no sinal (não conta como preso no trânsito)
-          const st = full && n.ve >= 3 ? (n.ctl && en.ph >= 0 && sigState(n.ctl, en.ph, now) === 2 ? 2 : 1) : this.mustStop(a, n, en, nx, dist, now);
+          const st = full && n.ve >= 3 ? (!red && n.ctl && en.ph >= 0 && sigState(n.ctl, en.ph, now) === 2 ? 2 : 1) : this.mustStop(a, n, en, nx, dist, now);
           if (st) { why = st; if (dist + 1.2 < gap) { gap = dist + 1.2; vl = 0; a.blk = full ? 5 : 3 + st * 3; } }
         }
         if (en.fy && dist > -1 && dist < 110) {                                 // alça: dá a preferência antes de entrar na faixa da pista, trechos antes do nó
@@ -708,7 +1319,7 @@ class Vehicles {
           if (hp && pv && pv.edge === fy.en.edge && this.mustStop(a, fy.n, fy.en, hp, dist, now, fy.d - fy.en.edge.len) && dist + 1.2 < gap) { why = 1; gap = dist + 1.2; vl = 0; a.blk = 6; }
         }
         if (nx && nx.vc * TP.speed < vmax) { const vt = nx.vc * TP.speed; vmax = Math.min(vmax, Math.sqrt(vt * vt + 3.2 * Math.max(0, rem - zr))); }   // chega à curva do nó na velocidade dela
-        if (nx) { let vn = R.ms[nx.edge.cls] * a.fac * TP.speed; if (nx.edge.ramp) vn = Math.min(vn, 12.5); if (vn < vmax) vmax = Math.min(vmax, Math.sqrt(vn * vn + 4 * rem)); } // próximo trecho mais lento: freia antes
+        if (nx && !fast) { let vn = R.ms[nx.edge.cls] * a.fac * TP.speed; if (nx.edge.ramp) vn = Math.min(vn, 12.5); if (vn < vmax) vmax = Math.min(vmax, Math.sqrt(vn * vn + 4 * rem)); } // próximo trecho mais lento: freia antes
         if (!nx && !n.open && n.e.length === 1) vmax = Math.min(vmax, Math.sqrt(9 + 3 * Math.max(0, rem - 4)));
       }
       // qualquer outro veículo (de outro trecho ou sentido) dentro do corredor logo à frente: trata como o da frente
@@ -717,16 +1328,16 @@ class Vehicles {
         for (let ix = gx - 1; ix <= gx + 1; ix++) for (let iz = gz - 1; iz <= gz + 1; iz++) {
           const cell = GR.get(ix * 8192 + iz); if (!cell) continue;
           for (const b of cell) {
-            if (b === a || !b.alive || (b.edge === e && b.dir === a.dir) || Math.abs(b.y - a.y) > 2.5) continue;
-            if (en.mg && !b.cv && (b.dir > 0 ? b.edge.nb : b.edge.na) === n && b.edge.len - b.s > rem && en.mg.some((m) => m.o.edge === b.edge)) continue; // no zíper ele vem atrás de mim
+            if (b === a || !b.alive || (b.edge === e && b.dir === a.dir && !b.fr) || Math.abs(b.y - a.y) > 2.5) continue;
+            if (en.mg && !b.cv && !b.fr && (b.dir > 0 ? b.edge.nb : b.edge.na) === n && b.edge.len - b.s > rem && en.mg.some((m) => m.o.edge === b.edge)) continue; // no zíper ele vem atrás de mim
             const dx = b.x - a.x, dz = b.z - a.z, fw = dx * fx + dz * fz; if (fw <= 0) continue;
-            const bx = Math.sin(b.yaw), bz = Math.cos(b.yaw), co = fx * bx + fz * bz; if (co < -0.7) continue;       // vindo de frente: cada um na sua mão
+            const bx = Math.sin(b.yaw), bz = Math.cos(b.yaw), co = fx * bx + fz * bz, ho = co < -0.7; if (ho && !a.ov && !b.ov && !b.fr) continue;       // vindo de frente: cada um na sua mão — a não ser quem ultrapassa pela contramão
             const ac = Math.abs(co), as = Math.sqrt(1 - ac * ac), hb = ac * b.L / 2 + as * b.T.W / 2, wb = as * b.L / 2 + ac * b.T.W / 2;
             const g2 = fw - hb - a.L / 2;
-            if (g2 > reach || g2 < -1.2 || Math.abs(dx * fz - dz * fx) > a.T.W / 2 + wb + 0.25) continue;
+            if (g2 > (ho ? reach + b.v * 1.5 : reach) || g2 < -1.2 || Math.abs(dx * fz - dz * fx) > a.T.W / 2 + wb + 0.25) continue;
             // os dois se veem à frente (caminhos que se juntam): segue quem está mais adiantado
             const bf = -(dx * bx + dz * bz);
-            if (bf > 0 && Math.abs(dx * bz - dz * bx) < b.T.W / 2 + as * a.L / 2 + ac * a.T.W / 2 + 0.25 && (fw < bf || (fw === bf && a.gi < b.gi))) continue;
+            if (!ho && !b.fr && bf > 0 && Math.abs(dx * bz - dz * bx) < b.T.W / 2 + as * a.L / 2 + ac * a.T.W / 2 + 0.25 && (fw < bf || (fw === bf && a.gi < b.gi))) continue;
             // RODA TRAVADA: A parado por B, B por C, … e alguém por A (ilha apertada, todos de bico uns nos outros) —
             // ninguém sairia nunca. Um só (o de menor número) fura a roda, devagar; os outros continuam esperando.
             if (a.wt > 3 && b.v < 0.3 && g2 < gap) {
@@ -760,20 +1371,31 @@ class Vehicles {
       }
       // ---- velocidade: distância segura do que está à frente; nunca avança mais do que o espaço livre
       let vt = vmax;
-      if (kc) { const g = dist + 1.2 - 2.2 * TP.gap; vt = Math.min(vt, g <= 0 ? 0 : Math.sqrt((5.2 / TP.gap) * g)); }   // não cabe do outro lado: freia para a retenção desde já, mesmo atrás de quem ainda vai passar
-      if (gap < Infinity) { const g = gap - (a.pullT > now && a.blk === 1 ? a.pullG : (a.T.moto && !(lead && lead.T && !lead.T.moto) ? 1.6 : 2.2) * TP.gap); vt = Math.min(vt, g <= 0 ? 0 : Math.sqrt(vl * vl * 0.9 + (5.2 / TP.gap) * g)); }
-      a.v = Math.max(0, a.v + Math.min(a.T.acc * TP.accel * dt, Math.max(-9 * dt, vt - a.v)));
-      let ds = a.v * dt;
-      if (gap < Infinity) { const lim = Math.max(0, gap - 0.6); if (ds > lim) { ds = lim; a.v = ds / dt; } }
-      a.s += ds; if (a.bus > 0 && a.dwell <= 0) a.bus -= ds;
+      if (kc) { const g = dist + 1.2 - 2.2 * TP.gap; vt = Math.min(vt, stopV(g, 5.2 / TP.gap, 0)); }   // não cabe do outro lado: freia para a retenção desde já, mesmo atrás de quem ainda vai passar
+      if (gap < Infinity && !free) { const g = gap - (a.pullT > now && a.blk === 1 ? a.pullG : (a.T.moto && !(lead && lead.T && !lead.T.moto) ? 1.6 : 2.2) * TP.gap); vt = Math.min(vt, stopV(g, 5.2 / TP.gap, lead && !dv ? leadSeen(a, lead, vl, dt) : vl)); }
+      if (dv) vt = this.driveSpeed(a, dv, vt, vmax, dt, rem, zr, en, free);
+      let ds;
+      if (dv && (dv.rev || this.driveGear(a, dv, dt))) {
+        // MARCHA RÉ (só o dirigido): anda para trás pelo trilho; a.v fica 0 e a velocidade de ré é dv.rv
+        a.v = 0; ds = -this.driveBack(a, dv, dt, GR); a.s += ds;
+        if (a.s < 0.01) { e = this.backEdge(a, e); if (a.s < 0.01) a.s = 0.01; }
+        if (a.cv && a.cv.from === e && e.len - a.s > a.cv.ra) a.cv = null;           // voltou para antes do início da curva do nó
+      } else {
+        a.v = dv ? Math.max(0, a.v + Math.min(a.T.acc * TP.accel * dt, Math.max(-9 * dt, vt - a.v))) : footStep(a, vt, dt);
+        ds = a.v * dt;
+        if (gap < Infinity) { const lim = Math.max(0, gap - 0.6); if (ds > lim) { ds = lim; a.v = ds / dt; } }
+        a.s += ds; a.od = (a.od || 0) + ds; if (a.bus > 0 && a.dwell <= 0) a.bus -= ds;
+      }
       a.gl = lead;                                                            // quem me segura (ver IMPASSE em mustStop e a roda travada na grade de segurança)
       a.sig = why === 2 && a.blk !== 4 ? true : !!(lead && lead.sig && lead.v < 0.4);   // parado por sinal fechado (ou na fila de quem está)
-      if (a.v < 0.4 && !a.sig && a.dwell <= 0) a.wt += dt; else if (a.v > 2) a.wt = 0;
+      if (a.v < 0.4 && !a.sig && a.dwell <= 0 && !(dv && dv.thr <= 0)) a.wt += dt; else if (a.v > 2) a.wt = 0;   // parado porque o motorista quis não é espera
       if (a.wt > TP.patience && !a.dying) a.dying = true;
       if (a.v < 2 && !a.sig && a.dwell <= 0) a.jam = (a.jam || 0) + dt; else if (a.v > 5) a.jam = 0;   // parado ou se arrastando (fora do sinal)
 
       // ---- faixa: vai para a faixa da próxima conversão (caminhão e ônibus, para a de fora); travado, tenta a do lado
-      const to = this.laneOff(e, a.lane, a.cor ? a.cl : -1, a);
+      let to = this.laneOff(e, a.lane, a.cor ? a.cl : -1, a);
+      if (a.ov) { if (dv && dv.ovt) to = -laneOffset(e, 0, false, 0, R.side); else if (Math.abs(to - a.off) < 0.45) a.ov = false; }   // ultrapassando: a faixa de dentro da contramão; de volta à sua, acabou
+      if (dv) { if (dv.lane === a.lane || dv.lane >= e.nd) dv.lane = -1; if (a.ov) this.driveOvt(a, dv, e, q, rem, en); }
       if (a.laneOld >= 0 && Math.abs(to - a.off) < 0.45) a.laneOld = -1;
       if (!a.cor && e.nd > 1 && a.laneOld < 0 && !a.cv) {
         // FILA COM FAIXA LIVRE AO LADO. Quem segue em frente não fica preso numa fila se a faixa vizinha anda: sai
@@ -781,11 +1403,11 @@ class Vehicles {
         // fila dos que viram como ele; só contorna (`byp`) uma fila que NÃO é dessa conversão, com distância de
         // sobra para voltar à faixa. Caminhão e ônibus ficam na faixa de fora.
         if (a.byp && rem < en.sl + 70) a.byp = false;
-        const need = nx ? nx.need : -1, want = need >= 0 ? (a.byp ? -1 : need) : nx && nx.pre >= 0 ? nx.pre : a.heavy ? e.nd - 1 : -1;
+        const need = nx ? nx.need : -1, want = dv ? (need >= 0 ? need : dv.lane) : need >= 0 ? (a.byp ? -1 : need) : nx && nx.pre >= 0 ? nx.pre : a.heavy ? e.nd - 1 : -1;   // dirigido: a faixa da conversão, senão a que o motorista pediu
         if (rem > en.sl + 10) {
           let nl = -1, disc = false;
           if (want >= 0 && want !== a.lane) nl = a.lane + Math.sign(want - a.lane);
-          else if (TP.laneChange && a.dwell <= 0 && (a.lcT -= dt) <= 0 && (a.wt > Math.min(2.5, TP.react * 0.3) || (vt < vmax * 0.7 && gap < 45)) &&
+          else if (!dv && TP.laneChange && a.dwell <= 0 && (a.lcT -= dt) <= 0 && (a.wt > Math.min(2.5, TP.react * 0.3) || (vt < vmax * 0.7 && gap < 45)) &&
               (want < 0 || (!a.heavy && a.blk === 1 && lead && rem > en.sl + 150 && !(lead.route[0] && lead.route[0].edge === nx.edge)))) {
             a.lcT = 0.5 + 0.5 * rnd(); disc = true;
             let best = Math.min(gap, 200) + (a.v < 3 ? 12 : 20);                            // só vale se a outra faixa tiver bem mais espaço (parado: dois carros de vantagem)
@@ -860,7 +1482,7 @@ class Vehicles {
             a.route.length = 0; a.prev.length = 0; a.tp = null; a.rEnd = false; a.slowT = 3; a.laneOld = -1; a.off = this.laneOff(e, a.lane, a.cor ? a.cl : -1, a); a.ol = 0;
             const rb = Math.min(7, e.len * 0.4), p = sample(e, a.dir > 0 ? rb : e.len - rb, a), tx = p.tx * a.dir, tz = p.tz * a.dir, x3 = p.x - tz * a.off * p.sc, z3 = p.z + tx * a.off * p.sc;
             const k = Math.max(4.5, 0.38 * Math.hypot(x3 - a.x, z3 - a.z)), sy = Math.sin(a.yaw), cy = Math.cos(a.yaw);
-            a.cv = { x0: a.x, z0: a.z, x1: a.x + sy * k, z1: a.z + cy * k, x2: x3 - tx * k, z2: z3 - tz * k, x3, z3, y0: a.y, y3: p.y, ra: 0, tot: rb, from: null, to: e };
+            a.cv = bezPrep({ x0: a.x, z0: a.z, x1: a.x + sy * k, z1: a.z + cy * k, x2: x3 - tx * k, z2: z3 - tz * k, x3, z3, y0: a.y, y3: surfY(e, p, a.dir * a.off * p.sc), ra: 0, tot: rb, from: null, to: e });
           } else if (keep) { a.s = e.len - 0.01; a.v = 0; }
           else { this.remove(a); continue; }
         } else {
@@ -870,36 +1492,52 @@ class Vehicles {
           if (a.cor) { a.cor = nx.edge.nd >= 2; if (a.cor) a.cl = this.corOf(a.cl, nx.edge, nx.lane); }
           a.s -= e.len; a.edge = e = nx.edge; a.dir = nx.dir; a.di = nx.dir > 0 ? 0 : 1; a.lane = nx.lane; a.laneOld = -1; a.k = nx.dir > 0 ? 0 : e.n - 2;
           a.stopped = false; a.replan = false; a.byp = false; a.off = this.laneOff(e, a.lane, a.cor ? a.cl : -1, a); a.ol = 0; if (nx.turn > 0.5) a.slowT = 1.2;
+          if (a.ov) { a.ov = false; if (dv) { dv.ovt = false; dv.back = false; } }   // entrou no cruzamento na contramão: a curva do nó já o leva para a sua mão
+          if (dv) { dv.lane = -1; if (nx.int) { dv.turn = 0; dv.opt = 0; dv.n = 0; dv.opts = null; } }   // conversão feita: a seta apaga
           if (a.s > e.len - 0.1) a.s = e.len - 0.1;
           e.q[a.di].push(a); a.qi = e.q[a.di].length - 1; this.busy.add(e);
         }
-      } else if (nx && !a.cv && rem - ds <= zr) this.curve(a, e, a.dir, en, nx);
+      } else if (nx && !a.cv && ds > 0 && rem - ds <= zr) this.curve(a, e, a.dir, en, nx);
 
       // ---- posição: na faixa, ou na curva do cruzamento
       const p = sample(e, a.dir > 0 ? a.s : e.len - a.s, a), cv = a.cv;
       a.vl = p.vl;
-      let X, Z, Y = p.y, G = p.g * a.dir, u = -1;
+      let X, Z, Y = p.y, G = p.g * a.dir, u = -1, rest = null, crT = a.cr || 0;
       if (cv) {
         if (e === cv.from) u = Math.max(0, (cv.ra - (e.len - a.s)) / cv.tot); else if (e === cv.to) u = (cv.ra + a.s) / cv.tot;
         if (u < 0 || u >= 1) { a.cv = null; u = -1; }
       }
       if (u >= 0) {
-        const w = 1 - u, b0 = w * w * w, b1 = 3 * w * w * u, b2 = 3 * w * u * u, b3 = u * u * u;
-        X = b0 * cv.x0 + b1 * cv.x1 + b2 * cv.x2 + b3 * cv.x3; Z = b0 * cv.z0 + b1 * cv.z1 + b2 * cv.z2 + b3 * cv.z3;
+        const B = bezAt(cv, u); X = B.x; Z = B.z;                       // pelo arco: sem salto de velocidade na entrada e na saída da curva
         Y = cv.y0 + (cv.y3 - cv.y0) * u; G = (cv.y3 - cv.y0) / cv.tot;
+        if (cv.c3 !== undefined && !a.T.moto) crT = (cv.c0 ?? cv.c3) + (cv.c3 - (cv.c0 ?? cv.c3)) * u;
+        // nas rodas, sobre o piso de verdade do cruzamento (SUPERFÍCIE DO ASFALTO), não na reta entre as duas cotas
+        if (a.has) {
+          const cov = cv.cov || (cv.cov = [cv.to, 0, cv.to.n - 1]), sh = Math.sin(a.yaw), ch = Math.cos(a.yaw), h2 = (a.T.wb || a.L * 0.6) / 2, w2 = a.T.W * 0.4;
+          const yF = topY(cov, X + sh * h2, Z + ch * h2, Y, 1, 0.3), yB = topY(cov, X - sh * h2, Z - ch * h2, Y, 1, 0.3);
+          if (yF !== null && yB !== null) { Y = (yF + yB) / 2; G = (yF - yB) / (2 * h2); }
+          if (!a.T.moto) { const yl = topY(cov, X + ch * w2, Z - sh * w2, Y, 1, 0.3), yr = yl === null ? null : topY(cov, X - ch * w2, Z + sh * w2, Y, 1, 0.3); if (yr !== null) crT = (yl - yr) / (2 * w2); }
+        }
       } else {
         const tx = p.tx * a.dir, tz = p.tz * a.dir;
         // troca de faixa em S: a inclinação lateral (a.ol, metros de lado por metro andado) cresce e diminui aos poucos,
         // como o volante — uns 3 a 4 s de manobra. Só desloca de lado andando para a frente.
         const er = to - a.off, mo = a.T.moto ? 1.6 : 1, mx = Math.min(0.55 * mo, Math.max(0.08, 1.5 / Math.max(1, a.v))), cr = mo * mo * mx / Math.max(2, a.v * 1.2);   // manobrando devagar o volante vai até o fim: sai de trás de um carro parado em ~5 m
+        a.lc = Math.abs(er) > 0.6 && !a.cor ? Math.sign(er) : 0;            // trocando de faixa (+: para a direita): seta
         if (Math.abs(er) < 0.01 && Math.abs(a.ol) < 0.01) { a.off = to; a.ol = 0; }
-        else {
+        else if (ds > 0) {
           const sd = Math.sign(er) * Math.min(mx, Math.sqrt(1.6 * cr * Math.abs(er))), dm = cr * ds;
           a.ol += Math.min(dm, Math.max(-dm, sd - a.ol));
           a.off += a.ol * ds;
           if ((to - a.off) * er < 0) { a.off = to; a.ol = 0; }                           // não passa do meio da faixa
         }
-        X = p.x - tz * a.off * p.sc; Z = p.z + tx * a.off * p.sc;      // a faixa tem a largura que a pista tem ali
+        // e ninguém anda num trilho: um vaivém lento de poucos cm pela distância andada (some perto das pontas do trecho,
+        // onde a curva do nó assume)
+        const wf = a.T.moto || a.drv ? 0 : Math.min(1, a.s / 8, (e.len - a.s) / 8), od = a.od || 0;
+        const wo = wf > 0 ? wf * (0.07 * Math.sin(od * 0.045 + a.sid) + 0.035 * Math.sin(od * 0.13 + a.sid * 2.3)) : 0;
+        X = p.x - tz * (a.off + wo) * p.sc; Z = p.z + tx * (a.off + wo) * p.sc;      // a faixa tem a largura que a pista tem ali
+        const o = a.dir * a.off * p.sc; Y = surfY(e, p, o); rest = o;   // na superfície inclinada da seção, não na cota do eixo
+        crT = a.T.moto ? 0 : -a.dir * surfK(e, p, o);
       }
       // ---- direção: o meio do veículo segue a faixa e o eixo de trás vem a reboque, sem escorregar de lado (tratriz).
       // O veículo vira em torno do eixo traseiro, não do próprio centro: ônibus e caminhão fecham a curva por dentro
@@ -925,7 +1563,17 @@ class Vehicles {
           if (hl > 1e-4) { a.lyaw = Math.atan2(hx, hz); a.bx = a.kx - hx / hl * TRAIL; a.bz = a.kz - hz / hl * TRAIL; }
         }
       }
-      a.x = X; a.z = Z; a.y = Y; a.g += (G - a.g) * Math.min(1, dt * 4);
+      if (rest !== null && laneRest(e, a.dir, a.s, rest, (a.T.wb || a.L * 0.6) / 2)) { Y = REST.y; G = REST.g; }   // nas rodas (APOIO NAS RODAS)
+      // a menos de NODE_R m do nó o piso é o do cruzamento (outras vias se sobrepõem à faixa): o topo, nas rodas
+      if (rest !== null && a.has && (a.s < NODE_R || e.len - a.s < NODE_R)) {
+        const n = (a.s < NODE_R) === (a.dir > 0) ? e.na : e.nb, cov = n.cov || (n.cov = nodeCov(n, NODE_R + 10));
+        const sh = Math.sin(a.yaw), ch = Math.cos(a.yaw), h2 = (a.T.wb || a.L * 0.6) / 2, w2 = a.T.W * 0.4;
+        const yF = topY(cov, X + sh * h2, Z + ch * h2, Y + G * h2, 0.6, 0.05), yB = topY(cov, X - sh * h2, Z - ch * h2, Y - G * h2, 0.6, 0.05);
+        if (yF !== null && yB !== null) { Y = (yF + yB) / 2; G = (yF - yB) / (2 * h2); }
+        if (!a.T.moto) { const yl = topY(cov, X + ch * w2, Z - sh * w2, Y, 0.6, 0.05), yr = yl === null ? null : topY(cov, X - ch * w2, Z + sh * w2, Y, 0.6, 0.05); if (yr !== null) crT = (yl - yr) / (2 * w2); }
+      }
+      const ka = Math.min(1, dt * 10);   // a reta entre os eixos já é contínua: só alisa a troca para a curva do cruzamento
+      a.x = X; a.z = Z; a.y = Y; a.g += (G - a.g) * ka; a.cr = (a.cr || 0) + (crT - (a.cr || 0)) * ka;
 
       // ---- saída de cena (longe da área viva, ou sobrando para a hora) e entrada/saída suaves
       const dfx = a.x - focus.x, dfz = a.z - focus.z;
@@ -943,15 +1591,18 @@ class Vehicles {
   }
 
   // matrizes do quadro, por tipo em sequência (os de perto primeiro em cada tipo: `detail` desenha só eles)
-  render(out, frustum, cam) {
-    const M = out.mat, C = out.col, SH = out.sh, V = out.vel, SV = out.shv, cnt = out.cnt; let o = 0, si = 0; this.nDraw = this.nNear = 0;
+  render(out, frustum, cam, dt = 0, night = 0) {
+    const lit = night > 0.02 ? TP.litBehind * TP.litBehind : 0;   // à noite: até 140 m, também os veículos fora da vista (a luz deles)
+    const M = out.mat, C = out.col, SH = out.sh, V = out.vel, SV = out.shv, SU = out.sus, cnt = out.cnt, rn = this.rn = (this.rn || 0) + 1; let o = 0, si = 0; this.nDraw = this.nNear = 0;
     for (let ti = 0; ti < this.types.length; ti++) {
       const T = this.types[ti], l = T.list, D = this.draw; let nNear = 0, nAll = 0;
       for (let i = 0; i < l.length && o + nAll < MAXV; i++) {
         const a = l[i]; if (!a.has) continue;
         const dx = a.x - cam.x, dy = a.y - cam.y, dz = a.z - cam.z, d2 = dx * dx + dy * dy + dz * dz;
         // folga: a página desenha um quadro depois, com a câmera já um pouco adiante
-        if (!frustum.intersectsSphere(a.x, a.y + 1, a.z, T.L * 0.75 + 1.5 + 0.06 * Math.sqrt(d2))) continue;
+        // à noite, o veículo fora da vista mas perto (atrás da câmera) também vai: o farol dele já ilumina a cena
+        // antes de ele aparecer (VehView.lights), sem acender de repente quando entra no quadro
+        if (d2 >= lit && !frustum.intersectsSphere(a.x, a.y + 1, a.z, T.L * 0.75 + 1.5 + 0.06 * Math.sqrt(d2))) continue;
         if (d2 < LOD_NEAR * LOD_NEAR) { D[nAll++] = D[nNear]; D[nNear++] = a; } else D[nAll++] = a;
       }
       for (let i = 0; i < nAll; i++) {
@@ -962,18 +1613,29 @@ class Vehicles {
         const sy = Math.sin(yw), cy = Math.cos(yw);
         if (T.part) C[k * 3] = C[k * 3 + 1] = C[k * 3 + 2] = 1; else { C[k * 3] = a.col[0]; C[k * 3 + 1] = a.col[1]; C[k * 3 + 2] = a.col[2]; }
         let fx = sy, fy = a.g, fz = cy; const fl = Math.hypot(fx, fy, fz); fx /= fl; fy /= fl; fz /= fl;
-        const hl = Math.hypot(fx, fz) || 1, xx = fz / hl, xz = -fx / hl;
-        const yx = fy * xz, yy = fz * xx - fx * xz, yz = -fy * xx, s = a.sc * (2 - a.sc);
-        M[m] = xx * s; M[m + 1] = 0; M[m + 2] = xz * s; M[m + 3] = 0;
+        // eixo +x (esquerda) com a rolagem do caimento da pista (a.cr, m por m), ortogonal à frente
+        const hl = Math.hypot(fx, fz) || 1; let xx = fz / hl, xy = a.cr || 0, xz = -fx / hl;
+        { const xd = xx * fx + xy * fy + xz * fz; xx -= xd * fx; xy -= xd * fy; xz -= xd * fz; const xl = Math.hypot(xx, xy, xz) || 1; xx /= xl; xy /= xl; xz /= xl; }
+        const yx = fy * xz - fz * xy, yy = fz * xx - fx * xz, yz = fx * xy - fy * xx, s = a.sc * (2 - a.sc);
+        M[m] = xx * s; M[m + 1] = xy * s; M[m + 2] = xz * s; M[m + 3] = 0;
         M[m + 4] = yx * s; M[m + 5] = yy * s; M[m + 6] = yz * s; M[m + 7] = 0;
         M[m + 8] = fx * s; M[m + 9] = fy * s; M[m + 10] = fz * s; M[m + 11] = 0;
         M[m + 12] = px; M[m + 13] = py; M[m + 14] = pz; M[m + 15] = 1;
-        V[k * 3] = fx * a.v; V[k * 3 + 1] = fy * a.v; V[k * 3 + 2] = fz * a.v;   // velocidade: a página adianta a posição entre um quadro e outro
-        if (i >= nNear) continue;
-        SV[si * 3] = fx * a.v; SV[si * 3 + 1] = fy * a.v; SV[si * 3 + 2] = fz * a.v;
+        // giro do rumo (rad/s) desde o quadro anterior, se o veículo foi desenhado nele: a página adianta em ARCO, não em reta
+        let w = 0;
+        { const ly = T.part ? a.wy2 : a.wy1, ln = T.part ? a.wn2 : a.wn1;
+          if (ly != null && ln === rn - 1 && dt > 0) { let dy = yw - ly; dy = Math.atan2(Math.sin(dy), Math.cos(dy)); if (Math.abs(dy) < 0.8) w = Math.max(-3, Math.min(3, dy / dt)); }
+          if (T.part) { a.wy2 = yw; a.wn2 = rn; } else { a.wy1 = yw; a.wn1 = rn; a.wr = w; } }
+        V[k * 4] = fx * a.v; V[k * 4 + 1] = fy * a.v; V[k * 4 + 2] = fz * a.v; V[k * 4 + 3] = w;   // velocidade e giro: a página adianta a posição entre um quadro e outro
+        if (SU) lightsOf(a, rn, dt, SU, k);                                                // setas e freio (perto e longe)
+        if (i >= nNear) { if (SU) SU.fill(0, k * 8, k * 8 + 6); continue; }                 // de longe: carroceria parada
+        if (SU) suspend(T.part ? (a.su2 ||= susNew()) : (a.su ||= susNew()), T, rn, dt, yw, px, py, pz, a.g, SU, k);   // rodas e carroceria (só de perto)
+        // direção livre: as rodas da frente seguem o volante de verdade, mesmo parado (o ângulo do movimento só vale andando)
+        if (SU && a.fr && !T.part) { a.su.st = -a.fr.st; SU[k * 8 + 2] = a.su.st; }
+        SV[si * 4] = fx * a.v; SV[si * 4 + 1] = fy * a.v; SV[si * 4 + 2] = fz * a.v; SV[si * 4 + 3] = w;
         if (si >= MAXV) continue;
         const q = si++ * 16, sw = T.W * 1.75 * s, sl = (T.sl || T.L) * 1.22 * s, so = T.so || 0;
-        SH[q] = xx * sw; SH[q + 1] = 0; SH[q + 2] = xz * sw; SH[q + 3] = 0;
+        SH[q] = xx * sw; SH[q + 1] = xy * sw; SH[q + 2] = xz * sw; SH[q + 3] = 0;
         SH[q + 4] = yx; SH[q + 5] = yy; SH[q + 6] = yz; SH[q + 7] = 0;
         SH[q + 8] = fx * sl; SH[q + 9] = fy * sl; SH[q + 10] = fz * sl; SH[q + 11] = 0;
         SH[q + 12] = px + fx * so; SH[q + 13] = py + fy * so + 0.05; SH[q + 14] = pz + fz * so; SH[q + 15] = 1;
@@ -1014,7 +1676,7 @@ class Trains {
     while (pos > total) { const l = segs[segs.length - 1], nx = this.next(l.e, l.dir); if (!nx) return; segs.push({ e: nx.e, dir: nx.dir }); total += nx.e.len; }
     const p = this.at({ base: 0, segs }, pos), x = p.x, y = p.y, z = p.z, d = n * pitch + clear;
     for (const t of this.list) if (t.has && Math.abs(t.hy - y) < 4 && (Math.hypot(t.hx - x, t.hz - z) < d || Math.hypot(t.tx - x, t.tz - z) < d)) return;
-    this.list.push({ has: true, hx: x, hy: y, hz: z, tx: x, ty: y, tz: z, fx: p.tx, fz: p.tz, segs, total, T, cls: RAILT[s.e.cls] ? s.e.cls : 10, src: s.e, base: 0, pos, v: T.v * TP.trainSpeed, n, pitch, len: n * pitch,
+    this.list.push({ sid: ++SID, has: true, hx: x, hy: y, hz: z, tx: x, ty: y, tz: z, fx: p.tx, fz: p.tz, segs, total, T, cls: RAILT[s.e.cls] ? s.e.cls : 10, src: s.e, base: 0, pos, v: T.v * TP.trainSpeed, n, pitch, len: n * pitch,
       col: hexLin(T.pal[(rnd() * T.pal.length) | 0]), ag: [] });
   }
   // ponto do caminho na distância c (desde o começo do primeiro trecho que o trem pisou)
@@ -1135,6 +1797,7 @@ function paveIndex(edges, cx, cz, rad) {
 function buildFurniture(net, R, kinds, cx, cz, rad) {
   const r2 = rad * rad, far = (x, z) => (x - cx) * (x - cx) + (z - cz) * (z - cz) > r2;
   const CI = new Map(net.ctls.map((c, i) => [c, i])), heads = [];
+  const fpoles = []; // postes de semáforo e de placa [x, y, z, raio, altura]: obstáculos do modo dirigir livre
   const picks = []; // depuração: onde está cada placa / grupo focal e a que braço (via e sentido) ele vale — fica no worker
     const side = R.side, K = kinds, kSig = K.has('sig'), kSign = K.has('signs'), kMark = K.has('marks');
     const poles = new GB(), marks = new GB(), signs = new GB(true), lamps = new GB(true), halo = new GB(true);
@@ -1222,7 +1885,7 @@ function buildFurniture(net, R, kinds, cx, cz, rad) {
           const hx = A.x - A.Rv[0] * reach, hz = A.z - A.Rv[2] * reach;
           if (!seat(A)) continue;
           const ux = A.x - hx, uz = A.z - hz, ul = Math.hypot(ux, uz) || 1, U = [ux / ul, 0, uz / ul];
-          poles.box(A.x, A.y + H / 2, A.z, 0.09, H / 2, 0.09, POLE);
+          poles.box(A.x, A.y + H / 2, A.z, 0.09, H / 2, 0.09, POLE); fpoles.push(A.x, A.y, A.z, 0.13, H);
           poles.box((A.x + hx) / 2, A.y + H - 0.1, (A.z + hz) / 2, ul / 2 + 0.05, 0.06, 0.06, POLE, U, [0, 1, 0], [U[2], 0, -U[0]]);
           head(n.ctl, en.ph, [hx, A.y + H - 0.75, hz], A);
           head(n.ctl, en.ph, [A.x - A.Rv[0] * 0.28, A.y + 3.1, A.z - A.Rv[2] * 0.28], A);
@@ -1230,7 +1893,7 @@ function buildFurniture(net, R, kinds, cx, cz, rad) {
         } else if (en.stop && n.ve >= 3 && kSign) {
           const A = approach(en, Math.max(en.sl + 0.8, (en.cd || 0) + 0.6), lat);   // o poste fica na calçada reta, depois do arco da esquina
           if (!seat(A)) continue;
-          poles.box(A.x, A.y + 1.3, A.z, 0.035, 1.3, 0.035, STEEL);
+          poles.box(A.x, A.y + 1.3, A.z, 0.035, 1.3, 0.035, STEEL); fpoles.push(A.x, A.y, A.z, 0.08, 2.9);
           plate([A.x, A.y + 2.45, A.z], A, en.stop === 1 ? 0 : 1, en.stop === 1 ? 2 : 3, en.stop === 1 ? 0.38 : 0.45);
           picks.push({ x: A.x, y: A.y + 2.45, z: A.z, r: 0.75, t: en.stop === 1 ? 'stop' : 'yield', en });
           nStop++;
@@ -1246,7 +1909,7 @@ function buildFurniture(net, R, kinds, cx, cz, rad) {
         if (!en.arr) continue;
         const A = approach(en, e.len * 0.62, e.w / 2 + 0.9);
         if (!seat(A)) continue;
-        poles.box(A.x, A.y + 1.45, A.z, 0.035, 1.45, 0.035, STEEL);
+        poles.box(A.x, A.y + 1.45, A.z, 0.035, 1.45, 0.035, STEEL); fpoles.push(A.x, A.y, A.z, 0.08, 3.1);
         plate([A.x, A.y + 2.7, A.z], A, 5 + ci, 4, 0.36);
         picks.push({ x: A.x, y: A.y + 2.7, z: A.z, r: 0.7, t: 'speed', en });
         nSpd++;
@@ -1348,7 +2011,7 @@ function buildFurniture(net, R, kinds, cx, cz, rad) {
       }
     }
   const geo = { poles: poles.arrays(), marks: marks.arrays(), signs: signs.arrays(), lamps: lamps.arrays(), halo: halo.arrays(), dbg: dbg.arrays(), dlive: dlive.arrays() };
-  return { geo, picks, heads: new Int32Array(heads), dheads: new Int32Array(dheads), nCtl: net.ctls.length, count: { nSig, nStop, nSpd, nZeb } };
+  return { geo, picks, fpoles: fpoles.length ? new Float32Array(fpoles) : null, heads: new Int32Array(heads), dheads: new Int32Array(dheads), nCtl: net.ctls.length, count: { nSig, nStop, nSpd, nZeb } };
 }
 
 // ------------------------------------------------------------------------------------------------ conjunto
@@ -1357,12 +2020,12 @@ const FURN_KINDS = ['sig', 'signs', 'marks', 'dbg'];
 const FURN_R = 1000, FURN_STEP = 300; // sinalização: raio em volta da câmera, e quanto ela anda até refazer
 
 export class Sim {
-  constructor() { this.kinds = new Set(); this.region = null; this.net = null; this.t = 0; this.veh = null; this.trains = null; this.cam = null; this.furnC = null; this.frustum = new Frust(); this.furnKey = ''; this.furnVer = 0; this.sel = null; this.selSign = null; this.picks = []; }
+  constructor() { this.kinds = new Set(); this.region = null; this.net = null; this.t = 0; this.veh = null; this.trains = null; this.cam = null; this.furnC = null; this.frustum = new Frust(); this.furnKey = ''; this.furnVer = 0; this.sel = null; this.selSign = null; this.picks = []; this.obs = new Map(); }
   has(part) { for (const k of this.kinds) if (PART[k] === part) return true; return false; }
 
   /** cenário novo: outra cidade, outras regras */
   origin(lat, lng) {
-    this.region = regionOf(lat, lng); this.net = new Net((c) => tuneCtl(c, TP)); this.net.P = TP; this.furnC = null; this.sel = this.selSign = null; this.picks = []; this.tripReq = null;
+    this.region = regionOf(lat, lng); this.net = new Net((c) => tuneCtl(c, TP)); this.net.P = TP; this.obs.clear(); this.furnC = null; this.sel = this.selSign = null; this.picks = []; this.tripReq = null;
     this.veh?.dispose(); this.trains?.dispose(); this.veh = this.trains = null; this.furnKey = '';
     this.parts();
   }
@@ -1375,13 +2038,22 @@ export class Sim {
   setKinds(list) { this.kinds = new Set(list); this.parts(); this.veh?.purge(); }
 
   /** blocos com rede que entraram (ou foram refeitos) e que saíram; true se o grafo mudou */
+  /** obstáculos dos blocos (só o modo dirigir livre usa): list [{ key, box, walls, lights, trees, trunks, shrubs, garden, parked }]; remove: chaves */
+  setObs(list, remove) {
+    for (const k of remove || []) this.obs.delete(k);
+    for (const c of list || []) {
+      const poles = obsPoles(c.lights, c.trees, c.trunks, c.shrubs, c.garden), walls = obsWalls(c.walls, c.parked);
+      if (!walls && !poles) { this.obs.delete(c.key); continue; }
+      this.obs.set(c.key, { x0: c.box.x0, z0: c.box.z0, walls, poles, cells: obsIndex(walls, poles) });
+    }
+  }
   setChunks(add, remove) {
     const N = this.net; if (!N) return false;
     // a página já filtrou pelo zoom e pela distância; o vetor cru de cada bloco é lido uma vez e largado (não fica cópia aqui)
     let changed = false;
     const drop = (k) => { const r = N.chunks.get(k); if (!r) return; for (const e of r.edges) e.dead = true; for (const e of r.rails) e.dead = true; N.chunks.delete(k); changed = true; };
     for (const k of remove) drop(k);
-    for (const c of add) { drop(c.key); if (c.net && c.net.length) { const rails = [], stops = []; N.chunks.set(c.key, { net: null, edges: N.parse(c, rails, stops), rails, stops }); changed = true; } }
+    for (const c of add) { drop(c.key); if (c.net && c.net.length) { const rails = [], stops = [], tans = []; N.chunks.set(c.key, { net: null, edges: N.parse(c, rails, stops, tans), rails, stops, tans }); changed = true; } }   // tans: fim dos arcos de meio-fio das esquinas (en.cd: postes e faixas depois do arco)
     if (changed) { N.relink(this.region.side); this.veh?.onRelink(); this.furnKey = ''; }
     return changed;
   }
@@ -1433,7 +2105,9 @@ export class Sim {
     if (key === this.furnKey) return null;
     this.furnKey = key; this.furnVer++;
     const f = on ? buildFurniture(this.net, this.region, this.kinds, this.furnC.x, this.furnC.z, FURN_R) : { geo: null, heads: new Int32Array(0), dheads: new Int32Array(0), nCtl: 0, count: null };
-    this.picks = f.picks || []; delete f.picks; // as placas clicáveis ficam aqui (têm a rede dentro: não vão para a página)
+    this.picks = f.picks || []; delete f.picks;
+    const fp = f.fpoles; delete f.fpoles;   // postes da sinalização: obstáculos do modo dirigir livre (coordenadas do mundo)
+    if (fp) this.obs.set('#furn', { x0: 0, z0: 0, walls: null, poles: fp, cells: obsIndex(null, fp) }); else this.obs.delete('#furn'); // as placas clicáveis ficam aqui (têm a rede dentro: não vão para a página)
     f.ver = this.furnVer; return f;
   }
 
@@ -1451,10 +2125,47 @@ export class Sim {
       this.veh?.update(st, h, fr, cam, focus, night);
       this.trains?.update(st, fr, i === steps - 1 ? out : null);
     }
-    this.veh?.render(out, fr, cam);
+    this.veh?.render(out, fr, cam, sdt, night);
+  }
+  /** SOM (life/sound.js): os veículos e trens mais perto da câmera e quantos há em volta.
+   *  v: [sid, tipo (índice de VTYPES), x, y, z, yaw, v, g, marcas (1 parado no ponto de ônibus, 2 dirigido, 4 no sinal), espera] por veículo
+   *  t: [sid, classe (índice de RAIL_KEYS), x, y, z (ponto da composição mais perto da câmera), v, fx, fz, comprimento, distância da frente ao ponto]
+   *  d: veículos a menos de 400 m (ruído de fundo da cidade) */
+  sound(cam) {
+    const V = new Float32Array(SND_V * 10), T = new Float32Array(SND_T * 10), bd = new Float32Array(SND_V).fill(Infinity), bv = new Array(SND_V).fill(null);
+    let nv = 0, nt = 0, dens = 0;
+    if (this.veh) for (const a of this.veh.list) {
+      if (!a.has || !a.alive) continue;
+      const dx = a.x - cam.x, dy = a.y - cam.y, dz = a.z - cam.z, h2 = dx * dx + dz * dz;
+      if (h2 < 160000) dens++;
+      const d2 = h2 + dy * dy; if (d2 > SND_R * SND_R || d2 >= bd[SND_V - 1]) continue;
+      let j = SND_V - 1; while (j > 0 && bd[j - 1] > d2) { bd[j] = bd[j - 1]; bv[j] = bv[j - 1]; j--; }
+      bd[j] = d2; bv[j] = a;
+    }
+    for (; nv < SND_V && bv[nv]; nv++) {
+      const a = bv[nv], o = nv * 10;
+      V[o] = a.sid; V[o + 1] = VIDX[a.T.id]; V[o + 2] = a.x; V[o + 3] = a.y; V[o + 4] = a.z; V[o + 5] = a.yaw; V[o + 6] = a.v; V[o + 7] = a.g || 0;
+      V[o + 8] = (a.dwell > 0 ? 1 : 0) | (a.drv ? 2 : 0) | (a.sig ? 4 : 0); V[o + 9] = a.wt || 0;
+    }
+    if (this.trains) {
+      const c = [];
+      for (const t of this.trains.list) {
+        if (!t.has) continue;
+        const ax = t.hx - t.tx, ay = t.hy - t.ty, az = t.hz - t.tz, l2 = ax * ax + ay * ay + az * az;
+        const u = l2 > 1e-6 ? Math.min(1, Math.max(0, ((cam.x - t.tx) * ax + (cam.y - t.ty) * ay + (cam.z - t.tz) * az) / l2)) : 1;
+        const x = t.tx + ax * u, y = t.ty + ay * u + 1.5, z = t.tz + az * u, d2 = (x - cam.x) ** 2 + (y - cam.y) ** 2 + (z - cam.z) ** 2;
+        if (d2 < 900 * 900) c.push({ t, x, y, z, d2, back: (1 - u) * Math.sqrt(l2) });
+      }
+      c.sort((p, q) => p.d2 - q.d2);
+      for (; nt < SND_T && nt < c.length; nt++) {
+        const { t, x, y, z, back } = c[nt], o = nt * 10;
+        T[o] = t.sid; T[o + 1] = RAIL_KEYS.indexOf(t.cls); T[o + 2] = x; T[o + 3] = y; T[o + 4] = z; T[o + 5] = t.v; T[o + 6] = t.fx; T[o + 7] = t.fz; T[o + 8] = t.len; T[o + 9] = back;
+      }
+    }
+    return { v: V, nv, t: T, nt, dens };
   }
   /** depuração: escolhe o veículo que o raio do clique (origem o, direção d) acerta primeiro; sem raio ou sem acerto, nenhum */
-  pick(o, d) {
+  pick(o, d, m) {
     let best = null, bt = Infinity;
     if (this.veh && o) for (const a of this.veh.list) {
       if (!a.has) continue;
@@ -1469,7 +2180,48 @@ export class Sim {
       if (t <= 0 || t >= bt) continue;
       if (Math.hypot(px - d[0] * t, py - d[1] * t, pz - d[2] * t) < s.r + t * 0.004) { bt = t; sign = s; best = null; }
     }
+    if (m && m.soft && m.park && m.park.t < bt && this.veh) {                       // o mais perto no raio é um carro estacionado: sai da vaga
+      const v = this.veh, a = v.unpark(m.park);
+      if (a) { if (v.drv) v.driveEnd(); this.sel = v.sel = a; this.selSign = null; this.pk = { id: m.id, hit: true, park: true }; return; }
+    }
+    if (m && m.soft && !best) { this.pk = { id: m.id, hit: false }; return; }   // clique de «dirigir»: sem veículo ali, nada muda
+    if (this.veh && this.veh.drv && this.veh.drv !== best) this.veh.driveEnd();
     this.sel = best; this.selSign = sign; if (this.veh) this.veh.sel = best;
+    if (m && m.soft) { this.selSign = null; this.pk = { id: m.id, hit: true }; }
+  }
+  /** MODO DIRIGIR (ver Vehicles.driveStart): { on } entra/sai com o veículo escolhido; { thr } acelerador (1), solto (0),
+   *  freio (-1); { turn: -1 | 1 } tecla da seta; { lane: -1 | 1 } tecla de faixa */
+  drive(m) {
+    const v = this.veh, a = this.sel; if (!v) return;
+    if (m.on === false || !a || !a.alive) { v.driveEnd(); return; }
+    if (m.on) v.driveStart(a);
+    const d = a.drv; if (!d) return;
+    if (m.thr != null) d.thr = m.thr;
+    if (m.turn) v.driveTurn(a, m.turn);
+    if (m.lane) v.driveLane(a, m.lane);
+    if (m.blink) { d.gb = d.gb === m.blink ? 0 : m.blink; d.gba = 0; }   // seta do modo livre: a mesma tecla desliga, a outra troca
+    if (m.steer != null) d.steer = m.steer;
+    if (m.hb != null) d.hb = m.hb;
+    if (m.gy !== undefined) d.gy = m.gy;
+  }
+  // o que o painel e o minimapa mostram do veículo dirigido
+  driveInfo(a, d) {
+    const e = a.edge, R = this.region, r = a.route, ag = { k: 0 };
+    const stub = (en, len, out) => { const f = en.edge, n = Math.max(2, Math.ceil(Math.min(len, f.len) / 6)); ag.k = en.end === 0 ? 0 : f.n - 2;
+      for (let i = 0; i <= n; i++) { const s = (Math.min(len, f.len) * i) / n, p = sample(f, en.end === 0 ? s : f.len - s, ag); out.push(p.x, p.z); } return out; };
+    let int = null, alts = null, dist = -1, i = d.turn ? r.findIndex((h) => h.int) : -1, nx = r[0];
+    if (i >= 0) {
+      const h = r[i], g = i ? r[i - 1] : a, f = g.edge, s0 = i ? Math.max(0, f.len - 30) : Math.min(f.len, Math.max(a.s, f.len - 30)), n = Math.max(1, Math.ceil((f.len - s0) / 6));
+      int = []; ag.k = g.dir > 0 ? 0 : f.n - 2;
+      for (let j = 0; j <= n; j++) { const s = s0 + ((f.len - s0) * j) / n, p = sample(f, g.dir > 0 ? s : f.len - s, ag); int.push(p.x, p.z); }
+      stub(h.en, 45, int);
+      alts = []; if (d.opts) for (const en of d.opts) if (en !== h.en) alts.push(stub(en, 30, []));
+      dist = e.len - a.s; for (let j = 0; j < i; j++) dist += r[j].edge.len;
+    }
+    // pisca: a seta pedida — ou, sem ela, a conversão que o caminho já vai fazer logo adiante (esquina sem saída em frente)
+    const blink = a.fr ? d.gb || 0 : d.turn || (nx && nx.sd && e.len - a.s < 70 ? nx.sd : 0);
+    return { thr: d.thr, free: !!a.fr, rev: !!d.rev || !!(a.fr && a.fr.v < -0.3), rkmh: (a.fr ? Math.abs(a.fr.v) : d.rv || 0) * 3.6, turn: d.turn, opt: d.n ? d.opt % d.n : 0, n: d.n, dist, blink, lane: a.lane, want: d.lane, nd: e.nd, ow: !!e.ow, left: R.side < 0,
+      ovt: a.ov ? (d.ovt ? (d.back ? 2 : 1) : 3) : 0, deny: this.t - d.deny < 1.2, limit: R.limits[e.cls], mph: !!R.mph, auto: d.auto, sig: !!a.sig, int, alts };
   }
   /** placa escolhida: o trecho (via e sentido) a que ela vale, como faixa da largura das pistas daquele sentido */
   signPath() {
@@ -1495,13 +2247,12 @@ export class Sim {
       const n = Math.max(1, Math.ceil((s1 - s0) / 4)); ag.k = dir > 0 ? 0 : e.n - 2;
       for (let i = 0; i <= n; i++) { const s = s0 + ((s1 - s0) * i) / n, p = sample(e, dir > 0 ? s : e.len - s, ag); pts.push(p.x - p.tz * dir * off * p.sc, p.y, p.z + p.tx * dir * off * p.sc); }
     };
-    for (const h of a.prev) seg(h.edge, h.dir, h.off ?? 0, 0, Infinity);
-    seg(a.edge, a.dir, a.off, 0, a.s);
+    if (!a.fr) { for (const h of a.prev) seg(h.edge, h.dir, h.off ?? 0, 0, Infinity); seg(a.edge, a.dir, a.off, 0, a.s); }   // modo livre: fora da rede, sem caminho
     pts.push(a.x, a.y, a.z); const nPast = pts.length / 3; pts.push(a.x, a.y, a.z);
-    seg(a.edge, a.dir, a.off, a.s, Infinity);
+    if (!a.fr) seg(a.edge, a.dir, a.off, a.s, Infinity);
     for (const h of a.route) seg(h.edge, h.dir, laneOffset(h.edge, h.lane, false, a.mo, side), 0, Infinity);
-    return { pts: new Float32Array(pts), nPast, info: { kind: KIND[a.T.id], kmh: a.v * 3.6, blk: a.blk | 0, wt: a.wt || 0, ahead: a.route.length, end: !!a.rEnd, pose: [a.x, a.y, a.z, a.yaw, a.g || 0, a.v, a.L],
-      trip: a.trip ? { rem: a.trip.tot - a.trip.s, tot: a.trip.tot, s: a.trip.s, off: a.trip.off, done: a.trip.done } : null } };
+    return { pts: new Float32Array(pts), nPast, info: { kind: KIND[a.T.id], kmh: a.v * 3.6, blk: a.blk | 0, wt: a.wt || 0, ahead: a.route.length, end: !!a.rEnd, pose: [a.x, a.y, a.z, a.yaw, a.g || 0, a.v, a.L, a.wr || 0],
+      trip: a.trip ? { rem: a.trip.tot - a.trip.s, tot: a.trip.tot, s: a.trip.s, off: a.trip.off, done: a.trip.done } : null, drive: a.drv ? this.driveInfo(a, a.drv) : null } };
   }
   // estado de cada semáforo (vermelho/amarelo/verde dos dois tempos) para acender as luzes
   sigCodes() {

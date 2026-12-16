@@ -15,6 +15,9 @@
 import * as THREE from 'three';
 import { fetchRoute } from './trip.js';
 import { tag } from '../debug/inspect.js';
+import { parkedPick, parkedBoxes, parkedObsKey, parkedTake } from './parked.js';
+import { soundEnable, soundDisable, soundFrame, soundVolume } from './sound.js';
+import { atmo, VL_MAX, SLP } from '../layers/atmosphere.js';
 import { MAXV, MAXC, TP_DEFS, tpDefaults, regionOf, VTYPES, RAILT, RAIL_KEYS, LAMP, GB as GB0 } from './common.js';
 
 const TP_STORE = 'mapsgame.traffic.v1';
@@ -23,6 +26,13 @@ try {
   const sv = JSON.parse(globalThis.localStorage?.getItem(TP_STORE) || '{}');
   for (const d of TP_DEFS) if (typeof sv[d.id] === typeof d.def) TP[d.id] = d.type === 'bool' ? sv[d.id] : Math.min(d.max, Math.max(d.min, sv[d.id]));
 } catch { /* sem armazenamento */ }
+// luzes (grupo "Luzes dos veículos"): o que não passa por VehView.lights vai direto para os uniforms
+const GLOW_MATS = new Set();
+function applyLights() {
+  atmo.uPaint.value = TP.paint; SLP.I = TP.slI; SLP.near = TP.slNear;
+  for (const m of GLOW_MATS) { m.uniforms.uHK.value = TP.haloK; m.uniforms.uHF.value = TP.haloFar; m.uniforms.uHV.value = TP.vlVar; m.uniforms.uHT.value = TP.vlTone; }
+}
+applyLights();
 
 // ------------------------------------------------------------------------------------------------ malhas
 // vetores crus (de GB, aqui ou do worker) → geometria do three
@@ -32,67 +42,239 @@ function toGeo(a) {
   if (a.u) g.setAttribute('uv', new THREE.BufferAttribute(a.u, 2));
   return g;
 }
-class GB extends GB0 { build() { return toGeo(this.arrays()); } }
+// RODA: pneu (banda e flancos), aro rebaixado com 5 raios e calota — os raios mostram o giro. `cx` = meio da roda
+// no eixo x; a face de fora é a que aponta para longe do veículo (na moto, as duas).
+const TAU = Math.PI * 2, RIM = [0.42, 0.43, 0.45], RIM_H = [0.6, 0.6, 0.58], WELL = [0.03, 0.03, 0.035];
+function rimWheel(g, cx, cy, cz, r, hw, col) {
+  const N = 12, wall = [col[0] + 0.03, col[1] + 0.03, col[2] + 0.035], rim = r >= 0.45 ? RIM_H : RIM, rr = r * 0.64, at = (x, a, q) => [x, cy + Math.cos(a) * q, cz + Math.sin(a) * q];
+  for (let i = 0; i < N; i++) {
+    const a0 = (i / N) * TAU, a1 = ((i + 1) / N) * TAU, am = (a0 + a1) / 2, o = [0, Math.cos(am), Math.sin(am)];
+    g.quad(at(cx - hw, a0, r), at(cx + hw, a0, r), at(cx + hw, a1, r), at(cx - hw, a1, r), o, col);                     // banda
+    for (const s of cx ? [Math.sign(cx)] : [-1, 1]) {
+      const xo = cx + s * hw, xr = cx + s * (hw - 0.04);
+      g.quad(at(xo, a0, r), at(xo, a1, r), at(xo, a1, rr), at(xo, a0, rr), [s, 0, 0], wall);                         // flanco
+      g.quad(at(xo, a0, rr), at(xo, a1, rr), at(xr, a1, rr), at(xr, a0, rr), [0, -o[1], -o[2]], rim);                 // borda do aro
+      g.quad(at(xr, a0, rr), at(xr, a1, rr), at(xr, a1, 0), at(xr, a0, 0), [s, 0, 0], WELL);                          // fundo do aro
+    }
+    if (cx) { const xi = cx - Math.sign(cx) * hw; g.quad(at(xi, a0, r), at(xi, a1, r), at(xi, a1, 0), at(xi, a0, 0), [-Math.sign(cx), 0, 0], wall); }   // lado de dentro
+  }
+  for (const s of cx ? [Math.sign(cx)] : [-1, 1]) {
+    const xs = cx + s * (hw - 0.03), w0 = r * 0.1, w1 = r * 0.07;
+    for (let k = 0; k < 5; k++) {                                                                                       // raios
+      const a = (k / 5) * TAU, u = [0, Math.cos(a), Math.sin(a)], n = [0, -u[2], u[1]];
+      const P = (q, w, sd) => [xs, cy + u[1] * q + n[1] * w * sd, cz + u[2] * q + n[2] * w * sd];
+      g.quad(P(r * 0.12, w0, -1), P(r * 0.12, w0, 1), P(rr, w1, 1), P(rr, w1, -1), [s, 0, 0], rim);
+    }
+    const c = r * 0.15, xc = xs + s * 0.005;                                                                             // calota
+    g.quad([xc, cy - c, cz - c], [xc, cy + c, cz - c], [xc, cy + c, cz + c], [xc, cy - c, cz + c], [s, 0, 0], rim);
+  }
+}
+// Com WSINK ligado (veículos da simulação) as rodas de pneu vão para a malha de rodas, que gira e esterça; sem ele
+// (estacionados) ficam paradas junto dos detalhes.
+let WSINK = null;
+class GB extends GB0 {
+  build() { return toGeo(this.arrays()); }
+  wheel(cx, cy, cz, r, hw, col) { if (col !== TIRE) super.wheel(cx, cy, cz, r, hw, col); else if (WSINK) WSINK.wheel(cx, cy, cz, r, hw, col); else rimWheel(this, cx, cy, cz, r, hw, col); }
+}
+// malha das rodas: cada vértice sabe o meio da sua roda (aHub.xyz) e se ela esterça (aHub.w = 1: o eixo da frente)
+class WheelGB extends GB0 {
+  constructor() { super(); this.h = []; }
+  wheel(cx, cy, cz, r, hw, col) { const n0 = this.p.length / 3; rimWheel(this, cx, cy, cz, r, hw, col); for (let i = n0; i < this.p.length / 3; i++) this.h.push(cx, cy, cz, 0); }
+  build(dz, steer) {
+    const a = this.arrays(), H = new Float32Array(this.h); if (!a) return null;
+    let zf = -Infinity; for (let i = 2; i < H.length; i += 4) zf = Math.max(zf, H[i]);
+    for (let i = 0; i < H.length; i += 4) { H[i + 3] = steer && H[i + 2] > zf - 0.3 ? 1 : 0; H[i + 2] += dz; }
+    for (let i = 2; i < a.p.length; i += 3) a.p[i] += dz;
+    const g = toGeo(a); g.setAttribute('aHub', new THREE.BufferAttribute(H, 4)); return g;
+  }
+}
+// geometria de um tipo com as rodas à parte: [pintura, detalhes, (chassi)] e .wheels
+function split(fn, dz = 0, steer = true) {
+  WSINK = new WheelGB(); LSINK = new LightGB();
+  try { const out = fn(); out.wheels = WSINK.build(dz, steer); out.glow = LSINK.build(dz); return out; } finally { WSINK = null; LSINK = null; }
+}
 
 const WHITE = [1, 1, 1], TRIM = [0.3, 0.3, 0.31], GLASS = [0.05, 0.065, 0.085], TIRE = [0.02, 0.02, 0.022], DARK = [0.035, 0.035, 0.04];
 const LAMP_F = [0.92, 0.9, 0.78], LAMP_R = [0.55, 0.03, 0.02], CARGO = [0.72, 0.72, 0.7];
 
-// faróis, lanternas e o facho no asfalto (malha aditiva, só à noite)
-// `part`: 1 = só a frente (faróis e facho), 2 = só as lanternas de trás — as duas peças da carreta
-function glowGeo(L, W, one = false, part = 0) {
-  const g = new GB(), z = L / 2 + 0.03, y = 0.68;
-  const HL = [3.2, 2.9, 2.2], TL = [1.6, 0.06, 0.03], P0 = [0.6, 0.55, 0.4], P1 = [0, 0, 0];
-  for (const sx of one ? [0] : [-1, 1]) {
-    const x = sx * (W / 2 - 0.32);
-    if (part !== 2) g.quad([x - 0.17, y - 0.1, z], [x + 0.17, y - 0.1, z], [x + 0.17, y + 0.1, z], [x - 0.17, y + 0.1, z], [0, 0, 1], HL);
-    if (part !== 1) g.quad([x - 0.15, y - 0.07, -z], [x + 0.15, y - 0.07, -z], [x + 0.15, y + 0.11, -z], [x - 0.15, y + 0.11, -z], [0, 0, -1], TL);
+// LUZES: cada lâmpada é uma caixa nos detalhes (a lente) e, com LSINK ligado (veículos da simulação), um quadrado na
+// malha aditiva das luzes logo à frente da lente, com o tipo dela (aK): 0 farol, 1 lanterna (e freio), 2 brake-light
+// alto (só freio), 3 seta do lado +x (esquerda do veículo), 4 seta do lado −x, 5 e 6 a seta lateral (repetidor no
+// para-lama, mais fraca) do lado +x e −x. O shader acende cada uma pelo estado
+// do veículo (aL: seta e freio, do worker) e pela noite. O facho no chão é luz de verdade (atmosphere.js, VehView.lights).
+const AMBER = [0.78, 0.42, 0.04], LENS = [LAMP_F, LAMP_R, LAMP_R, AMBER];
+const LGLOW = [[3.2, 2.9, 2.2], [1.6, 0.06, 0.03], [1.6, 0.06, 0.03], [2.4, 1.05, 0.05], [2.4, 1.05, 0.05], [0.9, 0.4, 0.02], [0.9, 0.4, 0.02]];
+let LSINK = null;
+// lente centrada em (x, y, z), meias-medidas hx·hy·hz, virada para sz (+1 frente, −1 trás)
+function lamp(d, k, x, y, z, hx, hy, hz, sz) {
+  d.box(x, y, z, hx, hy, hz, LENS[k]);
+  if (LSINK) LSINK.lamp(k === 3 && x < 0 ? 4 : k, x, y, z + sz * (hz + 0.004), hx, hy, sz);
+}
+// seta lateral (repetidor): lente estreita no para-lama do lado sx (x = sx · hw, a lateral), centrada em (y, z),
+// virada para fora; brilho mais fraco que as setas da frente e de trás e sem facho no chão
+function sideLamp(d, sx, hw, y, z) {
+  d.box(sx * (hw + 0.006), y, z, 0.006, 0.022, 0.065, AMBER);
+  if (LSINK) LSINK.side(sx > 0 ? 5 : 6, sx * (hw + 0.014), y, z, 0.065, 0.022, sx);
+}
+// HALO de cada lâmpada (farol, lanterna, freio, setas): um quadrado virado para a câmera (montado no shader a partir do
+// meio da lente: aHalo = canto e raio), brilho redondo que se espalha em volta da lente acesa e fica mais forte de
+// frente para ela — a lâmpada parece acesa, não só a luz que ela joga no chão. Acende e apaga junto com a lente (aK).
+const HALO_K = 0.55;
+class LightGB extends GB0 {
+  constructor() { super(); this.k = []; this.hl = []; }
+  mark(k) { while (this.k.length < this.p.length / 3) this.k.push(k); while (this.hl.length < this.p.length) this.hl.push(0); }
+  lamp(k, x, y, z, hx, hy, sz) {
+    this.quad([x - hx, y - hy, z], [x + hx, y - hy, z], [x + hx, y + hy, z], [x - hx, y + hy, z], [0, 0, sz], LGLOW[k]); this.mark(k);
+    // só o farol tem o halo grande; lanterna, freio e setas (frente, trás e lateral): pequeno e fraco — quase só a lente acesa
+    if (k === 0) this.halo(k, x, y, z + sz * 0.01, Math.max(hx, hy, 0.08) * 2.5, [0, 0, sz], HALO_K);
+    else this.halo(k, x, y, z + sz * 0.01, Math.max(hx, hy, 0.06) * 1.5, [0, 0, sz], HALO_K * 0.25);
   }
-  const w0 = one ? 0.5 : W / 2, w1 = w0 + 1.5;
-  if (part !== 2) g.quad([-w0, 0.1, z + 0.4], [w0, 0.1, z + 0.4], [w1, 0.1, z + 15], [-w1, 0.1, z + 15], [0, 1, 0], [P0, P0, P1, P1]);
-  return g.build();
+  side(k, x, y, z, hz, hy, sx) {
+    this.quad([x, y - hy, z - hz], [x, y - hy, z + hz], [x, y + hy, z + hz], [x, y + hy, z - hz], [sx, 0, 0], LGLOW[k]); this.mark(k);
+    this.halo(k, x + sx * 0.01, y, z, Math.max(hz, hy, 0.06) * 1.5, [sx, 0, 0], HALO_K * 0.25);
+  }
+  halo(k, x, y, z, r, nn, hk) {
+    const C = [[-1, -1], [1, -1], [1, 1], [-1, -1], [1, 1], [-1, 1]];   // o shader desenha dos dois lados
+    for (const [cx, cy] of C) {
+      this.p.push(x, y, z); this.n.push(nn[0], nn[1], nn[2]); this.c.push(LGLOW[k][0] * hk, LGLOW[k][1] * hk, LGLOW[k][2] * hk);
+      if (this.u) this.u.push(0, 0);
+      this.hl.push(cx, cy, r);
+    }
+    this.mark(k);
+  }
+  build(dz) {
+    const a = this.arrays(); if (!a) return null;
+    for (let i = 2; i < a.p.length; i += 3) a.p[i] += dz;
+    this.mark(0);
+    const g = toGeo(a); g.setAttribute('aK', new THREE.BufferAttribute(new Float32Array(this.k), 1)); g.setAttribute('aHalo', new THREE.BufferAttribute(new Float32Array(this.hl), 3)); return g;
+  }
+}
+
+// LATARIA COM CAIXA DE RODA: o bloco de baixo da carroceria (largura 2·hw, de y0 a y1, de z0 a z1) com um arco
+// recortado em cima de cada eixo (`axles`: z do meio da roda), folga de 5 cm sobre o pneu — sobra curso para a
+// suspensão. Dentro do arco: o teto da caixa e a parede do fundo (a `dep` m da lateral), escuros; o resto, na cor.
+function archBody(p, hw, y0, y1, z0, z1, wr, axles, dep, col) {
+  const ra = wr + 0.05, xi = hw - dep, NA = 10;
+  const side = (za, ya, zb, yb) => { for (const s of [-1, 1]) p.quad([s * hw, ya, za], [s * hw, yb, zb], [s * hw, y1, zb], [s * hw, y1, za], [s, 0, 0], col); };
+  const under = (za, zb, x, c) => p.quad([-x, y0, za], [x, y0, za], [x, y0, zb], [-x, y0, zb], [0, -1, 0], c);
+  let cur = z0;
+  for (const zc of [...axles].sort((a, b) => a - b)) {
+    const a = zc - ra, b = zc + ra;
+    if (a > cur) { side(cur, y0, a, y0); under(cur, a, hw, col); }
+    const P = []; for (let i = 0; i <= NA; i++) { const t = Math.PI * (1 - i / NA); P.push([zc + ra * Math.cos(t), wr + ra * Math.sin(t)]); }
+    for (let i = 0; i < NA; i++) {
+      const [za, ya] = P[i], [zb, yb] = P[i + 1], ym = (ya + yb) / 2, zm = (za + zb) / 2;
+      side(za, ya, zb, yb);
+      for (const s of [-1, 1]) {
+        p.quad([s * hw, ya, za], [s * hw, yb, zb], [s * xi, yb, zb], [s * xi, ya, za], [0, wr - ym, zc - zm], WELL);    // teto da caixa
+        p.quad([s * xi, y0, za], [s * xi, y0, zb], [s * xi, yb, zb], [s * xi, ya, za], [s, 0, 0], WELL);                // parede do fundo
+      }
+    }
+    if (wr > y0) for (const s of [-1, 1]) {                                                                            // batentes, do arco até embaixo
+      p.quad([s * hw, y0, a], [s * xi, y0, a], [s * xi, wr, a], [s * hw, wr, a], [0, 0, 1], WELL);
+      p.quad([s * hw, y0, b], [s * xi, y0, b], [s * xi, wr, b], [s * hw, wr, b], [0, 0, -1], WELL);
+    }
+    under(a, b, xi, WELL);
+    cur = b;
+  }
+  if (z1 > cur) { side(cur, y0, z1, y0); under(cur, z1, hw, col); }
+  p.quad([-hw, y1, z0], [hw, y1, z0], [hw, y1, z1], [-hw, y1, z1], [0, 1, 0], col);
+  for (const [z, o] of [[z0, -1], [z1, 1]]) p.quad([-hw, y0, z], [hw, y0, z], [hw, y1, z], [-hw, y1, z], [0, 0, o], col);
+}
+
+// COLUNAS DOS 4 CANTOS da cabine de vidro (a mesma pirâmide cortada de GB.frustum): uma barra na cor da lataria em
+// cada aresta inclinada — colunas A (para-brisa) e C/traseiras —, do pé na cintura ao teto. Como a coluna do meio,
+// deitada sobre o VIDRO LATERAL (a face de fora paralela a ele, que fecha para dentro), com a borda na quina e a
+// largura avançando sobre a janela. w: meia-largura, t: meia-espessura (m)
+function glassPillars(p, y0, x0, zf0, zb0, y1, x1, zf1, zb1, w = 0.05, t = 0.03, col = WHITE) {
+  for (const sx of [-1, 1]) for (const [za, zb, sz] of [[zf0, zf1, 1], [zb0, zb1, -1]]) {
+    const ex = sx * (x1 - x0), ey = y1 - y0, ez = zb - za, el = Math.hypot(ex, ey, ez), ay = [ex / el, ey / el, ez / el];
+    let ox = sx * ey, oy = x0 - x1, oz = 0;                                                     // normal do vidro lateral
+    const dp = ox * ay[0] + oy * ay[1]; ox -= dp * ay[0]; oy -= dp * ay[1]; oz -= dp * ay[2];   // ⟂ à aresta
+    const ol = Math.hypot(ox, oy, oz), ax = [ox / ol, oy / ol, oz / ol];
+    let az = [ax[1] * ay[2] - ax[2] * ay[1], ax[2] * ay[0] - ax[0] * ay[2], ax[0] * ay[1] - ax[1] * ay[0]];
+    if (az[2] * sz > 0) az = [-az[0], -az[1], -az[2]];                                         // da quina para o meio da janela
+    const c = [sx * (x0 + x1) / 2 + az[0] * w + ax[0] * t * 0.5, (y0 + y1) / 2 + az[1] * w + ax[1] * t * 0.5, (za + zb) / 2 + az[2] * w + ax[2] * t * 0.5];
+    p.box(c[0], c[1], c[2], t, w, el / 2 + 0.02, col, ax, az, ay);
+  }
+}
+
+// RETROVISOR EXTERNO do lado sx: haste preta do pé (na porta ou na coluna A) até a carcaça na cor da lataria, com o
+// espelho virado para trás; rep: seta lateral (repetidor) na face de fora da carcaça, piscando com as outras setas
+function sideMirror(p, d, sx, foot, c, rep) {
+  const hx = 0.085, hy = 0.055, hz = 0.045, xo = Math.abs(c[0]) + hx;
+  seg(d, foot, [sx * (Math.abs(c[0]) - hx + 0.01), c[1] - 0.01, c[2] + 0.01], 0.018, DARK);
+  p.box(c[0], c[1], c[2], hx, hy, hz, WHITE);                                                     // carcaça
+  d.box(c[0], c[1], c[2] - hz - 0.003, hx - 0.012, hy - 0.012, 0.003, GLASS);                    // espelho
+  if (rep) {
+    d.box(sx * (xo + 0.003), c[1] - 0.022, c[2] + 0.008, 0.003, 0.012, 0.034, AMBER);
+    if (LSINK) LSINK.side(sx > 0 ? 5 : 6, sx * (xo + 0.008), c[1] - 0.022, c[2] + 0.008, 0.034, 0.012, sx);
+  }
 }
 
 // carro de passeio: carroceria + cabine de vidro; retorna as duas malhas (pintura / detalhes)
-function carGeo({ L, W, H, belt, hood, trunk, rakeF, rakeR, clr = 0.22, wr = 0.31 }) {
+// mirror: retrovisor na 'door' (porta, logo atrás do pé da coluna A) ou na 'pillar' (no triângulo da coluna A);
+// mrep: com a seta lateral no retrovisor (aí sem a do para-lama)
+function carGeo({ L, W, H, belt, hood, trunk, rakeF, rakeR, clr = 0.22, wr = 0.31, mirror = 'door', mrep = false }) {
   const p = new GB(), d = new GB(), zf = L / 2 - hood, zb = -L / 2 + trunk;
-  p.box(0, (clr + belt) / 2, 0, W / 2, (belt - clr) / 2, L / 2, WHITE);
+  archBody(p, W / 2, clr, belt, -L / 2, L / 2, wr, [L / 2 - 0.82, -(L / 2 - 0.82)], 0.32, WHITE);
   d.frustum(belt, W / 2 - 0.05, zf, zb, H - 0.05, W / 2 - 0.2, zf - rakeF, zb + rakeR, GLASS);
-  p.box(0, H - 0.025, (zf - rakeF + zb + rakeR) / 2, W / 2 - 0.19, 0.03, (zf - rakeF - zb - rakeR) / 2 + 0.03, WHITE);
+  glassPillars(p, belt, W / 2 - 0.05, zf, zb, H - 0.05, W / 2 - 0.2, zf - rakeF, zb + rakeR);
+  p.box(0, H - 0.025, (zf - rakeF + zb + rakeR) / 2 - 0.02, W / 2 - 0.16, 0.03, (zf - rakeF - zb - rakeR) / 2 + 0.03, WHITE);   // teto: sobra além do vidro e cobre a ponta das colunas (na frente só 1 cm)
+  // coluna do meio: deitada sobre o vidro lateral, do pé (na linha da cintura) ao teto — o vidro fecha para dentro
+  // (de W/2 − 0,05 embaixo a W/2 − 0,2 em cima) e o meio dele anda para trás com a inclinação dos para-brisas
+  const ch = H - 0.05 - belt, cz0 = (zf + zb) / 2, cz1 = (zf - rakeF + zb + rakeR) / 2, cl = Math.hypot(0.15, ch, cz1 - cz0), cn = Math.hypot(ch, 0.15);
   for (const sx of [-1, 1]) { // colunas
-    p.box(sx * (W / 2 - 0.125), (belt + H) / 2 - 0.02, (zf + zb) / 2 + (rakeR - rakeF) / 4, 0.085, (H - belt) / 2, 0.05, WHITE);
-    d.box(sx * (W / 2 - 0.3), belt - 0.16, L / 2, 0.2, 0.08, 0.02, LAMP_F);
-    d.box(sx * (W / 2 - 0.26), belt - 0.14, -L / 2, 0.2, 0.07, 0.02, LAMP_R);
+    const ay = [-sx * 0.15 / cl, ch / cl, (cz1 - cz0) / cl], ax = [sx * ch / cn, 0.15 / cn, 0];       // ao longo da coluna; para fora do vidro
+    const az = [ax[1] * ay[2] - ax[2] * ay[1], ax[2] * ay[0] - ax[0] * ay[2], ax[0] * ay[1] - ax[1] * ay[0]];
+    p.box(sx * (W / 2 - 0.125) + ax[0] * 0.015, belt + ch / 2 + ax[1] * 0.015, (cz0 + cz1) / 2, 0.03, cl / 2 + 0.03, 0.05, WHITE, ax, ay, az);
+    lamp(d, 0, sx * (W / 2 - 0.34), belt - 0.16, L / 2, 0.18, 0.08, 0.02, 1);           // farol
+    lamp(d, 3, sx * (W / 2 - 0.09), belt - 0.16, L / 2, 0.06, 0.06, 0.02, 1);           // seta da frente, no canto
+    lamp(d, 1, sx * (W / 2 - 0.26), belt - 0.13, -L / 2, 0.2, 0.06, 0.02, -1);          // lanterna e freio
+    lamp(d, 3, sx * (W / 2 - 0.26), belt - 0.235, -L / 2, 0.2, 0.035, 0.02, -1);        // seta de trás, embaixo dela
+    if (!mrep) sideLamp(d, sx, W / 2, belt - 0.1, L / 2 - 0.82 - wr - 0.26);             // seta lateral, atrás da roda da frente
+    if (mirror === 'pillar') {                                                             // na coluna A, a 18% da altura do vidro
+      const t = 0.18, y = belt + t * ch, z = zf - t * rakeF, x = W / 2 - 0.05 - t * 0.15;
+      sideMirror(p, d, sx, [sx * (x - 0.01), y, z - 0.06], [sx * (x + 0.16), y + 0.04, z - 0.1], mrep);
+    } else sideMirror(p, d, sx, [sx * (W / 2 - 0.02), belt + 0.03, zf - 0.16], [sx * (W / 2 + 0.13), belt + 0.1, zf - 0.19], mrep);
     for (const sz of [-1, 1]) d.wheel(sx * (W / 2 - 0.09), wr, sz * (L / 2 - 0.82), wr, 0.11, TIRE);
   }
   d.box(0, clr + 0.12, L / 2, W / 2 - 0.04, 0.1, 0.03, TRIM); d.box(0, clr + 0.12, -L / 2, W / 2 - 0.04, 0.1, 0.03, TRIM);
   d.box(0, belt - 0.17, L / 2, W / 2 - 0.55, 0.06, 0.025, DARK);
+  lamp(d, 2, 0, H - 0.075, zb + rakeR - 0.02, 0.17, 0.025, 0.02, -1);                  // brake-light: no alto do vidro de trás
   return [p.build(), d.build()];
 }
 function vanGeo(L, W, H) {
   const p = new GB(), d = new GB(), cab = 1.25;
-  p.box(0, 0.65, 0, W / 2, 0.4, L / 2, WHITE);
+  archBody(p, W / 2, 0.25, 1.05, -L / 2, L / 2, 0.34, [L / 2 - 0.95, -(L / 2 - 0.95)], 0.33, WHITE);
   p.box(0, (1.05 + H) / 2, -cab / 2, W / 2, (H - 1.05) / 2, (L - cab) / 2, WHITE);
   d.frustum(1.05, W / 2 - 0.03, L / 2 - 0.12, L / 2 - cab, H - 0.04, W / 2 - 0.12, L / 2 - 0.75, L / 2 - cab, GLASS);
-  p.box(0, H - 0.02, L / 2 - cab + 0.25, W / 2 - 0.12, 0.02, 0.27, WHITE);
+  glassPillars(p, 1.05, W / 2 - 0.03, L / 2 - 0.12, L / 2 - cab, H - 0.04, W / 2 - 0.12, L / 2 - 0.75, L / 2 - cab, 0.055, 0.03);
+  p.box(0, H - 0.02, L / 2 - cab + 0.25, W / 2 - 0.09, 0.02, 0.29, WHITE);
   for (const sx of [-1, 1]) {
-    d.box(sx * (W / 2 - 0.3), 0.82, L / 2, 0.2, 0.09, 0.02, LAMP_F); d.box(sx * (W / 2 - 0.14), 1.1, -L / 2, 0.09, 0.22, 0.02, LAMP_R);
+    lamp(d, 0, sx * (W / 2 - 0.32), 0.82, L / 2, 0.18, 0.09, 0.02, 1); lamp(d, 3, sx * (W / 2 - 0.08), 0.82, L / 2, 0.05, 0.07, 0.02, 1);
+    lamp(d, 1, sx * (W / 2 - 0.14), 1.12, -L / 2, 0.09, 0.2, 0.02, -1); lamp(d, 3, sx * (W / 2 - 0.14), 0.83, -L / 2, 0.09, 0.07, 0.02, -1);
+    sideLamp(d, sx, W / 2, 0.9, L / 2 - 0.95 - 0.34 - 0.26);                                // seta lateral, atrás da roda da frente
     for (const sz of [-1, 1]) d.wheel(sx * (W / 2 - 0.09), 0.34, sz * (L / 2 - 0.95), 0.34, 0.12, TIRE);
   }
   d.box(0, 0.36, L / 2, W / 2 - 0.03, 0.1, 0.03, TRIM); d.box(0, 0.36, -L / 2, W / 2 - 0.03, 0.1, 0.03, TRIM);
+  lamp(d, 2, 0, H - 0.08, -L / 2, 0.2, 0.03, 0.02, -1);                                 // brake-light alto
   return [p.build(), d.build()];
 }
 function busGeo(L, W) {
   const p = new GB(), d = new GB(), H = 3.15;
-  p.box(0, (0.38 + H) / 2, 0, W / 2, (H - 0.38) / 2, L / 2, WHITE);
+  archBody(p, W / 2, 0.38, H, -L / 2, L / 2, 0.5, [L / 2 - 2.4, -L / 2 + 3.2], 0.4, WHITE);
   for (const sx of [-1, 1]) {
     d.box(sx * (W / 2 + 0.012), 1.95, -0.2, 0.012, 0.45, L / 2 - 0.9, GLASS);          // janelas laterais
     for (let k = 0; k < 9; k++) p.box(sx * (W / 2 + 0.02), 1.95, -L / 2 + 1.0 + k * ((L - 2.2) / 8), 0.012, 0.45, 0.05, WHITE);
-    d.box(sx * (W / 2 - 0.35), 0.75, L / 2 + 0.012, 0.22, 0.1, 0.012, LAMP_F); d.box(sx * (W / 2 - 0.25), 0.9, -L / 2 - 0.012, 0.14, 0.2, 0.012, LAMP_R);
+    lamp(d, 0, sx * (W / 2 - 0.37), 0.75, L / 2 + 0.012, 0.2, 0.1, 0.012, 1); lamp(d, 3, sx * (W / 2 - 0.08), 0.75, L / 2 + 0.012, 0.06, 0.1, 0.012, 1);
+    lamp(d, 1, sx * (W / 2 - 0.25), 0.9, -L / 2 - 0.012, 0.14, 0.2, 0.012, -1); lamp(d, 3, sx * (W / 2 - 0.25), 1.22, -L / 2 - 0.012, 0.14, 0.08, 0.012, -1);
     for (const z of [L / 2 - 2.4, -L / 2 + 3.2]) d.wheel(sx * (W / 2 - 0.1), 0.5, z, 0.5, 0.15, TIRE);
   }
   d.box(0, 2.0, L / 2 + 0.012, W / 2 - 0.12, 0.62, 0.012, GLASS);                       // para-brisa
   d.box(0, 2.84, L / 2 + 0.014, W / 2 - 0.35, 0.14, 0.012, [0.9, 0.55, 0.08]);          // letreiro
   d.box(0, 2.1, -L / 2 - 0.012, W / 2 - 0.2, 0.4, 0.012, GLASS);
+  lamp(d, 2, 0, 2.75, -L / 2 - 0.012, 0.3, 0.04, 0.012, -1);                             // brake-light alto
   d.box(0, 0.48, L / 2 + 0.01, W / 2, 0.13, 0.03, TRIM); d.box(0, 0.48, -L / 2 - 0.01, W / 2, 0.13, 0.03, TRIM);
   d.box(0, H + 0.1, -1.5, 0.7, 0.1, 1.2, [0.55, 0.55, 0.56]);                            // ar-condicionado
   return [p.build(), d.build()];
@@ -100,7 +282,7 @@ function busGeo(L, W) {
 // ônibus de dois andares (Reino Unido e Irlanda): ~4,4 m de altura, duas faixas de janelas, letreiro entre os andares
 function deckerGeo(L, W) {
   const p = new GB(), d = new GB(), H = 4.35, y1 = 1.75, y2 = 3.5, nP = 8;
-  p.box(0, (0.35 + H) / 2, 0, W / 2, (H - 0.35) / 2, L / 2, WHITE);
+  archBody(p, W / 2, 0.35, H, -L / 2, L / 2, 0.5, [L / 2 - 2.3, -L / 2 + 3.0], 0.4, WHITE);
   for (const sx of [-1, 1]) {
     d.box(sx * (W / 2 + 0.012), y1, -0.3, 0.012, 0.42, L / 2 - 1.2, GLASS);             // janelas de baixo (atrás da porta)
     d.box(sx * (W / 2 + 0.012), y2, 0, 0.012, 0.4, L / 2 - 0.35, GLASS);                // janelas de cima
@@ -109,7 +291,8 @@ function deckerGeo(L, W) {
       p.box(sx * (W / 2 + 0.02), y2, z, 0.012, 0.4, 0.05, WHITE);
       if (z < L / 2 - 1.5) p.box(sx * (W / 2 + 0.02), y1, z, 0.012, 0.42, 0.05, WHITE);
     }
-    d.box(sx * (W / 2 - 0.35), 0.72, L / 2 + 0.012, 0.22, 0.1, 0.012, LAMP_F); d.box(sx * (W / 2 - 0.22), 0.95, -L / 2 - 0.012, 0.12, 0.22, 0.012, LAMP_R);
+    lamp(d, 0, sx * (W / 2 - 0.37), 0.72, L / 2 + 0.012, 0.2, 0.1, 0.012, 1); lamp(d, 3, sx * (W / 2 - 0.08), 0.72, L / 2 + 0.012, 0.06, 0.1, 0.012, 1);
+    lamp(d, 1, sx * (W / 2 - 0.22), 0.95, -L / 2 - 0.012, 0.12, 0.22, 0.012, -1); lamp(d, 3, sx * (W / 2 - 0.22), 1.27, -L / 2 - 0.012, 0.12, 0.07, 0.012, -1);
     for (const z of [L / 2 - 2.3, -L / 2 + 3.0]) d.wheel(sx * (W / 2 - 0.1), 0.5, z, 0.5, 0.15, TIRE);
   }
   // porta da frente do lado da calçada (mão inglesa: à esquerda, que no modelo é +x)
@@ -118,22 +301,25 @@ function deckerGeo(L, W) {
   d.box(0, 2.62, L / 2 + 0.014, W / 2 - 0.3, 0.17, 0.012, [0.9, 0.55, 0.08]);           // letreiro
   d.box(0, y2, L / 2 + 0.012, W / 2 - 0.12, 0.4, 0.012, GLASS);                          // janela da frente, em cima
   d.box(0, y2, -L / 2 - 0.012, W / 2 - 0.3, 0.32, 0.012, GLASS);                         // janela de trás, em cima
+  lamp(d, 2, 0, 4.0, -L / 2 - 0.012, 0.3, 0.04, 0.012, -1);                               // brake-light alto
   d.box(0, 1.15, -L / 2 - 0.014, W / 2 - 0.35, 0.35, 0.012, DARK);                       // grade do motor
   d.box(0, 0.45, L / 2 + 0.01, W / 2, 0.12, 0.03, TRIM); d.box(0, 0.45, -L / 2 - 0.01, W / 2, 0.12, 0.03, TRIM);
   return [p.build(), d.build()];
 }
 function truckGeo(L, W, semi) {
   const p = new GB(), d = new GB(), b = new GB(), cab = semi ? 2.5 : 2.0, zc = L / 2 - cab / 2, top = semi ? 3.9 : 3.3;
-  p.box(0, 1.25, zc, W / 2 - 0.05, 0.75, cab / 2, WHITE);                                // cabine
+  archBody(p, W / 2 - 0.05, 0.5, 2.0, L / 2 - cab, L / 2, 0.5, [L / 2 - (semi ? 1.3 : 1.2)], 0.42, WHITE);          // cabine
   d.frustum(2.0, W / 2 - 0.07, L / 2 - 0.02, L / 2 - cab + 0.15, 2.85, W / 2 - 0.14, L / 2 - 0.3, L / 2 - cab + 0.15, GLASS);
-  p.box(0, 2.88, zc - 0.07, W / 2 - 0.13, 0.04, cab / 2 - 0.2, WHITE);
+  glassPillars(p, 2.0, W / 2 - 0.07, L / 2 - 0.02, L / 2 - cab + 0.15, 2.85, W / 2 - 0.14, L / 2 - 0.3, L / 2 - cab + 0.15, 0.07, 0.035);
+  p.box(0, 2.88, zc - 0.07, W / 2 - 0.1, 0.04, cab / 2 - 0.175, WHITE);
   const zr = -L / 2, zfBox = L / 2 - cab - (semi ? 0.9 : 0.25);
   // baú e chassi: peça à parte, sem a cor da cabine e desenhada a qualquer distância (o resto dos detalhes só de perto)
   b.box(0, (1.15 + top) / 2, (zr + zfBox) / 2, W / 2, (top - 1.15) / 2, (zfBox - zr) / 2, CARGO); // baú
   b.box(0, 0.85, (zr + zfBox) / 2 + 0.3, W / 2 - 0.35, 0.3, (zfBox - zr) / 2 + 0.3, DARK);         // chassi
   const axles = semi ? [L / 2 - 1.3, L / 2 - 4.0, L / 2 - 5.2, -L / 2 + 3.4, -L / 2 + 2.2, -L / 2 + 1.0] : [L / 2 - 1.2, -L / 2 + 2.6, -L / 2 + 1.5];
   for (const sx of [-1, 1]) {
-    d.box(sx * (W / 2 - 0.35), 0.8, L / 2 + 0.012, 0.2, 0.1, 0.012, LAMP_F); d.box(sx * (W / 2 - 0.25), 1.0, zr - 0.012, 0.18, 0.09, 0.012, LAMP_R);
+    lamp(d, 0, sx * (W / 2 - 0.37), 0.8, L / 2 + 0.012, 0.18, 0.1, 0.012, 1); lamp(d, 3, sx * (W / 2 - 0.09), 0.8, L / 2 + 0.012, 0.06, 0.08, 0.012, 1);
+    lamp(d, 1, sx * (W / 2 - 0.25), 1.0, zr - 0.012, 0.18, 0.09, 0.012, -1); lamp(d, 3, sx * (W / 2 - 0.52), 1.0, zr - 0.012, 0.08, 0.09, 0.012, -1);
     for (const z of axles) d.wheel(sx * (W / 2 - 0.12), 0.5, z, 0.5, 0.17, TIRE);
   }
   d.box(0, 0.55, L / 2 + 0.01, W / 2 - 0.05, 0.15, 0.03, TRIM);
@@ -150,19 +336,20 @@ function semiGeo(trailer, kp) {
     p.box(0, 0.95, (zr + zfBox) / 2 - 0.3, W / 2 - 0.35, 0.2, (zfBox - zr) / 2 - 0.3, DARK);          // chassi
     p.box(0, 0.6, zr + 2.2, W / 2 - 0.3, 0.2, 1.9, DARK);                                             // truque dos eixos
     for (const sx of [-1, 1]) {
-      d.box(sx * (W / 2 - 0.25), 1.0, zr - 0.012, 0.18, 0.09, 0.012, LAMP_R);
+      lamp(d, 1, sx * (W / 2 - 0.25), 1.0, zr - 0.012, 0.18, 0.09, 0.012, -1); lamp(d, 3, sx * (W / 2 - 0.52), 1.0, zr - 0.012, 0.08, 0.09, 0.012, -1);
       d.box(sx * (W / 2 - 0.5), 0.45, zfBox - 2.6, 0.06, 0.45, 0.06, DARK);                           // pés de apoio
       for (const z of [zr + 3.4, zr + 2.2, zr + 1.0]) d.wheel(sx * (W / 2 - 0.12), 0.5, z, 0.5, 0.17, TIRE);
     }
     d.box(0, 0.5, zr - 0.01, W / 2 - 0.1, 0.07, 0.03, TRIM);                                          // para-choque
   } else {
-    p.box(0, 1.25, zc, W / 2 - 0.05, 0.75, cab / 2, WHITE);                                           // cabine
+    archBody(p, W / 2 - 0.05, 0.5, 2.0, zf - cab, zf, 0.5, [zf - 1.3], 0.42, WHITE);                     // cabine
     d.frustum(2.0, W / 2 - 0.07, zf - 0.02, zf - cab + 0.15, 2.85, W / 2 - 0.14, zf - 0.3, zf - cab + 0.15, GLASS);
-    p.box(0, 2.88, zc - 0.07, W / 2 - 0.13, 0.04, cab / 2 - 0.2, WHITE);
+    glassPillars(p, 2.0, W / 2 - 0.07, zf - 0.02, zf - cab + 0.15, 2.85, W / 2 - 0.14, zf - 0.3, zf - cab + 0.15, 0.07, 0.035);
+    p.box(0, 2.88, zc - 0.07, W / 2 - 0.1, 0.04, cab / 2 - 0.175, WHITE);
     b.box(0, 0.8, (zf + kp - 1.3) / 2, W / 2 - 0.35, 0.25, (zf - kp + 1.3) / 2, DARK);                // chassi, até atrás dos eixos
     b.box(0, 1.08, kp, 0.5, 0.04, 0.5, DARK);                                                         // quinta roda
     for (const sx of [-1, 1]) {
-      d.box(sx * (W / 2 - 0.35), 0.8, zf + 0.012, 0.2, 0.1, 0.012, LAMP_F);
+      lamp(d, 0, sx * (W / 2 - 0.37), 0.8, zf + 0.012, 0.18, 0.1, 0.012, 1); lamp(d, 3, sx * (W / 2 - 0.09), 0.8, zf + 0.012, 0.06, 0.08, 0.012, 1);
       for (const z of [zf - 1.3, kp + 0.6, kp - 0.6]) d.wheel(sx * (W / 2 - 0.12), 0.5, z, 0.5, 0.17, TIRE);
     }
     d.box(0, 0.55, zf + 0.01, W / 2 - 0.05, 0.15, 0.03, TRIM);
@@ -172,19 +359,44 @@ function semiGeo(trailer, kp) {
   if (!trailer) out.push(b.build().translate(0, 0, -kp));
   return out;
 }
+// barra de seção quadrada (meia-espessura r) de a até b — garfo, guidão, braços e pernas do piloto
+function seg(g, a, b, r, col) {
+  const dx = b[0] - a[0], dy = b[1] - a[1], dz = b[2] - a[2], l = Math.hypot(dx, dy, dz), ay = [dx / l, dy / l, dz / l];
+  let ax = Math.abs(ay[0]) < 0.9 ? [0, ay[2], -ay[1]] : [-ay[2], 0, ay[0]];             // ⟂ a ay
+  const al = Math.hypot(ax[0], ax[1], ax[2]); ax = [ax[0] / al, ax[1] / al, ax[2] / al];
+  const az = [ax[1] * ay[2] - ax[2] * ay[1], ax[2] * ay[0] - ax[0] * ay[2], ax[0] * ay[1] - ax[1] * ay[0]];
+  g.box((a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2, r, l / 2 + r * 0.5, r, col, ax, ay, az);
+}
+// MOTO com piloto: garfo inclinado do eixo da frente à mesa; guidão com as manoplas abertas e um pouco para trás;
+// braços em duas partes (ombro → cotovelo um pouco aberto → mão na manopla); pernas do banco ao joelho, encostado
+// no tanque, e daí à pedaleira
 function motoGeo(bag) {
-  const p = new GB(), d = new GB();
+  const p = new GB(), d = new GB(), JK = [0.06, 0.065, 0.08], PN = [0.05, 0.06, 0.1], BK = [0.02, 0.02, 0.02], MT = [0.45, 0.46, 0.48];
   d.wheel(0, 0.3, 0.68, 0.3, 0.06, TIRE); d.wheel(0, 0.3, -0.66, 0.3, 0.07, TIRE);
-  d.box(0, 0.5, 0, 0.11, 0.17, 0.55, DARK);                         // motor e quadro
+  d.box(0, 0.5, -0.02, 0.11, 0.17, 0.5, DARK);                      // motor e quadro
   p.box(0, 0.78, 0.2, 0.14, 0.1, 0.27, WHITE);                      // tanque
-  d.box(0, 0.75, -0.35, 0.13, 0.05, 0.32, [0.02, 0.02, 0.02]);      // banco
-  d.box(0, 0.95, 0.62, 0.3, 0.025, 0.025, DARK);                    // guidão
-  d.box(0, 0.82, 0.7, 0.07, 0.07, 0.03, LAMP_F); d.box(0, 0.72, -0.72, 0.06, 0.04, 0.02, LAMP_R);
-  d.box(0, 1.12, -0.12, 0.2, 0.3, 0.13, [0.06, 0.065, 0.08], [1, 0, 0], [0, 0.94, 0.34], [0, -0.34, 0.94]); // piloto inclinado
+  d.box(0, 0.75, -0.35, 0.13, 0.05, 0.32, BK);                      // banco
+  p.box(0, 0.62, 0.68, 0.06, 0.015, 0.2, WHITE);                    // para-lama da frente
+  for (const sx of [-1, 1]) seg(d, [sx * 0.075, 0.3, 0.68], [sx * 0.075, 0.95, 0.47], 0.02, MT);   // garfo
+  d.box(0, 0.95, 0.47, 0.1, 0.025, 0.04, DARK);                     // mesa do guidão
+  d.box(0, 0.83, 0.62, 0.08, 0.08, 0.06, DARK);                     // carcaça do farol
+  lamp(d, 0, 0, 0.83, 0.68, 0.065, 0.065, 0.02, 1); lamp(d, 1, 0, 0.72, -0.72, 0.06, 0.04, 0.02, -1);
   for (const sx of [-1, 1]) {
-    d.box(sx * 0.15, 0.62, -0.02, 0.07, 0.07, 0.25, [0.05, 0.06, 0.1]);                 // coxas
-    d.box(sx * 0.16, 0.38, 0.18, 0.06, 0.2, 0.07, [0.05, 0.06, 0.1]);
-    d.box(sx * 0.25, 1.12, 0.28, 0.045, 0.045, 0.26, [0.06, 0.065, 0.08], [1, 0, 0], [0, 0.9, -0.44], [0, 0.44, 0.9]); // braços
+    seg(d, [sx * 0.05, 0.96, 0.47], [sx * 0.26, 0.99, 0.43], 0.013, MT);               // guidão
+    seg(d, [sx * 0.25, 0.99, 0.432], [sx * 0.34, 0.995, 0.415], 0.02, BK);             // manopla
+    seg(d, [sx * 0.2, 0.98, 0.45], [sx * 0.24, 1.14, 0.42], 0.007, MT);                // haste do retrovisor
+    d.box(sx * 0.25, 1.15, 0.42, 0.05, 0.03, 0.008, DARK);                             // retrovisor
+    lamp(d, 3, sx * 0.13, 0.83, 0.62, 0.03, 0.022, 0.025, 1); lamp(d, 3, sx * 0.14, 0.72, -0.7, 0.03, 0.022, 0.02, -1);   // setas
+    d.box(sx * 0.2, 0.42, 0.02, 0.06, 0.012, 0.025, MT);                               // pedaleira
+  }
+  d.box(0, 1.12, -0.12, 0.2, 0.3, 0.13, JK, [1, 0, 0], [0, 0.94, 0.34], [0, -0.34, 0.94]); // piloto inclinado
+  for (const sx of [-1, 1]) {
+    const hip = [sx * 0.13, 0.86, -0.2], knee = [sx * 0.2, 0.84, 0.2], foot = [sx * 0.2, 0.46, 0.03];
+    seg(d, hip, knee, 0.075, PN); seg(d, knee, foot, 0.06, PN);                        // coxa e canela
+    d.box(sx * 0.2, 0.44, 0.07, 0.05, 0.05, 0.11, BK);                                 // bota na pedaleira
+    const sh = [sx * 0.19, 1.34, -0.03], el = [sx * 0.29, 1.13, 0.16], hd = [sx * 0.3, 1.0, 0.43];
+    seg(d, sh, el, 0.048, JK); seg(d, el, hd, 0.042, JK);                              // braço e antebraço
+    d.box(hd[0], hd[1], hd[2], 0.035, 0.035, 0.045, BK);                               // luva na manopla
   }
   p.box(0, 1.56, 0.02, 0.125, 0.135, 0.145, WHITE);                 // capacete
   d.box(0, 1.57, 0.165, 0.1, 0.06, 0.01, GLASS);
@@ -267,19 +479,30 @@ function signAtlas(R, speeds) {
 
 // copia `n` matrizes do quadro do worker (a partir da instância `o`) para a malha, adiantando cada uma `ext` s pela
 // velocidade dela, e manda para a placa de vídeo só o trecho usado (não a capacidade inteira da malha)
-function put(attr, mat, vel, o, n, ext) {
+// Com `st` = 4, o 4º número é o giro do rumo (rad/s): o veículo anda em ARCO — gira os eixos dele em torno da vertical
+// por ω·ext e anda pela corda (a velocidade girada de metade disso) —, senão a cada quadro novo do worker o carro
+// numa curva fechada daria um tranco de lado e de rumo.
+function put(attr, mat, vel, o, n, ext, st = 3) {
   const A = attr.array; A.set(mat.subarray(o * 16, (o + n) * 16));
-  if (ext > 0) for (let i = 0, v = o * 3; i < n; i++, v += 3) { const q = i * 16 + 12; A[q] += vel[v] * ext; A[q + 1] += vel[v + 1] * ext; A[q + 2] += vel[v + 2] * ext; }
+  if (ext > 0) for (let i = 0, v = o * st; i < n; i++, v += st) {
+    const q = i * 16, th = st === 4 ? vel[v + 3] * ext : 0;
+    if (th > 1e-4 || th < -1e-4) {
+      const c = Math.cos(th), s = Math.sin(th), ch = Math.cos(th / 2), sh = Math.sin(th / 2), k = Math.sin(th / 2) / (th / 2);
+      for (let j = 0; j <= 8; j += 4) { const x = A[q + j], z = A[q + j + 2]; A[q + j] = x * c + z * s; A[q + j + 2] = z * c - x * s; }
+      const dx = vel[v] * ext * k, dz = vel[v + 2] * ext * k;
+      A[q + 12] += dx * ch + dz * sh; A[q + 13] += vel[v + 1] * ext; A[q + 14] += dz * ch - dx * sh;
+    } else { A[q + 12] += vel[v] * ext; A[q + 13] += vel[v + 1] * ext; A[q + 14] += vel[v + 2] * ext; }
+  }
   attr.clearUpdateRanges(); attr.addUpdateRange(0, n * 16); attr.needsUpdate = true;
 }
 
 // ------------------------------------------------------------------------------------------------ veículos (desenho)
 const KP = VTYPES.find((t) => t.id === 'semi').kp;
 const GEO = {
-  hatch: () => carGeo({ L: 3.9, W: 1.72, H: 1.5, belt: 0.88, hood: 0.95, trunk: 0.12, rakeF: 0.55, rakeR: 0.25 }),
-  sedan: () => carGeo({ L: 4.5, W: 1.78, H: 1.45, belt: 0.86, hood: 1.15, trunk: 0.95, rakeF: 0.6, rakeR: 0.5 }),
-  suv: () => carGeo({ L: 4.6, W: 1.86, H: 1.72, belt: 1.0, hood: 1.1, trunk: 0.12, rakeF: 0.5, rakeR: 0.2, clr: 0.28, wr: 0.36 }),
-  pickup: () => carGeo({ L: 5.2, W: 1.9, H: 1.78, belt: 1.02, hood: 1.25, trunk: 1.75, rakeF: 0.45, rakeR: 0.08, clr: 0.3, wr: 0.38 }),
+  hatch: () => carGeo({ L: 3.9, W: 1.72, H: 1.5, belt: 0.88, hood: 0.95, trunk: 0.12, rakeF: 0.55, rakeR: 0.25, mirror: 'pillar' }),
+  sedan: () => carGeo({ L: 4.5, W: 1.78, H: 1.45, belt: 0.86, hood: 1.15, trunk: 0.95, rakeF: 0.6, rakeR: 0.5, mirror: 'door', mrep: true }),
+  suv: () => carGeo({ L: 4.6, W: 1.86, H: 1.72, belt: 1.0, hood: 1.1, trunk: 0.12, rakeF: 0.5, rakeR: 0.2, clr: 0.28, wr: 0.36, mirror: 'pillar', mrep: true }),
+  pickup: () => carGeo({ L: 5.2, W: 1.9, H: 1.78, belt: 1.02, hood: 1.25, trunk: 1.75, rakeF: 0.45, rakeR: 0.08, clr: 0.3, wr: 0.38, mirror: 'door' }),
   van: () => vanGeo(5.0, 1.95, 2.15),
   bus: () => busGeo(12, 2.55),
   truck: () => truckGeo(7.6, 2.4, false),
@@ -289,25 +512,101 @@ const GEO = {
   motobox: () => motoGeo(true),
 };
 
+// veículos da simulação: as mesmas malhas, com as rodas à parte (giram e esterçam); na carreta a origem é o pino
+const splitGeo = (id, dd) => dd ? split(() => deckerGeo(12, 2.55)) : id === 'semi' || id === 'trailer' ? split(GEO[id], -KP, id === 'semi') : split(GEO[id]);
 /** malhas [pintura, detalhes] de um tipo de veículo (id de VTYPES) e a textura da sombra: carros estacionados (parked.js) */
 export const vehicleGeo = (id) => GEO[id]();
 export const shadowTex = () => radialTex([[0, 'rgb(95,95,95)'], [0.45, 'rgb(120,120,120)'], [0.8, 'rgb(215,215,215)'], [1, 'rgb(255,255,255)']]);
 
+// RODAS E SUSPENSÃO no shader (o estado vem do worker: suspend em sim.js). Por instância, aW = (giro, velocidade do
+// giro, esterço) e aB = (sobe/desce, arfagem, rolagem). A carroceria gira em torno de um ponto na altura dos eixos
+// (na moto, do chão: ela deita inteira, rodas junto); a roda gira em torno do próprio meio e a da frente esterça.
+// uExt = segundos desde o quadro do worker: o giro é adiantado como a posição.
+const GLSL_BODY = /* glsl */ `
+  attribute vec3 aB;
+  mat3 bodyRot() {
+    float cp = cos(aB.y), sp = sin(aB.y), cr = cos(aB.z), sr = sin(aB.z);
+    return mat3(cr, sr, 0.0, -sr, cr, 0.0, 0.0, 0.0, 1.0) * mat3(1.0, 0.0, 0.0, 0.0, cp, sp, 0.0, -sp, cp);
+  }`;
+const bodyXf = (v, piv) => `${v} = vec3(0.0, ${piv}, 0.0) + bodyRot() * (${v} - vec3(0.0, ${piv}, 0.0)) + vec3(0.0, aB.x, 0.0);`;
+// o gancho global da atmosfera (atmosphere.js, Material.prototype.onBeforeCompile: neblina, sombra em cascata e a luz
+// dos faróis, lanternas e setas dos outros veículos). Um onBeforeCompile próprio o esconde: chamar antes do nosso
+const ATMO_HOOK = THREE.Material.prototype.onBeforeCompile;
+function bodyMat(piv, gloss) {   // gloss: força do verniz (atmosphere.js, A_PAINT)
+  const m = new THREE.MeshLambertMaterial({ vertexColors: true });
+  m.defines = { A_PAINT: gloss };
+  m.onBeforeCompile = (sh, r) => {
+    ATMO_HOOK.call(m, sh, r);
+    sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\n' + GLSL_BODY)
+      .replace('#include <beginnormal_vertex>', '#include <beginnormal_vertex>\nobjectNormal = bodyRot() * objectNormal;')
+      .replace('#include <begin_vertex>', '#include <begin_vertex>\n' + bodyXf('transformed', piv));
+  };
+  m.customProgramCacheKey = () => 'veh-body-' + piv + '-' + gloss;
+  return m;
+}
+function wheelMat(uExt, lean) {
+  const m = new THREE.MeshLambertMaterial({ vertexColors: true });
+  m.onBeforeCompile = (sh, r) => {
+    ATMO_HOOK.call(m, sh, r);
+    sh.uniforms.uExt = uExt;
+    sh.vertexShader = sh.vertexShader.replace('#include <common>', '#include <common>\nattribute vec4 aHub; attribute vec3 aW; uniform float uExt;' + (lean ? GLSL_BODY : ''))
+      .replace('#include <beginnormal_vertex>', `#include <beginnormal_vertex>
+        float wa = aW.x + aW.y * uExt, wc = cos(wa), ws = sin(wa), sd = aW.z * aHub.w, sc = cos(sd), ss = sin(sd);
+        mat3 wR = mat3(sc, 0.0, -ss, 0.0, 1.0, 0.0, ss, 0.0, sc) * mat3(1.0, 0.0, 0.0, 0.0, wc, ws, 0.0, -ws, wc);
+        ${lean ? 'wR = bodyRot() * wR;' : ''}
+        objectNormal = wR * objectNormal;`)
+      .replace('#include <begin_vertex>', `#include <begin_vertex>
+        ${lean ? 'transformed = bodyRot() * (aHub.xyz + mat3(sc, 0.0, -ss, 0.0, 1.0, 0.0, ss, 0.0, sc) * mat3(1.0, 0.0, 0.0, 0.0, wc, ws, 0.0, -ws, wc) * (transformed - aHub.xyz));' : 'transformed = aHub.xyz + wR * (transformed - aHub.xyz);'}`);
+  };
+  m.customProgramCacheKey = () => 'veh-wheel-' + (lean ? 1 : 0);
+  return m;
+}
+
 class VehView {
   constructor(scene, region) {
     this.scene = scene; this.group = new THREE.Group(); scene.add(this.group);
-    this.matPaint = new THREE.MeshLambertMaterial({ vertexColors: true });
-    this.matDetail = new THREE.MeshLambertMaterial({ vertexColors: true });
+    this.uExt = { value: 0 };
+    this.matPaint = bodyMat('0.45', '1.25'); this.matDetail = bodyMat('0.45', '0.5');
+    this.matPaintM = bodyMat('0.0', '1.25'); this.matDetailM = bodyMat('0.0', '0.5');           // moto: deita a partir do chão
+    this.matWheel = wheelMat(this.uExt, false); this.matWheelM = wheelMat(this.uExt, true);
     // luzes: material próprio, sem luz nem sombra nem neblina do cenário — brilham sempre igual
     this.matGlow = new THREE.ShaderMaterial({
-      uniforms: { uK: { value: 0 } }, vertexColors: true, blending: THREE.AdditiveBlending, transparent: true, depthWrite: false, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -6, polygonOffsetUnits: -6,
+      uniforms: { uK: { value: 0 }, uT: { value: 0 }, uHK: { value: TP.haloK }, uHF: { value: TP.haloFar }, uHV: { value: TP.vlVar }, uHT: { value: TP.vlTone } }, vertexColors: true, blending: THREE.AdditiveBlending, transparent: true, depthWrite: false, side: THREE.DoubleSide, polygonOffset: true, polygonOffsetFactor: -6, polygonOffsetUnits: -6,
       vertexShader: /* glsl */ `
-        varying vec3 vC;
-        void main() { vC = color; gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(position, 1.0); }`,
-      fragmentShader: /* glsl */ `
-        uniform float uK; varying vec3 vC;
+        attribute float aK; attribute vec2 aL; attribute vec3 aHalo; uniform float uK, uT, uHK, uHF, uHV, uHT; varying vec3 vC, vQ;${GLSL_BODY}
         void main() {
-          gl_FragColor = vec4(vC * uK, 1.0);
+          float i;                                                       // aL.x: seta (±(1 + fase), + = lado +x); aL.y: freio
+          if (aK < 0.5) i = uK;                                          // farol e facho: só à noite
+          else if (aK < 1.5) i = uK * 0.6 + aL.y * 1.3;                  // lanterna à noite, freio a qualquer hora
+          else if (aK < 2.5) i = aL.y * 1.3;                             // brake-light alto
+          else {                                                         // seta: ~1,5 Hz; 3 e 5 lado +x, 4 e 6 lado −x
+            float b = aL.x * (mod(aK + 0.5, 2.0) > 1.0 ? 1.0 : -1.0);
+            i = b > 0.5 ? step(fract(uT * 1.5 + b), 0.5) * (1.0 + uK * 0.2) : 0.0;
+          }
+          vC = color * i; vec3 p = position; ${bodyXf('p', '0.45')}
+          #ifdef USE_INSTANCING_COLOR
+          if (aK < 0.5) {                                                // farol: cada veículo com o seu tom e força (headTint)
+            vec2 hs = fract(vec2(dot(instanceColor, vec3(997.1, 613.7, 439.3)), dot(instanceColor, vec3(531.3, 891.7, 719.9))));
+            vec3 tn = mix(vec3(1.0, 0.8, 0.52), vec3(0.84, 0.92, 1.0), uHT * smoothstep(0.15, 0.85, hs.x));
+            vC = dot(vC, vec3(1.0 / 3.0)) * tn / dot(tn, vec3(1.0 / 3.0)) * (0.95 + uHV * (2.0 * hs.y - 1.0));
+          }
+          #endif
+          vec4 mv = modelViewMatrix * instanceMatrix * vec4(p, 1.0);
+          vQ = vec3(aHalo.xy, 0.0);
+          if (aHalo.z > 0.0) {                                           // halo: de frente forte, de lado some; cresce um pouco com a distância
+            vec3 nV = normalize(mat3(modelViewMatrix * instanceMatrix) * (bodyRot() * normal)), vd = normalize(-mv.xyz);
+            float fc = max(dot(nV, vd), 0.0), r = aHalo.z * length(instanceMatrix[0].xyz) * (1.0 + 0.012 * -mv.z);
+            mv.xyz += vd * 0.3;                                          // um pouco para a câmera: a lataria não corta o brilho
+            mv.xy += aHalo.xy * r;
+            vC *= fc * fc * clamp(uK * 2.0, 0.0, 1.0) * uHK / (1.0 + max(-mv.z - 15.0, 0.0) / uHF); vQ.z = 1.0;   // ao fundo, mais fraco (metade a ~55 m)    // halo só à noite (de dia freio e seta acendem só a lente)
+          }
+          gl_Position = i > 0.0 ? projectionMatrix * mv : vec4(0.0, 0.0, 2.0, 1.0);
+        }`,
+      fragmentShader: /* glsl */ `
+        varying vec3 vC, vQ;
+        void main() {
+          float a = vQ.z > 0.5 ? pow(max(0.0, 1.0 - length(vQ.xy)), 2.2) : 1.0;   // halo: redondo, macio até a borda
+          gl_FragColor = vec4(vC * a, 1.0);
           #include <tonemapping_fragment>
           #include <colorspace_fragment>
         }`,
@@ -318,13 +617,25 @@ class VehView {
     });
     // mesma ordem de VTYPES: o worker manda as matrizes de cada tipo nessa sequência
     this.types = VTYPES.map((t) => {
-      const T = { ...t, geo: t.id === 'bus' && region?.dd ? deckerGeo(t.L, t.W) : GEO[t.id]() };
+      const T = { ...t, geo: splitGeo(t.id, t.id === 'bus' && region?.dd) };
       const mk = (geo, mat) => { const m = new THREE.InstancedMesh(geo, mat, MAXV); m.count = 0; m.frustumCulled = false; m.visible = false; this.group.add(m); return m; };
-      T.paint = mk(T.geo[0], this.matPaint); T.detail = mk(T.geo[1], this.matDetail); T.glow = mk(T.kp ? glowGeo(T.L, T.W, false, T.part ? 2 : 1).translate(0, 0, -T.kp) : glowGeo(T.L, T.W, T.moto), this.matGlow);
+      T.glowGeo = T.geo.glow || new THREE.BufferGeometry();
+      // rodas, suspensão e luzes: 8 números por instância (ver GLSL_BODY e lightsOf em sim.js), divididos por todas as malhas do tipo
+      T.sus = new THREE.InstancedInterleavedBuffer(new Float32Array(MAXV * 8), 8, 1).setUsage(THREE.DynamicDrawUsage);
+      const aW = new THREE.InterleavedBufferAttribute(T.sus, 3, 0), aB = new THREE.InterleavedBufferAttribute(T.sus, 3, 3);
+      for (const g of [T.geo[0], T.geo[1], T.geo[2], T.glowGeo]) g?.setAttribute('aB', aB);
+      T.glowGeo.setAttribute('aL', new THREE.InterleavedBufferAttribute(T.sus, 2, 6));
+      T.lp = lampPoints(T.glowGeo);
+      T.paint = mk(T.geo[0], t.moto ? this.matPaintM : this.matPaint); T.detail = mk(T.geo[1], t.moto ? this.matDetailM : this.matDetail); T.glow = mk(T.glowGeo, this.matGlow);
       tag(T.paint, 'veh:' + t.id); tag(T.detail, 'veh:' + t.id); tag(T.glow, 'veh:glow');
       if (T.geo[2]) { T.body = mk(T.geo[2], this.matDetail); tag(T.body, 'veh:' + t.id); T.body.instanceMatrix = T.paint.instanceMatrix; T.body.receiveShadow = true; }   // sem cor por veículo, em todos (perto e longe)
+      if (T.geo.wheels) {
+        T.geo.wheels.setAttribute('aW', aW); if (t.moto) T.geo.wheels.setAttribute('aB', aB);
+        T.wheel = mk(T.geo.wheels, t.moto ? this.matWheelM : this.matWheel); tag(T.wheel, 'veh:' + t.id); T.wheel.instanceMatrix = T.paint.instanceMatrix; T.wheel.receiveShadow = true;
+      }
       T.paint.instanceColor = new THREE.InstancedBufferAttribute(new Float32Array(MAXV * 3), 3);
       T.detail.instanceMatrix = T.paint.instanceMatrix; T.glow.instanceMatrix = T.paint.instanceMatrix;
+      T.glow.instanceColor = T.paint.instanceColor;   // a cor da pintura (com a variação de cada carro) sorteia o tom do farol
       T.paint.receiveShadow = true; T.detail.receiveShadow = true; T.glow.renderOrder = 3;
       return T;
     });
@@ -333,31 +644,130 @@ class VehView {
     tag(this.shadow, 'veh:shadow');
   }
   dispose() {
-    this.scene.remove(this.group);
-    for (const T of this.types) { for (const g of T.geo) g.dispose(); T.glow.geometry.dispose(); T.paint.dispose(); T.detail.dispose(); T.glow.dispose(); T.body?.dispose(); }
+    this.scene.remove(this.group); atmo.uVN.value = 0;
+    for (const T of this.types) { for (const g of T.geo) g.dispose(); T.geo.wheels?.dispose(); T.glow.geometry.dispose(); T.paint.dispose(); T.detail.dispose(); T.glow.dispose(); T.body?.dispose(); T.wheel?.dispose(); }
     this.shadow.geometry.dispose(); this.shadow.dispose(); this.matShadow.map.dispose();
-    for (const m of [this.matPaint, this.matDetail, this.matGlow, this.matShadow]) m.dispose();
+    for (const m of [this.matPaint, this.matDetail, this.matPaintM, this.matDetailM, this.matWheel, this.matWheelM, this.matGlow, this.matShadow]) m.dispose();
   }
   // `ext` = segundos de simulação desde o quadro do worker: cada veículo é adiantado pela velocidade dele
-  apply(f, ext) {
-    const { mat, col, sh, vel, shv } = f.bufs, night = f.night; let o = 0;
+  apply(f, ext, cam) {
+    const { mat, col, sh, vel, shv, sus } = f.bufs, night = f.night; let o = 0;
+    this.uExt.value = ext;
     this.types.forEach((T, ti) => {
       const nAll = f.cnt[ti * 2], nNear = f.cnt[ti * 2 + 1];
       if (nAll) {
-        put(T.paint.instanceMatrix, mat, vel, o, nAll, ext);
+        put(T.paint.instanceMatrix, mat, vel, o, nAll, ext, 4);
         const C = T.paint.instanceColor; C.array.set(col.subarray(o * 3, (o + nAll) * 3)); C.clearUpdateRanges(); C.addUpdateRange(0, nAll * 3); C.needsUpdate = true;
+        if (sus) { const S = T.sus; S.array.set(sus.subarray(o * 8, (o + nAll) * 8)); S.clearUpdateRanges(); S.addUpdateRange(0, nAll * 8); S.needsUpdate = true; }
       }
       o += nAll;
+      if (T.wheel) { T.wheel.count = nNear; T.wheel.visible = nNear > 0; }
       T.paint.count = T.glow.count = nAll; T.detail.count = nNear;
-      T.glow.visible = night > 0.02 && nAll > 0;
+      T.glow.visible = nAll > 0 && !!T.glowGeo.attributes.position;   // de dia: freio e setas
       T.paint.visible = nAll > 0; T.detail.visible = nNear > 0;
       if (T.body) { T.body.count = nAll; T.body.visible = nAll > 0; }
     });
-    this.matGlow.uniforms.uK.value = night * 1.6;
-    if (f.nSh) put(this.shadow.instanceMatrix, sh, shv, 0, f.nSh, ext);
+    const t = performance.now() / 1000;
+    GLOW_MATS.add(this.matGlow); this.matGlow.uniforms.uK.value = night * 1.6; this.matGlow.uniforms.uT.value = t;
+    this.lights(f, cam, night, t);
+    if (f.nSh) put(this.shadow.instanceMatrix, sh, shv, 0, f.nSh, ext, 4);
     this.shadow.count = f.nSh; this.shadow.visible = f.nSh > 0 && night < 0.9;
   }
 }
+
+// ILUMINAÇÃO DO AMBIENTE pelos veículos (atmosphere.js soma no chão, nas paredes e em tudo de material padrão): os
+// VL_MAX/2 veículos mais perto da câmera, à noite, dão cada um duas luzes — o facho dos faróis (com a seta da frente
+// em volta) e a traseira (lanterna, freio e seta). Mesma conta de pisca do shader das lentes (aL.x = ±(1 + fase)).
+const RED = [1, 0.05, 0.02], AMB = [1, 0.5, 0.04];   // distâncias e forças: TP (painel de trânsito, "Luzes dos veículos")
+// FAROL de cada veículo: tom (de halógeno quente a LED branco frio) e força (0,55 a 1,35) sorteados pela cor da
+// pintura, que já vem com uma variação contínua por carro — a mesma conta do shader das lentes (matGlow)
+const HT = [0, 0, 0], HA = [0, 0];
+const fr = (x) => x - Math.floor(x), sstep = (a, b, x) => { const t = Math.min(1, Math.max(0, (x - a) / (b - a))); return t * t * (3 - 2 * t); };
+function headTint(Cc, k) {
+  const r = Cc[k * 3], g = Cc[k * 3 + 1], b = Cc[k * 3 + 2];
+  const t = TP.vlTone * sstep(0.15, 0.85, fr(r * 997.1 + g * 613.7 + b * 439.3)), st = 0.95 + TP.vlVar * (2 * fr(r * 531.3 + g * 891.7 + b * 719.9) - 1);
+  HA[0] = TP.vlAim * 0.012 * (2 * fr(r * 271.9 + g * 157.3 + b * 829.1) - 1);   // regulagem: tangente para cima (±0,7°)
+  HA[1] = TP.vlAim * 0.018 * (2 * fr(r * 643.1 + g * 359.7 + b * 113.9) - 1);   // e para o lado (±1°)
+  HT[0] = 1 + (0.84 - 1) * t; HT[1] = 0.8 + (0.92 - 0.8) * t; HT[2] = 0.52 + (1 - 0.52) * t;
+  const m = (HT[0] + HT[1] + HT[2]) / 3;
+  for (let i = 0; i < 3; i++) HT[i] /= m;
+  return st;
+}
+// onde ficam faróis e lanternas na malha de luzes (aK 0 sem o facho no chão, e 1): z, altura e meia largura
+function lampPoints(g) {
+  const K = g.attributes.aK?.array, P = g.attributes.position?.array, o = { f: null, r: null }; if (!K) return o;
+  const s = [0, 0, 0, 0];                                   // setas: soma de |x| e quantos vértices, frente e trás
+  for (let i = 0; i < K.length; i++) {
+    const x = P[i * 3], y = P[i * 3 + 1], z = P[i * 3 + 2];
+    if (K[i] === 0 && y > 0.2) { const f = o.f ||= { z: -1e9, y: 0, n: 0, w: 0 }; f.z = Math.max(f.z, z); f.y += y; f.n++; f.w = Math.max(f.w, Math.abs(x)); }
+    else if (K[i] === 1) { const r = o.r ||= { z: 1e9, y: 0, n: 0, w: 0 }; r.z = Math.min(r.z, z); r.y += y; r.n++; r.w = Math.max(r.w, Math.abs(x)); }
+    else if (K[i] === 3 || K[i] === 4) { const b = z > 0 ? 0 : 2; s[b] += Math.abs(x); s[b + 1]++; }
+    else if (K[i] === 5 || K[i] === 6) { const d = o.sd ||= { x: 0, y: 0, z: 0, n: 0 }; d.x += Math.abs(x); d.y += y; d.z += z; d.n++; }
+  }
+  if (o.sd) { const d = o.sd; d.x /= d.n; d.y /= d.n; d.z /= d.n; }   // seta lateral (os dois lados são iguais)
+  for (const q of [o.f, o.r]) if (q) q.y /= q.n;
+  if (o.f) o.f.s = s[1] ? s[0] / s[1] : 0;                 // distância do meio da lâmpada da seta ao eixo do veículo
+  if (o.r) o.r.s = s[3] ? s[2] / s[3] : 0;
+  return o;
+}
+// candidatos: até VL_MAX veículos (pela distância). Perto (até TP.vlRear) cada um gasta duas luzes, farol e traseira;
+// longe só o farol (a lanterna ilumina poucos metros, de longe não se vê): cabem mais carros acesos ao fundo
+const VL_D = new Float32Array(VL_MAX), VL_T = new Int32Array(VL_MAX), VL_K = new Int32Array(VL_MAX);
+VehView.prototype.lights = function (f, cam, night, t) {
+  const U = atmo; let nV = 0;
+  if (cam && night > 0.02) {
+    const M = Math.min(VL_MAX, TP.vlCount), NEAR = TP.vlNear;
+    this.types.forEach((T, ti) => {
+      const n = T.paint.count; if (!n || !T.paint.visible || (!T.lp.f && !T.lp.r)) return;
+      const A = T.paint.instanceMatrix.array;
+      for (let k = 0; k < n; k++) {
+        const q = k * 16, dx = A[q + 12] - cam.x, dy = A[q + 13] - cam.y, dz = A[q + 14] - cam.z, d2 = dx * dx + dy * dy + dz * dz;
+        if (M === 0 || d2 > NEAR * NEAR || (nV === M && d2 >= VL_D[M - 1])) continue;
+        let j = nV < M ? nV++ : M - 1;
+        while (j > 0 && VL_D[j - 1] > d2) { VL_D[j] = VL_D[j - 1]; VL_T[j] = VL_T[j - 1]; VL_K[j] = VL_K[j - 1]; j--; }
+        VL_D[j] = d2; VL_T[j] = ti; VL_K[j] = k;
+      }
+    });
+  }
+  const P = U.uVP.value, D = U.uVD.value, C = U.uVC.value, O = U.uVO.value, SV = U.uVS.value; let n = 0;
+  // os: força da seta; ox: deslocamento da lâmpada dela ao longo de rt (o shader: rt = f × cima)
+  const put = (A, q, lx, ly, lz, r, spot, c, cs, o, os, ox) => {
+    const s = Math.hypot(A[q], A[q + 1], A[q + 2]) || 1;    // escala da instância (nascendo/sumindo): só a posição
+    P[n * 4] = A[q + 12] + A[q] * lx + A[q + 4] * ly + A[q + 8] * lz; P[n * 4 + 1] = A[q + 13] + A[q + 1] * lx + A[q + 5] * ly + A[q + 9] * lz;
+    P[n * 4 + 2] = A[q + 14] + A[q + 2] * lx + A[q + 6] * ly + A[q + 10] * lz; P[n * 4 + 3] = r;
+    const fs = spot < 0 ? -s : s;                           // traseira: facho para trás
+    D[n * 4] = A[q + 8] / fs; D[n * 4 + 1] = A[q + 9] / fs; D[n * 4 + 2] = A[q + 10] / fs; D[n * 4 + 3] = spot;
+    for (let i = 0; i < 3; i++) { C[n * 3 + i] = c[i] * cs; O[n * 4 + i] = o[i] * os; }
+    O[n * 4 + 3] = os > 0 ? ox || 1e-3 : 0;
+    SV[n * 4 + 3] = 0;
+    n++;
+  };
+  for (let i = 0; i < nV; i++) {
+    const T = this.types[VL_T[i]], k = VL_K[i], rear = T.lp.r && VL_D[i] < TP.vlRear * TP.vlRear;
+    if (n + (T.lp.f ? 1 : 0) + (rear ? 1 : 0) > TP.vlCount) break;
+    const A = T.paint.instanceMatrix.array, q = k * 16, S = T.sus.array, bl = S[k * 8 + 6], br = S[k * 8 + 7];
+    const on = bl !== 0 && ((t * 1.5 + Math.abs(bl)) % 1) < 0.5, fade = Math.min(1, Math.hypot(A[q], A[q + 1], A[q + 2]));
+    const sx = Math.sign(bl), sig = on ? TP.vlSig * night * fade : 0;   // lado da seta que pisca: + = lado +x do veículo
+    // rt = f × cima: de frente (f = +z local) aponta para −x; para trás (f = −z), para +x
+    if (T.lp.f) { const L = T.lp.f; const hst = headTint(T.paint.instanceColor.array, k);
+      put(A, q, 0, L.y, L.z + 0.25, TP.vlRange, 1 + Math.max(0, L.w - 0.12), HT, TP.vlHead * night * fade * hst * 0.89, AMB, sig, -sx * L.s);
+      if (HA[0] || HA[1]) {                                 // regulagem do farol deste carro: inclina o facho (f)
+        const j = (n - 1) * 4, fx = D[j], fz = D[j + 2], h = Math.hypot(fx, fz) || 1, rx = -fz / h, rz = fx / h;   // rt = f × cima
+        const gx = fx + rx * HA[1], gy = D[j + 1] + HA[0], gz = fz + rz * HA[1], gl = Math.hypot(gx, gy, gz);
+        D[j] = gx / gl; D[j + 1] = gy / gl; D[j + 2] = gz / gl;
+      }
+      // seta lateral do lado que pisca: luz própria, saindo da lâmpada para fora (lado +x local = −rt da frente)
+      const sd = T.lp.sd;
+      if (sig > 0 && sd) {
+        const j = (n - 1) * 4, lx = sx * sd.x;
+        SV[j] = A[q + 12] + A[q] * lx + A[q + 4] * sd.y + A[q + 8] * sd.z; SV[j + 1] = A[q + 13] + A[q + 1] * lx + A[q + 5] * sd.y + A[q + 9] * sd.z;
+        SV[j + 2] = A[q + 14] + A[q + 2] * lx + A[q + 6] * sd.y + A[q + 10] * sd.z; SV[j + 3] = -sx * TP.vlSide;
+      }
+    }
+    if (rear) { const L = T.lp.r; put(A, q, 0, L.y, L.z - 0.15, 16, -1 - Math.max(0, L.w - 0.1), RED, night * fade * (br ? TP.vlBrake : TP.vlTail), AMB, sig, sx * L.s); }   // facho para trás (−z): put vira a direção
+  }
+  U.uVN.value = n;
+};
 
 // ------------------------------------------------------------------------------------------------ trens (desenho)
 class TrainView {
@@ -513,7 +923,7 @@ function installPick(ctx) {
 // ------------------------------------------------------------------------------------------------ conjunto
 // A simulação roda no worker (life/sim-worker.js); aqui ficam as malhas, o painel e a ponte com o mundo.
 const life = { parts: new Set(), kinds: new Set(), ctx: null, region: null, originKey: '', syncT: 0, veh: null, furn: null, trains: null,
-  worker: null, busy: false, acc: 0, clk: 0, frame: null, spare: [], sent: new Map(), furnMsg: null, stats: null, sel: null, path: null, pickEl: null, frustum: new THREE.Frustum(), pm: new THREE.Matrix4(), planes: new Float32Array(24) };
+  worker: null, busy: false, acc: 0, clk: 0, frame: null, spare: [], sent: new Map(), obs: new Map(), furnMsg: null, stats: null, sel: null, path: null, pickEl: null, frustum: new THREE.Frustum(), pm: new THREE.Matrix4(), planes: new Float32Array(24) };
 const ORDER = ['veh', 'furn', 'trains'];
 // cada item liga e desliga sozinho; a parte (desenho) existe enquanto houver algum item dela ligado
 const PART = { cars: 'veh', motos: 'veh', bus: 'veh', trucks: 'veh', sig: 'furn', signs: 'furn', marks: 'furn', dbg: 'furn', rail: 'trains' };
@@ -533,6 +943,7 @@ function startWorker() {
     life.furn?.apply(m.sig, m.furnVer, m.night);
     life.sel = m.sel || null;
     if (life.pickWait && !--life.pickWait) life.picked = !!life.sel?.info?.pose; // clique acertou um veículo (placa não tem pose)
+    if (m.pk && life.dpick && m.pk.id === life.dpick.id) { life.dpick.hit = m.pk.hit; life.dpick.done = true; if (m.pk.park && life.dpick.park) parkedTake(life.dpick.park); }   // saiu da vaga: o estacionado some
     tripWatch();
   };
   post({ type: 'init', tp: { ...TP } });
@@ -559,17 +970,23 @@ function disable(kind) {
 // tamanho do raio escolhido e não do que a tela mostra. Quem já está lá só sai mais longe, para não ficar
 // entrando e saindo na borda.
 function syncChunks(world, f) {
-  const minZ = world.opts?.lifeZ ?? 16, seen = new Set(), add = [], remove = [], rIn = TP.radius + 400, rOut = TP.radius + 900, hot = world.hot;
+  const minZ = world.opts?.lifeZ ?? 16, seen = new Set(), add = [], remove = [], obs = [], rIn = TP.radius + 400, rOut = TP.radius + 900, hot = world.hot;
   const dist = (b, p) => Math.hypot(Math.max(b.x0 - p.x, 0, p.x - b.x0 - b.S), Math.max(b.z0 - p.z, 0, p.z - b.z0 - b.S));
   for (const c of world.visible) {
     if (c.z < minZ || !c.net || !c.net.length) continue;
     const b = c.box, had = life.sent.has(c.key);
     if (dist(b, f) > (had ? rOut : rIn) && !hot.some((p) => dist(b, p) < (had ? 800 : 400))) continue; // fora da área viva e longe do caminho do veículo acompanhado
     seen.add(c.key);
+    const ob = life.obs.get(c.key);   // prédios, muros, postes, árvores, plantas e carros estacionados (colisão do modo dirigir livre): mensagem à parte, para não refazer a rede
+    const pk = c.parked ? parkedObsKey() : '';
+    if (!ob || ob.w !== c.walls || ob.p !== c.lights || ob.t !== c.trees || ob.k !== c.trunks || ob.s !== c.shrubs || ob.g !== c.garden || ob.pc !== c.parked || ob.pk !== pk) {
+      life.obs.set(c.key, { w: c.walls, p: c.lights, t: c.trees, k: c.trunks, s: c.shrubs, g: c.garden, pc: c.parked, pk });
+      obs.push({ key: c.key, box: { x0: c.box.x0, z0: c.box.z0 }, walls: c.walls || null, lights: c.lights || null, trees: c.trees || null, trunks: c.trunks || null, shrubs: c.shrubs || null, garden: c.garden || null, parked: pk ? parkedBoxes(c) : null });
+    }
     if (life.sent.get(c.key) !== c.net) { life.sent.set(c.key, c.net); add.push({ key: c.key, z: c.z, box: { x0: c.box.x0, z0: c.box.z0, S: c.box.S }, net: c.net }); }
   }
-  for (const k of life.sent.keys()) if (!seen.has(k)) { life.sent.delete(k); remove.push(k); }
-  if (add.length || remove.length) post({ type: 'chunks', add, remove }); // copiados: o bloco continua com a rede dele
+  for (const k of life.sent.keys()) if (!seen.has(k)) { life.sent.delete(k); life.obs.delete(k); remove.push(k); }
+  if (add.length || remove.length || obs.length) post({ type: 'chunks', add, remove, obs }); // copiados: o bloco continua com a rede dele
 }
 // MAPA ADIANTADO PARA O VEÍCULO ACOMPANHADO (seguindo ou de dentro dele): o caminho que ele já planejou, e mais um
 // trecho reto além do fim (o plano acaba onde a rede carregada acaba), viram pontos de interesse do mundo — os
@@ -662,7 +1079,7 @@ function tick(kind, ctx, dt) {
   if (world.K == null) return;
   const ok = world.lng0 + ',' + world.lat0;
   if (ok !== life.originKey) { // cenário novo: outra cidade, outras regras
-    life.originKey = ok; life.region = regionOf(world.lat0, world.lng0); life.sent.clear(); life.furnMsg = null; life.stats = null; life.sel = null; life.syncT = 0; if (life.frame) { life.spare.push(life.frame.bufs); life.frame = null; }
+    life.originKey = ok; life.region = regionOf(world.lat0, world.lng0); life.sent.clear(); life.obs.clear(); life.furnMsg = null; life.stats = null; life.sel = null; life.syncT = 0; if (life.frame) { life.spare.push(life.frame.bufs); life.frame = null; }
     for (const p of ORDER) if (life[p]) { life[p].dispose(); life[p] = null; }
     post({ type: 'origin', lat: world.lat0, lng: world.lng0 });
     if (life.trip?.sent) life.trip = null; // a viagem era do cenário anterior
@@ -680,7 +1097,10 @@ function tick(kind, ctx, dt) {
   // desenha TODO quadro da tela, a partir do último quadro do worker adiantado até agora: o movimento fica liso
   // mesmo quando a simulação anda mais devagar que a tela (muitos veículos, rede sendo refeita)
   const f = life.frame; // o relógio deste quadro já andou (trafficFrame, no começo do quadro)
-  if (f) { const ext = extOf(f); life.veh?.apply(f, ext); life.trains?.apply(f, ext); }
+  const ext = f ? extOf(f) : 0;
+  if (f) { life.veh?.apply(f, ext, ctx.camera.position); life.trains?.apply(f, ext); }
+  try { soundVolume(TP.soundVol); soundFrame(f, life.wait ? 0 : ext, ctx.camera, dt, world.heightAt?.(ctx.camera.position.x, ctx.camera.position.z) ?? 0); }   // som: a câmera é o ouvinte
+  catch (err) { if (!life.sndErr) { life.sndErr = true; console.error('som do trânsito', err); } }   // o som nunca derruba o quadro
   if (life.wait) return; // veículo seguido na borda do mapa: tudo parado (o desenho também) até a rede de lá chegar
   if (life.busy) return; // o worker ainda está no passo anterior: o tempo fica para o próximo
   const h = ctx.hour ? ctx.hour() : 12, cam = ctx.camera.position, focus = viewFocus(ctx), sunY = ctx.sunDir ? ctx.sunDir.y : 1;
@@ -711,6 +1131,9 @@ export const lifeLayers = [
 ];
 
 /** depuração do trânsito por cima do 3D (semáforos ao vivo, PARE, preferência…): ligada pela camada "Mapa das vias" */
+/** som do trânsito (life/sound.js): toca enquanto houver algum item de trânsito ligado */
+export const soundLayer = { id: 'life-sound', group: 'Trânsito', name: 'Som', desc: 'motores, pneus, buzinas, ar do freio e trens, em 3D a partir da câmera (volume no painel de trânsito, grupo Som; G buzina dirigindo)', default: true, enable: () => { try { soundEnable(); } catch (e) { console.error('som do trânsito', e); } }, disable: () => { try { soundDisable(); } catch (e) { console.error('som do trânsito', e); } } };
+export { soundHorn, soundUnlock, soundState } from './sound.js';
 export const trafficDebug = { enable: (ctx) => enable('dbg', ctx), disable: () => disable('dbg'), update: (ctx, dt) => tick('dbg', ctx, dt) };
 
 // ------------------------------------------------------------------------------------------------ painel de controle
@@ -722,6 +1145,7 @@ export function setTraffic(id, v) {
   TP[id] = d.type === 'bool' ? !!v : Math.min(d.max, Math.max(d.min, +v));
   try { localStorage.setItem(TP_STORE, JSON.stringify(TP)); } catch { /* sem armazenamento */ }
   post({ type: 'tp', id, v: TP[id] });
+  if (d.group === 'Luzes dos veículos') applyLights();
   if (d.world && life.ctx) life.ctx.world.setOption('lifeZ', TP.netZ); // blocos refeitos aos poucos com (ou sem) a rede
 }
 export function resetTraffic() { for (const d of TP_DEFS) setTraffic(d.id, d.def); }
@@ -760,6 +1184,29 @@ function tripWatch() {
     tr.coords = r.coords; tripLine(tr, world); post({ type: 'trip', pts: tr.xz, keep: true });
   }).catch((e) => console.warn('[viagem] caminho novo:', e.message)).finally(() => { tr.busy = false; tr.offT = performance.now(); });
 }
+// MODO DIRIGIR (app.js). O clique do botão direito pergunta ao worker se há um veículo ali (pick «soft»: só troca o
+// escolhido se acertar um); a resposta chega no quadro seguinte e o app decide: dirigir, ou o menu do ponto.
+let dpickId = 0;
+/** botão direito em (clientX, clientY): manda o raio; false = sem trânsito ligado (não haverá resposta) */
+export function trafficDrivePick(clientX, clientY) {
+  const ctx = life.ctx; if (!life.worker || !ctx || !life.parts.has('veh')) return false;
+  const el = ctx.renderer.domElement, r = el.getBoundingClientRect(), ray = new THREE.Raycaster();
+  ray.setFromCamera(new THREE.Vector2(((clientX - r.left) / r.width) * 2 - 1, -((clientY - r.top) / r.height) * 2 + 1), ctx.camera);
+  const o = ray.ray.origin, d = ray.ray.direction;
+  // carro estacionado no raio: vai junto; o worker fica com o que está mais perto (ele ou um veículo andando)
+  const pk = parkedPick(o, d), park = pk && { t: pk.t, x: pk.x, y: pk.y, z: pk.z, yaw: pk.yaw, type: pk.type, col: pk.col };
+  life.dpick = { id: ++dpickId, x: clientX, y: clientY, done: false, hit: false, t: performance.now(), park: pk };
+  post({ type: 'pick', o: [o.x, o.y, o.z], d: [d.x, d.y, d.z], soft: true, id: dpickId, park });
+  return true;
+}
+/** a resposta do clique acima, uma vez só: { hit, x, y } (hit = há um veículo ali, e ele já é o escolhido); null enquanto não chega */
+export function trafficTakeDrivePick() {
+  const p = life.dpick; if (!p) return null;
+  if (!p.done && performance.now() - p.t < 1500) return null; // sem resposta em 1,5 s (simulação parada): vale como «nada ali»
+  life.dpick = null; return p;
+}
+/** comando do modo dirigir para o veículo escolhido: { on }, { thr }, { turn }, { lane } (ver Sim.drive em sim.js) */
+export function trafficDrive(cmd) { post({ type: 'drive', ...cmd }); }
 /** um clique acabou de escolher um veículo (true uma vez só, no quadro em que a escolha chega do worker) */
 export function trafficTakePick() { const p = !!life.picked; life.picked = false; return p; }
 export function trafficSelected() { return life.sel?.info || null; }
@@ -769,13 +1216,14 @@ export function trafficRoute() {
   const s = life.sel, ti = s?.info?.trip, tr = life.trip; if (!s?.info?.pose) return null;
   const ahead = [], q = s.pts;
   if (q) for (let i = (s.nPast || 0) * 3; i < q.length; i += 3) ahead.push(q[i], q[i + 2]);
-  return { ver: s, ahead, trip: ti && tr?.xz ? { xz: tr.xz, cum: tr.cum, s: ti.s } : null };
+  return { ver: s, ahead, trip: ti && tr?.xz ? { xz: tr.xz, cum: tr.cum, s: ti.s } : null, drive: s.info.drive || null };
 }
 /** onde está agora o veículo escolhido, adiantado como o desenho dele: { x, y, z, yaw, g (rampa), v, L, kind } ou null */
 export function trafficSelectedPose() {
   const i = life.sel?.info, p = i?.pose, f = life.frame; if (!p) return null;
-  const ext = f ? extOf(f) : 0, d = (p[5] * ext) / Math.hypot(1, p[4]);
-  return { x: p[0] + Math.sin(p[3]) * d, y: p[1] + p[4] * d, z: p[2] + Math.cos(p[3]) * d, yaw: p[3], g: p[4], v: p[5], L: p[6], kind: i.kind };
+  // como o desenho (put): em arco, pelo giro do rumo p[7] — a câmera que segue o carro não dá tranco na curva
+  const ext = f ? extOf(f) : 0, d = (p[5] * ext) / Math.hypot(1, p[4]), th = (p[7] || 0) * ext, k = Math.abs(th) > 1e-4 ? Math.sin(th / 2) / (th / 2) : 1, ym = p[3] + th / 2;
+  return { x: p[0] + Math.sin(ym) * d * k, y: p[1] + p[4] * d, z: p[2] + Math.cos(ym) * d * k, yaw: p[3] + th, g: p[4], v: p[5], L: p[6], kind: i.kind };
 }
 /** números do último quadro do worker */
 export function trafficStats() {

@@ -36,10 +36,25 @@ export const atmo = {
   uSunTint: { value: new THREE.Vector3(1, 1, 1) },        // radiância de uma superfície branca ao sol
   uSkyAmb: { value: new THREE.Vector3(0.4, 0.45, 0.55) }, // idem, só com a luz do céu
   uReflect: { value: 0 },       // reflexos em vidro e água (0 = desligados)
-  uNight: { value: 0 },         // 0 = dia, 1 = noite fechada (estrelas, lua)
+  uNight: { value: 0 },         // 0 = dia, 1 = noite fechada (estrelas, sem lua)
   uLamp: { value: 0 },          // janelas: 0 de dia, sobe no pôr do sol
   uWin: { value: 0 },           // camada "Janelas à noite"
+  uPaint: { value: 1 },         // brilho da lataria (painel de trânsito)
+  // luzes dos veículos mais perto da câmera (life.js, VehView.lights), só à noite: até VL_MAX luzes, cada uma com
+  // posição e alcance (uVP), direção do facho e o tipo dele — 1 + meia distância entre os faróis = farol, −(1 + meia distância entre as lanternas) traseira, 0 sem facho (uVD), cor do facho (uVC) e a seta (uVO: cor e, em w, o deslocamento da lâmpada dela para o lado, ao longo de rt; 0 = apagada)
+  uVN: { value: 0 },
+  uVP: { value: new Float32Array(120 * 4) }, uVD: { value: new Float32Array(120 * 4) },
+  uVC: { value: new Float32Array(120 * 3) }, uVO: { value: new Float32Array(120 * 4) },
+  // seta lateral acesa do veículo da luz i (só nas luzes da frente): xyz = posição da lâmpada; w = força relativa,
+  // com o sinal dizendo para que lado ela aponta (> 0 = +rt, < 0 = −rt); 0 = apagada
+  uVS: { value: new Float32Array(120 * 4) },
+  // postes acesos mais perto da câmera (lighting.js): até SL_MAX, xyz = vidro da luminária; a luz só desce
+  uSLN: { value: 0 }, uSLP: { value: new Float32Array(32 * 3) }, uSLC: { value: new THREE.Vector3() },
 };
+export const SL_MAX = 32;
+export const VL_MAX = 120;
+// postes (layers/lighting.js): força e distância, do painel de trânsito
+export const SLP = { I: 100, near: 260 };
 {
   const t = new THREE.DataTexture(new Uint16Array(LW * LH * 4), LW, LH, THREE.RGBAFormat, THREE.HalfFloatType);
   t.wrapS = THREE.RepeatWrapping; t.wrapT = THREE.ClampToEdgeWrapping;
@@ -52,7 +67,7 @@ const GLSL = /* glsl */ `
 uniform vec3 uSunDir;
 uniform vec2 uCloudOff;
 uniform float uCloudEvo, uRain;
-uniform float uTime, uCloudCover, uCloudY, uCloudShadow, uAtmoFog, uFogBase, uFogFar, uSkyOn, uReflect, uNight, uLamp, uWin;
+uniform float uTime, uCloudCover, uCloudY, uCloudShadow, uAtmoFog, uFogBase, uFogFar, uSkyOn, uReflect, uNight, uLamp, uWin, uPaint;
 uniform vec3 uHorizon, uZenith, uSunTint, uSkyAmb;
 uniform sampler2D uSkyLUT;
 
@@ -169,6 +184,98 @@ const LIGHTS_BEGIN = LB.slice(0, dirA) + /* glsl */ `
   directLight.color *= aCloudShadow();
   RE_Direct( directLight, geometryPosition, geometryNormal, geometryViewDir, geometryClearcoatNormal, material, reflectedLight );
 #endif
+// FARÓIS, LANTERNAS, FREIO E SETAS dos veículos: o farol é um facho baixo (aberto ±20° para os lados, do chão a
+// ~5 m até um pouco acima do eixo — ilumina o asfalto adiante e só a parte de baixo das paredes); lanterna, freio
+// e seta, facho aberto e difuso de alcance curto. Queda com o quadrado da distância e janela suave até o alcance.
+#if defined( RE_Direct )
+if ( uVN > 0 || uSLN > 0 ) {
+  vec3 vlN = inverseTransformDirection( geometryNormal, viewMatrix ), vlE = vec3( 0.0 );
+  // POSTES: a luminária só joga luz para baixo — cheia até ~45° da vertical e borda bem suave até ~87° (nada no horizonte
+  // nem para cima); queda com o quadrado da distância, alcance de 30 m
+  for ( int i = 0; i < 32; i++ ) {
+    if ( i >= uSLN ) break;
+    vec3 d = uSLP[ i ] - vAtmoWP;
+    float d2 = dot( d, d );
+    if ( d2 >= 900.0 || d.y <= 0.0 ) continue;
+    float il = inversesqrt( max( d2, 1e-4 ) );
+    float ndl = dot( vlN, d * il ); if ( ndl <= 0.0 ) continue;
+    float cv = d.y * il;
+    float w = 1.0 - d2 / 900.0;
+    vlE += uSLC * ( smoothstep( 0.05, 0.7, cv ) * ndl * w * w / max( d2, 4.0 ) );
+  }
+  for ( int i = 0; i < 120; i++ ) {
+    if ( i >= uVN ) break;
+    vec3 d = uVP[ i ].xyz - vAtmoWP; float d2 = dot( d, d ), r2 = uVP[ i ].w * uVP[ i ].w;
+    // SETA LATERAL: lâmpada pequena no flanco, facho aberto para o lado de fora, fraco e de alcance curto (6 m)
+    vec4 sv = uVS[ i ];
+    if ( sv.w != 0.0 ) {
+      vec3 ds = sv.xyz - vAtmoWP; float s2 = dot( ds, ds );
+      if ( s2 < 36.0 ) {
+        float nl = dot( vlN, ds * inversesqrt( max( s2, 1e-4 ) ) );
+        vec3 sf = uVD[ i ].xyz, srt = normalize( cross( sf, vec3( 0.0, 1.0, 0.0 ) ) ), so = srt * sign( sv.w );
+        vec3 sq = -ds; float qo = dot( sq, so );
+        if ( nl > 0.0 && qo > 0.05 * sqrt( s2 ) ) {
+          float v = sq.y / qo, h = dot( sq, sf ) / qo;
+          float ps = v < -0.25 ? pow( 0.25 / -v, 1.5 ) : 1.0;
+          float ws = 1.0 - s2 / 36.0;
+          vlE += uVO[ i ].rgb * ( abs( sv.w ) * ( 1.0 - smoothstep( 0.7, 2.2, abs( h ) ) ) * ps * smoothstep( -4.0, -1.2, v ) * ( 1.0 - smoothstep( 0.1, 0.7, v ) ) * nl * ws * ws / max( s2, 2.0 ) );
+        }
+      }
+    }
+    if ( d2 >= r2 ) continue;
+    vec3 l = d * inversesqrt( max( d2, 1e-4 ) );
+    float ndl = dot( vlN, l ); if ( ndl <= 0.0 ) continue;
+    vec3 e = vec3( 0.0 );
+    float tp = uVD[ i ].w;
+    if ( abs( tp ) > 0.5 ) {
+      vec3 f = uVD[ i ].xyz, rt = normalize( cross( f, vec3( 0.0, 1.0, 0.0 ) ) ), up = cross( rt, f );
+      vec3 q = -d;                                                   // da lâmpada até o ponto
+      float qf = dot( q, f );
+      if ( qf > 0.05 * sqrt( d2 ) ) {
+        float v = dot( q, up ) / qf;                                 // tangente do ângulo para cima
+        // SETA: o mesmo facho da lanterna (aberto e difuso), na direção desta luz, saindo só da lâmpada da seta que
+        // pisca (uVO.w = deslocamento dela para o lado, ao longo de rt; 0 = apagada)
+        if ( uVO[ i ].w != 0.0 ) {
+          float hs = ( dot( q, rt ) - uVO[ i ].w ) / qf;
+          float ps = v < -0.25 ? pow( 0.25 / -v, 1.5 ) : 1.0;
+          e += uVO[ i ].rgb * ( 1.0 - smoothstep( 0.7, 2.2, abs( hs ) ) ) * ps * smoothstep( -4.0, -1.2, v ) * ( 1.0 - smoothstep( 0.1, 0.7, v ) );
+        }
+        if ( tp > 0.5 ) {
+          // FAROL (facho baixo, regra ECE R112): um facho por farol (tp − 1 = meia distância
+          // entre eles), cada um abre pouco — ~±9° de força cheia, some a ~±21°. LONGE: corte de cima ~1% abaixo da linha do
+          // farol (o regulamento mira 25 cm abaixo a 25 m), sem luz acima da linha do farol (o corte vai de ~1,1° abaixo a ~0,6° acima, macio); de frente até ~3,5° abaixo do
+          // eixo, força cheia; mais para baixo cai com (0,06/|v|)^2,5 e o chão fica quase igual de 1,5 m a ~12 m.
+          // PERTO (campo próximo: a uns poucos metros o facho ainda não se formou — o refletor inteiro brilha e
+          // espalha): a 1 m o facho cobre ~1 m de altura, do chão até ~35 cm acima do farol, e vai se fechando no
+          // facho de longe até ~3 m
+          // dois faróis, cada um com o seu facho (em ±(tp − 1) ao longo de rt): perto, duas manchas separadas;
+          // longe, os dois se sobrepõem num facho só
+          float qr = dot( q, rt ), hw = tp - 1.0;
+          // bordas macias perto: além do ângulo, uma faixa de ~0,2 m de penumbra (o refletor não é um ponto) — de
+          // perto a borda em metros não fica fina como um recorte; longe o termo some e vale o ângulo
+          float iqf = 1.0 / qf, e0 = max( 0.16 - 0.05 * iqf, 0.06 ), e1 = 0.38 + 0.25 * iqf;
+          float hl = 0.5 * ( ( 1.0 - smoothstep( e0, e1, abs( qr - hw ) * iqf ) ) + ( 1.0 - smoothstep( e0, e1, abs( qr + hw ) * iqf ) ) );
+          float nf = 1.0 - smoothstep( 1.0, 3.0, qf ), iq = iqf * iqf;
+          float pv = v < -0.06 ? pow( 0.06 / -v, 2.5 ) : 1.0;
+          pv = mix( pv, max( pv, 0.12 ), nf );
+          float top = 1.0 - smoothstep( -0.02 + 0.3 * iq - 0.04 * iqf, 0.01 + 0.45 * iq + 0.06 * iqf, v );
+          e += uVC[ i ] * hl * pv * smoothstep( -1.6, -0.75, v ) * top;
+        } else {
+          float h = max( abs( dot( q, rt ) ) - ( -tp - 1.0 ), 0.0 ) / qf;
+          // traseira (lanterna e freio): o mesmo jeito de facho, virado para trás e bem mais aberto e difuso — sai da
+          // largura das duas lanternas (−tp − 1 = meia distância entre elas) e abre ~±60° para os lados, do chão logo
+          // atrás do para-choque até um pouco acima da lente, sem borda marcada
+          float pv = v < -0.25 ? pow( 0.25 / -v, 1.5 ) : 1.0;
+          e += uVC[ i ] * ( 1.0 - smoothstep( 0.7, 2.2, abs( h ) ) ) * pv * smoothstep( -4.0, -1.2, v ) * ( 1.0 - smoothstep( 0.1, 0.7, v ) );
+        }
+      }
+    }
+    float w = 1.0 - d2 / r2;
+    vlE += e * ( ndl * w * w / max( d2, 2.0 ) );                     // sem ponto estourado colado na lâmpada
+  }
+  reflectedLight.directDiffuse += vlE * BRDF_Lambert( material.diffuseColor );
+}
+#endif
 
 ` + LB.slice(dirB);
 
@@ -180,6 +287,33 @@ const LIGHTS_BEGIN = LB.slice(0, dirA) + /* glsl */ `
 // por isso o reflexo "quebra" de janela em janela. À noite parte delas acende.
 // Água: reconhecida pela cor pintada; ondulação leve na normal.
 const REFLECT = /* glsl */ `
+#ifdef A_PAINT
+// LATARIA dos veículos (life.js, parked.js): verniz brilhante por cima da cor — reflete o céu, as nuvens e o chão
+// pela regra de Fresnel (pouco de frente, quase espelho em ângulo rasante), mais o brilho do sol (só onde bate
+// sol) e, à noite, o ponto de luz dos postes mais perto. A_PAINT = força (lataria 1, vidro e acabamento menos).
+{
+  vec3 pV = vAtmoWP - cameraPosition; pV /= max(length(pV), 1e-3);
+  vec3 pN = normalize(inverseTransformDirection(normal, viewMatrix));
+  vec3 R = reflect(pV, pN);
+  float kp = float(A_PAINT), pm = step(0.75, kp);   // pm: lataria (verniz forte, quase espelho); o resto, verniz leve
+  kp *= uPaint;
+  float f0 = mix(0.16, 0.34, pm), fres = f0 + (1.0 - f0) * pow(1.0 - clamp(dot(-pV, pN), 0.0, 1.0), mix(4.0, 3.0, pm));
+  float lit = step(0.0, dot(pN, uSunDir)) * aCloudShadow();
+  #if defined( USE_SHADOWMAP ) && NUM_DIR_LIGHT_SHADOWS > 0
+  if (lit > 0.0 && receiveShadow) lit *= aSunShadow();
+  #endif
+  float sd = max(dot(R, uSunDir), 0.0);
+  vec3 spec = uSunTint * lit * (pow(sd, 1500.0) * 60.0 + pow(sd, 120.0) * 1.5 + pow(sd, 12.0) * 0.12);
+  for (int i = 0; i < 8; i++) {
+    if (i >= uSLN) break;
+    vec3 dl = uSLP[i] - vAtmoWP; float l2 = dot(dl, dl);
+    if (l2 > 900.0) continue;
+    float sl = max(dot(R, dl * inversesqrt(l2)), 0.0);
+    spec += uSLC * (pow(sl, 600.0) * 6.0 + pow(sl, 40.0) * 0.15) / max(l2, 4.0);
+  }
+  gl_FragColor.rgb = mix(gl_FragColor.rgb, aReflEnv(vAtmoWP, R), min(fres * kp, 0.97)) + spec * (0.5 + 0.5 * fres) * kp * (1.0 + pm);
+}
+#endif
 #ifdef A_WINDOWS
 // camada "Arquitetura procedural": vArc = [largura da janela no vão, base, topo (frações do andar), código].
 // De dia o vidro, a moldura, a porta e a linha de laje são pintados aqui, na mesma grade vWin das luzes da noite.
@@ -343,6 +477,9 @@ const GRASS = `
       }
     }
 #endif
+    // à noite o gramado fica escuro: a luz ambiente (céu + luz rebatida pela cidade) entra cheia na face virada para
+    // cima e o verde claro dele saltava mais que o asfalto e as paredes. O poste e o farol continuam iluminando
+    g *= 1.0 - 0.65 * uNight;
     diffuseColor.rgb = mix(c, g, gm);
   }
 }
@@ -434,7 +571,7 @@ THREE.Material.prototype.onBeforeCompile = function (shader, renderer) {
   vAtmoWP = (modelMatrix * vec4(transformed, 1.0)).xyz;
 #endif`);
   shader.fragmentShader = shader.fragmentShader
-    .replace('#include <common>', `#include <common>\nvarying vec3 vAtmoWP;\n#ifdef A_WINDOWS\nvarying vec4 vWin;\nvarying vec4 vArc;\n#endif\n#ifdef A_CANOPY\nvarying float vCanH;\n#endif\n${GLSL}
+    .replace('#include <common>', `#include <common>\nvarying vec3 vAtmoWP;\nuniform int uVN;\nuniform vec4 uVP[120], uVD[120];\nuniform vec3 uVC[120];\nuniform vec4 uVO[120], uVS[120];\nuniform int uSLN;\nuniform vec3 uSLP[32];\nuniform vec3 uSLC;\n#ifdef A_WINDOWS\nvarying vec4 vWin;\nvarying vec4 vArc;\n#endif\n#ifdef A_CANOPY\nvarying float vCanH;\n#endif\n${GLSL}
 float aCloudShadow() {
   if (uCloudShadow <= 0.0) return 1.0;
   float t = (uCloudY - vAtmoWP.y) / max(uSunDir.y, 0.1);
@@ -476,7 +613,7 @@ void main() {
       float d = length(q - c - 0.2 - 0.6 * fract(vec3(h * 17.0, h * 91.0, h * 53.0)));
       col += vec3(0.85, 0.92, 1.0) * step(0.985, h) * smoothstep(0.3, 0.0, d) * fract(h * 311.0) * 1.6 * uNight * smoothstep(0.0, 0.25, rd.y);
     }
-    // disco do sol — ou da lua, à noite — (~0,5°) com escurecimento da borda
+    // disco do sol (~0,5°) com escurecimento da borda (à noite uSunTint ≈ 0: some)
     float disk = smoothstep(0.99990, 0.99994, sd);
     if (disk > 0.0) {
       float r = clamp((1.0 - sd) / (1.0 - 0.99990), 0.0, 1.0);
@@ -521,8 +658,8 @@ void main() {
 // O céu físico também acerta a cor das luzes: sol filtrado pelo ar e luz azulada do céu, na mesma conta.
 // A escala é fixa (o sol de referência das 10 h fica com a claridade do projeto); ao longo do dia o sol baixa,
 // avermelha e some pela conta física. A "pupila" (adapt) abre quando escurece, como o olho ou a câmera fariam.
-// À noite entram a lua (luz direcional fria), o céu noturno e o clarão da cidade.
-const NIGHT_SKY = [0.00022, 0.00036, 0.0008], MOON = [0.0045, 0.0056, 0.0075], CITY = [0.0016, 0.0015, 0.0014];
+// À noite entram só o céu noturno e o clarão da cidade (sem lua: a noite é escura).
+const NIGHT_SKY = [0.00022, 0.00036, 0.0008], CITY = [0.0016, 0.0015, 0.0014];
 let skyState = null;
 function applyPhysicalSky(ctx, force) {
   const { sunDir, lightDir, camera, sun, hemi } = ctx;
@@ -553,10 +690,11 @@ function finishSky(ctx, { data, eSky, T }) {
   const { lightDir, sun, hemi } = ctx;
   const s = skyState, oc = atmo.uOvercast.value;
   const night = atmo.uNight.value;
-  const Tl = T.map((c, i) => c + MOON[i] * night);                       // luz direta: sol de dia, lua à noite
+  const Tl = T;                                                          // luz direta: só o sol (noite sem lua)
   for (let c = 0; c < 3; c++) eSky[c] += (NIGHT_SKY[c] * Math.PI + CITY[c]) * night;
   const E0 = lum(Tl) * Math.max(lightDir.y, 0) + lum(eSky);
-  const k = s.k0 * Math.min(10, Math.max(1, (s.Eref / Math.max(E0, 1e-6)) ** 0.55));
+  // a pupila abre no crepúsculo, mas não transforma a noite em dia: no escuro fechado ela abre pouco
+  const k = s.k0 * Math.min(10 - 7 * night, Math.max(1, (s.Eref / Math.max(E0, 1e-6)) ** 0.55));
   const tex = atmo.uSkyLUT.value;
   // encoberto: o céu vira cinza (a nuvem espalha todas as cores igual) e mais escuro
   const grey = 0.85 * oc, dark = 1 - 0.45 * oc, hz = [0, 0, 0], v = [0, 0, 0];

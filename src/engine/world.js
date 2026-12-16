@@ -481,6 +481,7 @@ export class World {
     c.N = msg.N; c.S = msg.S; c.heights = msg.ground.pos;
     c.net = msg.net || null; // camada "Vida" (life/life.js)
     c.parked = msg.parked || null; // camada "Carros estacionados" (life/parked.js)
+    c.walls = msg.walls || null; c.trees = msg.trees || null; c.trunks = msg.trunks || null; c.shrubs = msg.shrubs || null; c.garden = msg.garden || null; // prédios, muros, árvores e plantas: colisão do modo dirigir livre (life/sim.js)
     c.lights = msg.lights || null; c.wires = msg.wires || null; // camada "Iluminação pública" (layers/lighting.js)
     c.ground = ground;
     if (msg.walk) {

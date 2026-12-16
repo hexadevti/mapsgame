@@ -48,12 +48,17 @@ export function initMinimap({ world }) {
     map.on('load', () => {
       for (const l of map.getStyle().layers) if (l.type === 'fill-extrusion') map.setLayoutProperty(l.id, 'visibility', 'none'); // de cima, prédios em 3D só atrapalham
       const empty = { type: 'FeatureCollection', features: [] };
-      for (const id of ['mm-done', 'mm-trip', 'mm-ahead', 'mm-dest']) map.addSource(id, { type: 'geojson', data: empty });
+      for (const id of ['mm-done', 'mm-trip', 'mm-ahead', 'mm-dest', 'mm-alt', 'mm-int', 'mm-tip']) map.addSource(id, { type: 'geojson', data: empty });
       const round = { 'line-cap': 'round', 'line-join': 'round' };
       map.addLayer({ id: 'mm-done', type: 'line', source: 'mm-done', layout: round, paint: { 'line-color': '#8a94a6', 'line-width': 4, 'line-opacity': 0.8 } });
       map.addLayer({ id: 'mm-trip-case', type: 'line', source: 'mm-trip', layout: round, paint: { 'line-color': '#0b3d91', 'line-width': 8 } });
       map.addLayer({ id: 'mm-trip', type: 'line', source: 'mm-trip', layout: round, paint: { 'line-color': '#4a90ff', 'line-width': 5 } });
       map.addLayer({ id: 'mm-ahead', type: 'line', source: 'mm-ahead', layout: round, paint: { 'line-color': '#ffd23a', 'line-width': 3.5 } });
+      // MODO DIRIGIR: a conversão pedida com a seta (verde, com a ponta) e as outras saídas daquele lado (tracejadas)
+      map.addLayer({ id: 'mm-alt', type: 'line', source: 'mm-alt', layout: round, paint: { 'line-color': '#0d5c2a', 'line-width': 4, 'line-opacity': 0.75, 'line-dasharray': [0.6, 1.6] } });
+      map.addLayer({ id: 'mm-int-case', type: 'line', source: 'mm-int', layout: round, paint: { 'line-color': '#0a3d1c', 'line-width': 9 } });
+      map.addLayer({ id: 'mm-int', type: 'line', source: 'mm-int', layout: round, paint: { 'line-color': '#2fe36b', 'line-width': 5.5 } });
+      map.addLayer({ id: 'mm-tip', type: 'fill', source: 'mm-tip', paint: { 'fill-color': '#2fe36b', 'fill-outline-color': '#0a3d1c' } });
       map.addLayer({ id: 'mm-dest', type: 'circle', source: 'mm-dest', paint: { 'circle-radius': 7, 'circle-color': '#e53935', 'circle-stroke-color': '#fff', 'circle-stroke-width': 2.5 } });
       ready = true; lastVer = null;
     });
@@ -72,6 +77,19 @@ export function initMinimap({ world }) {
       done = [...tripLL.slice(0, i), me]; rem = [me, ...tripLL.slice(i)];
       dest = [{ type: 'Feature', geometry: { type: 'Point', coordinates: tripLL[tripLL.length - 1] }, properties: {} }];
     }
+    // seta do modo dirigir: o caminho da conversão, com a ponta (triângulo, em metros do mundo) no fim
+    const dv = r.drive, it = dv && dv.int, ic = [], tip = [], alts = [];
+    if (it && it.length >= 4) {
+      for (let i = 0; i < it.length; i += 2) ic.push(ll(it[i], it[i + 1]));
+      const n = it.length, x = it[n - 2], z = it[n - 1], k = 2 ** (16.5 - zoom) * 9;   // ponta de tamanho ~constante na tela
+      let dx = x - it[n - 4], dz = z - it[n - 3]; const l = Math.hypot(dx, dz) || 1; dx /= l; dz /= l;
+      const ring = [ll(x + dx * k * 1.5, z + dz * k * 1.5), ll(x - dz * k, z + dx * k), ll(x + dz * k, z - dx * k)]; ring.push(ring[0]);
+      tip.push({ type: 'Feature', geometry: { type: 'Polygon', coordinates: [ring] }, properties: {} });
+      for (const a of dv.alts || []) { const c = []; for (let i = 0; i < a.length; i += 2) c.push(ll(a[i], a[i + 1])); alts.push({ type: 'Feature', geometry: { type: 'LineString', coordinates: c }, properties: {} }); }
+    }
+    map.getSource('mm-int').setData(line(ic));
+    map.getSource('mm-tip').setData({ type: 'FeatureCollection', features: tip });
+    map.getSource('mm-alt').setData({ type: 'FeatureCollection', features: alts });
     map.getSource('mm-ahead').setData(line(ahead));
     map.getSource('mm-trip').setData(line(rem));
     map.getSource('mm-done').setData(line(done));

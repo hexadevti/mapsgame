@@ -911,15 +911,64 @@ const SC = { k: 0 };
 /** Curva dentro do cruzamento (Bézier cúbica): do deslocamento `off` no fim de (e, dir) até o deslocamento `o3`
  *  no começo de (f, fdir). `la`/`lb` = comprimento antes/depois do nó (`ra`/`rb` da concordância do
  *  movimento). `ol` = inclinação lateral com que o veículo já vinha (no meio de uma troca de faixa). */
+/** cota da SUPERFÍCIE do asfalto a `o` m do eixo (o > 0 para o lado +normal, (−tz, tx) do trecho), no ponto `p`
+ *  de sample(e, …): a seção é a reta do eixo até cada borda (dp/dm, ver packNet em roads.js), a mesma que a pista
+ *  desenhada usa. Com a seção inclinada (até 8 %) a faixa de baixo fica até ~0,25 m abaixo do eixo: quem andasse na
+ *  cota do eixo enterrava a roda de um lado e flutuava do outro. */
+export function surfY(e, p, o) {
+  const hb = (e.w / 2) * (p.pv || 1) || 1, d = o >= 0 ? p.dp : p.dm;
+  return p.y + (d || 0) * Math.min(1, Math.abs(o) / hb);
+}
+/** inclinação lateral da superfície ali (m de subida por m para o lado +normal), no mesmo `o` de surfY */
+export function surfK(e, p, o) {
+  const hb = (e.w / 2) * (p.pv || 1) || 1;
+  return Math.abs(o) > hb ? 0 : o >= 0 ? (p.dp || 0) / hb : -(p.dm || 0) / hb;
+}
 export function junctionCurve(e, dir, en, f, fdir, fen, off, ol, o3, la = 0, lb = 0) {
   const ra = Math.min(la || en.sd, e.len * 0.45), rb = Math.min(lb || fen.sd, f.len * 0.45);
   SC.k = dir > 0 ? e.n - 2 : 0;
   let p = sample(e, dir > 0 ? e.len - ra : ra, SC);
-  const t0x = p.tx * dir, t0z = p.tz * dir, x0 = p.x - t0z * off * p.sc, z0 = p.z + t0x * off * p.sc, y0 = p.y;
+  const t0x = p.tx * dir, t0z = p.tz * dir, x0 = p.x - t0z * off * p.sc, z0 = p.z + t0x * off * p.sc, y0 = surfY(e, p, dir * off * p.sc), c0 = -dir * surfK(e, p, dir * off * p.sc);
   SC.k = fdir > 0 ? 0 : f.n - 2;
   p = sample(f, fdir > 0 ? rb : f.len - rb, SC);
-  const t3x = p.tx * fdir, t3z = p.tz * fdir, x3 = p.x - t3z * o3 * p.sc, z3 = p.z + t3x * o3 * p.sc;
+  const t3x = p.tx * fdir, t3z = p.tz * fdir, x3 = p.x - t3z * o3 * p.sc, z3 = p.z + t3x * o3 * p.sc, y3 = surfY(f, p, fdir * o3 * p.sc), c3 = -fdir * surfK(f, p, fdir * o3 * p.sc);
   const k = 0.38 * Math.hypot(x3 - x0, z3 - z0);
   const hx = t0x - t0z * ol, hz = t0z + t0x * ol, hn = Math.hypot(hx, hz);
-  return { x0, z0, x1: x0 + hx / hn * k, z1: z0 + hz / hn * k, x2: x3 - t3x * k, z2: z3 - t3z * k, x3, z3, y0, y3: p.y, ra, tot: ra + rb, from: e, to: f };
+  return bezPrep({ x0, z0, x1: x0 + hx / hn * k, z1: z0 + hz / hn * k, x2: x3 - t3x * k, z2: z3 - t3z * k, x3, z3, y0, y3, c0, c3, ra, tot: ra + rb, from: e, to: f });
+}
+
+// ---- andar sobre a curva (cv: Bézier cúbica x0..x3 / z0..z3; tot = metros de rua que o veículo anda enquanto está nela)
+// O veículo anda `tot` metros pela conta da simulação (fila, distância, freio), mas a Bézier tem outro comprimento (lb)
+// e o parâmetro dela NÃO é proporcional ao arco: avançar o parâmetro junto com a distância andada faz a velocidade
+// aparente saltar ao entrar e ao sair da curva e oscilar dentro dela — o tranco que se vê em toda conversão. Aqui a
+// posição é achada pelo ARCO: a fração andada σ vira comprimento de arco
+//     arco(σ) = lb·σ + (tot − lb)·(σ − h(σ)),   h(σ) = 3σ² − 2σ³
+// que começa e termina com a velocidade de verdade (d arco / d andado = 1 nas pontas: emenda sem salto com a faixa
+// antes e depois) e soma exatamente lb — a diferença de comprimento vira uma variação suave no meio da curva.
+// Curva bem mais curta que o andado (conversão pela faixa de dentro): o meio iria a ~0 (parada aparente); aí a
+// compensação é só parcial (β < 1) — o meio não passa de 60 % da velocidade proporcional, e as pontas aceitam um
+// pequeno salto no lugar disso:  arco(σ) = lb·σ + β·(tot − lb)·(σ − h(σ)).
+const BZN = 32, BZ = { x: 0, z: 0 };
+function bezPt(c, u) {
+  const w = 1 - u, b0 = w * w * w, b1 = 3 * w * w * u, b2 = 3 * w * u * u, b3 = u * u * u;
+  BZ.x = b0 * c.x0 + b1 * c.x1 + b2 * c.x2 + b3 * c.x3; BZ.z = b0 * c.z0 + b1 * c.z1 + b2 * c.z2 + b3 * c.z3;
+  return BZ;
+}
+/** tabela de comprimento de arco da curva (cv.lut, cv.lb); devolve a própria curva */
+export function bezPrep(c) {
+  const L = c.lut = new Float32Array(BZN + 1); let px = c.x0, pz = c.z0, s = 0;
+  for (let i = 1; i <= BZN; i++) { const q = bezPt(c, i / BZN); s += Math.hypot(q.x - px, q.z - pz); px = q.x; pz = q.z; L[i] = s; }
+  c.lb = s; return c;
+}
+/** ponto da curva depois de andada a fração `sg` (0..1) dos `tot` metros dela: { x, z } (objeto reaproveitado) */
+export function bezAt(c, sg) {
+  if (!c.lut) bezPrep(c);
+  const L = c.lut, lb = c.lb, tot = c.tot;
+  sg = sg < 0 ? 0 : sg > 1 ? 1 : sg;
+  const h = sg * sg * (3 - 2 * sg), be = lb < tot ? Math.min(1, 0.8 * lb / (tot - lb)) : 1, s = lb * sg + be * (tot - lb) * (sg - h);
+  let i = Math.min(BZN - 1, Math.floor(sg * BZN));
+  while (i > 0 && L[i] > s) i--;
+  while (i < BZN - 1 && L[i + 1] < s) i++;
+  const d = L[i + 1] - L[i];
+  return bezPt(c, (i + (d > 1e-9 ? Math.min(1, Math.max(0, (s - L[i]) / d)) : 0)) / BZN);
 }

@@ -11,6 +11,7 @@ import * as THREE from 'three';
 import { GB, hexLin } from '../life/common.js';
 import { POST, WIRE, OFF } from '../engine/lighting.js';
 import { tag } from '../debug/inspect.js';
+import { atmo, SL_MAX, SLP } from './atmosphere.js';
 
 // por poste: [x, y, z, ax, az, tipo, H, nx, nz]; por fio: [x0, y0, z0, x1, y1, z1, tipo, H, ax0, az0, ax1, az1, v0, v1]
 const PS = 9, WS = 14;
@@ -29,6 +30,9 @@ const LISTS = [STREET, VERT, ...OUT.map((d) => VERT.map((c) => [c[0] + d, c[1], 
 // onde fica o vidro da luminária em cada tipo: [avanço no braço, altura], e o raio da poça de luz (x a altura)
 const HEAD = { [POST.POLE]: [2.5, 7.8], [POST.POLE_TR]: [2.5, 7.8], [POST.POLE_V]: [2.5, 7.8], [POST.POLE_A]: [2.5, 7.8], [POST.POLE_A2]: [2.5, 7.8], [POST.POLE_A3]: [2.5, 7.8], [POST.POLE_LAMP]: [2.5, 7.8], [POST.COLUMN]: [1.9, 9.86], [POST.TOP]: [0, 4.35] };
 const POOL = 1.5, WARM = [1.0, 0.8, 0.52];
+// LUZ DE VERDADE dos postes (atmosphere.js, uSLP): os SL_MAX acesos mais perto da câmera, até SL_NEAR, iluminam
+// chão, paredes e carros só para baixo; nesses, a poça pintada no chão some (senão a luz conta duas vezes)
+
 
 const POST_FAR = 600, TOWER_FAR = 2500; // m da borda do bloco: além disso some o poste (a luz fica) / a torre e os fios
 let st = null, wiresOn = true; // wiresOn: a subcamada "Rede elétrica aérea" (pode ser ligada antes de a camada existir)
@@ -113,6 +117,25 @@ function glowTex() {
   return t;
 }
 
+// halo da luminária: como o do farol, mas só para baixo — de lado, só a metade de baixo do brilho (a de cima
+// some); de baixo, olhando para o vidro, o brilho inteiro e mais forte; de cima, nada (o vidro olha para o chão)
+function haloMat(tex) {
+  const m = new THREE.PointsMaterial({ map: tex, color: new THREE.Color(...WARM), size: 3.6, sizeAttenuation: true, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false });
+  const base = THREE.Material.prototype.onBeforeCompile;
+  m.onBeforeCompile = (sh, r) => {
+    base.call(m, sh, r);
+    sh.vertexShader = sh.vertexShader
+      .replace('#include <common>', '#include <common>\nvarying float vFc;')
+      .replace('#include <project_vertex>', '#include <project_vertex>\nvFc = dot( normalize( ( viewMatrix * vec4( 0.0, -1.0, 0.0, 0.0 ) ).xyz ), normalize( -mvPosition.xyz ) );');
+    sh.fragmentShader = sh.fragmentShader
+      .replace('#include <common>', '#include <common>\nvarying float vFc;')
+      .replace('#include <map_particle_fragment>', `#include <map_particle_fragment>
+  float fcp = max( vFc, 0.0 );
+  diffuseColor.a *= mix( smoothstep( 0.44, 0.6, gl_PointCoord.y ), 1.0, fcp * fcp ) * clamp( 0.5 + 0.5 * vFc / 0.6, 0.0, 1.0 ) * ( 1.0 + fcp );`);
+  };
+  return m;
+}
+
 function setup(ctx) {
   const group = new THREE.Group(); ctx.scene.add(group);
   const tex = glowTex();
@@ -124,7 +147,7 @@ function setup(ctx) {
     // faz o papel da espessura (fio fino = cobre só parte do pixel)
     matWire: new THREE.LineBasicMaterial({ color: 0x24262a, transparent: true, opacity: 0.38, depthWrite: false }),
     matPool: new THREE.MeshBasicMaterial({ map: tex, color: new THREE.Color(...WARM), transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false, polygonOffset: true, polygonOffsetFactor: -6, polygonOffsetUnits: -6 }),
-    matHalo: new THREE.PointsMaterial({ map: tex, color: new THREE.Color(...WARM), size: 3.2, sizeAttenuation: true, transparent: true, blending: THREE.AdditiveBlending, depthWrite: false, fog: false }),
+    matHalo: haloMat(tex),
     plane: new THREE.PlaneGeometry(1, 1).rotateX(-Math.PI / 2),
   };
 }
@@ -211,6 +234,7 @@ function build(c) {
       M[q + 12] = x; M[q + 13] = y; M[q + 14] = z; M[q + 15] = 1;
       hp[k * 3] = x; hp[k * 3 + 1] = P[o + 1] + hh - 0.1; hp[k * 3 + 2] = z;
     });
+    pool.userData.m0 = M.slice(); pool.userData.hp = hp; pool.userData.off = new Set();
     pool.renderOrder = 3;
     const hg = new THREE.BufferGeometry(); hg.setAttribute('position', new THREE.BufferAttribute(hp, 3));
     halo = new THREE.Points(hg, st.matHalo); halo.renderOrder = 4;
@@ -240,6 +264,40 @@ function build(c) {
   return { lights: P, wiresSrc: W, g, pool, halo, wires, y: yMid, own: [halo?.geometry, wires?.geometry].filter(Boolean) };
 }
 
+// os postes acesos mais perto da câmera viram luz do shader; a poça deles some (instância com escala 0)
+const SL_D = new Float32Array(SL_MAX), SL_B = new Array(SL_MAX), SL_K = new Int32Array(SL_MAX);
+function nearLights(cam, lamp, world) {
+  let n = 0;
+  if (lamp > 0) for (const [c, b] of st.built) {
+    if (!b.pool || !world.visible.has(c)) continue;
+    const hp = b.pool.userData.hp;
+    for (let k = 0; k < hp.length / 3; k++) {
+      const dx = hp[k * 3] - cam.x, dy = hp[k * 3 + 1] - cam.y, dz = hp[k * 3 + 2] - cam.z, d2 = dx * dx + dy * dy + dz * dz;
+      if (d2 > SLP.near * SLP.near || (n === SL_MAX && d2 >= SL_D[n - 1])) continue;
+      let j = n < SL_MAX ? n++ : SL_MAX - 1;
+      while (j > 0 && SL_D[j - 1] > d2) { SL_D[j] = SL_D[j - 1]; SL_B[j] = SL_B[j - 1]; SL_K[j] = SL_K[j - 1]; j--; }
+      SL_D[j] = d2; SL_B[j] = b; SL_K[j] = k;
+    }
+  }
+  const SP = atmo.uSLP.value, want = new Map();
+  for (let i = 0; i < n; i++) {
+    const hp = SL_B[i].pool.userData.hp, k = SL_K[i];
+    SP[i * 3] = hp[k * 3]; SP[i * 3 + 1] = hp[k * 3 + 1] - 0.05; SP[i * 3 + 2] = hp[k * 3 + 2];
+    let s = want.get(SL_B[i]); if (!s) want.set(SL_B[i], (s = new Set())); s.add(k);
+    SL_B[i] = null;
+  }
+  atmo.uSLN.value = n;
+  atmo.uSLC.value.set(WARM[0], WARM[1], WARM[2]).multiplyScalar(SLP.I * lamp);
+  for (const b of st.built.values()) {
+    if (!b.pool) continue;
+    const u = b.pool.userData, off = u.off, w = want.get(b), M = b.pool.instanceMatrix.array;
+    let ch = false;
+    for (const k of off) if (!w || !w.has(k)) { for (let i = 0; i < 16; i++) M[k * 16 + i] = u.m0[k * 16 + i]; off.delete(k); ch = true; }
+    if (w) for (const k of w) if (!off.has(k)) { for (let i = 0; i < 16; i++) M[k * 16 + i] = 0; off.add(k); ch = true; }
+    if (ch) b.pool.instanceMatrix.needsUpdate = true;
+  }
+}
+
 function drop(b) {
   st.group.remove(b.g);
   for (const m of b.g.children) if (m.isInstancedMesh) m.dispose(); // só os atributos por instância: os modelos são de todos
@@ -254,10 +312,10 @@ export const lightingLayer = {
     ctx.world.setOption('lighting', false);
     if (!st) return;
     for (const b of st.built.values()) drop(b);
-    st.built.clear(); st.group.visible = false;
+    st.built.clear(); st.group.visible = false; atmo.uSLN.value = 0;
   },
   update(ctx) {
-    if (!st) return;
+    if (!st) { atmo.uSLN.value = 0; return; }
     const world = ctx.world, sunY = ctx.sunDir ? ctx.sunDir.y : 1;
     for (const [c, b] of st.built) {
       if (world.chunks.get(c.key) === c && c.lights === b.lights && c.wires === b.wiresSrc) continue;
@@ -272,6 +330,7 @@ export const lightingLayer = {
       st.matPool.opacity = 0.5 * lamp; st.matHalo.opacity = lamp;
     }
     const lampOn = lamp > 0.01, cam = ctx.camera.position;
+    nearLights(cam, lampOn ? lamp : 0, world);
     for (const [c, b] of st.built) {
       b.g.visible = world.visible.has(c);
       if (!b.g.visible) continue;
