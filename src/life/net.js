@@ -639,7 +639,7 @@ export class Net {
     // da outra pista fica bem mais longe que meia largura) — e o trecho tem de comportar, de ponta a ponta, as
     // faixas, as linhas de retenção e um carro entre elas. Assim ela nunca cai dentro de outra pista, sobre a ilha
     // ou a calçada entre dois braços, nem sobre a faixa de outro braço ou da outra ponta do mesmo trecho.
-    const zb = +this.P.zebraBack || 0, ZMAX = 22;
+    const zb = +this.P.zebraBack || 0, ZMAX = 22, ZB0 = 1.5;                   // ZB0: recuo fixo da faixa além do mínimo geométrico
     const chord = (en) => {                                                    // rumo do braço nos primeiros metros (o 1º segmento pode ser ruído)
       const e = en.edge, d = Math.min(12, e.len * 0.5), s = en.end === 0 ? d : e.len - d; let k = 0;
       while (k < e.n - 2 && e.cum[k + 1] < s) k++;
@@ -683,7 +683,8 @@ export class Net {
         // distância ao nó a partir da qual a pista deste braço (meia largura h) não toca a de outro braço: a borda do
         // lado do outro braço, a h do eixo, sai da pista dele (meia largura ho, +1,2 m de folga) em (ho + 1,2 + h·cosθ) / senθ
         // …e nunca sobre o arco de meio-fio da esquina: a faixa começa onde a borda já é reta (en.cd)
-        const [ax, az] = dir.get(en), h = e.w / 2; let zc = Math.max(en.sd, en.cd);
+        // …e atrás do poste do semáforo / da placa, que fica logo depois do arco (cd + 0,6): a borda da faixa a ≥ 1,5 m dele
+        const [ax, az] = dir.get(en), h = e.w / 2; let zc = Math.max(en.sd, en.cd + 2.1);
         for (const o of ve) {
           if (o === en) continue;
           const [bx, bz] = dir.get(o), c = ax * bx + az * bz; if (c < -0.87) continue;   // a mesma via seguindo em frente
@@ -691,7 +692,7 @@ export class Net {
         }
         if (zc > ZMAX) { en.zebra = false; continue; }                         // braços quase paralelos / pista duplicada: não há onde pôr
         const zd = zb > 0 ? Math.min(zb, Math.max(0, e.len * 0.45 - zc - 4.4)) : Math.max(-1.5, zb);   // o que cabe do recuo pedido
-        en.xd = zc + 1.7 + zd;                                                 // eixo da faixa (ela ocupa xd ± 1,5 m)
+        en.xd = zc + 1.7 + ZB0 + zd;                                           // eixo da faixa (ela ocupa xd ± 1,5 m), recuada da esquina
       }
     }
     // o trecho reparte o comprimento entre as duas pontas: faixa + retenção (xd + 3,2) ou só a retenção (sd), e um
@@ -750,7 +751,8 @@ export class Net {
         // da faixa, só nos braços com semáforo. O trecho curto limita os dois, e a retenção nunca fica sobre a faixa.
         const sb = n.ctl && en.ph >= 0 ? +this.P.sigBack || 0 : 0;
         if (!en.zebra) en.xd = en.sd;                         // eixo da faixa de pedestres (calculado acima)
-        const base = en.zebra ? en.xd + 2.7 : Math.max(en.sd, en.cd || 0), lim = Math.max(base, e.len * 0.45);
+        // sem faixa de pedestres, a retenção do semáforo também fica atrás do poste (que está logo depois do arco)
+        const base = en.zebra ? en.xd + 2.7 : n.ctl && en.ph >= 0 ? Math.max(en.sd + 1.5, (en.cd || 0) + 2.5) : Math.max(en.sd, en.cd || 0), lim = Math.max(base, e.len * 0.45);
         en.sl = Math.max(Math.min(base + sb, lim), en.zebra ? en.xd + 1.9 : Math.min(en.sd, 2), en.yd || 0);   // linha de retenção: onde para a frente do carro
         // braço pelo qual se chega a este trecho vindo "em frente" (para enxergar quem vem mais atrás na mesma via)
         en.up = null;

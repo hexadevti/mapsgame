@@ -97,6 +97,31 @@ function busGeo(L, W) {
   d.box(0, H + 0.1, -1.5, 0.7, 0.1, 1.2, [0.55, 0.55, 0.56]);                            // ar-condicionado
   return [p.build(), d.build()];
 }
+// ônibus de dois andares (Reino Unido e Irlanda): ~4,4 m de altura, duas faixas de janelas, letreiro entre os andares
+function deckerGeo(L, W) {
+  const p = new GB(), d = new GB(), H = 4.35, y1 = 1.75, y2 = 3.5, nP = 8;
+  p.box(0, (0.35 + H) / 2, 0, W / 2, (H - 0.35) / 2, L / 2, WHITE);
+  for (const sx of [-1, 1]) {
+    d.box(sx * (W / 2 + 0.012), y1, -0.3, 0.012, 0.42, L / 2 - 1.2, GLASS);             // janelas de baixo (atrás da porta)
+    d.box(sx * (W / 2 + 0.012), y2, 0, 0.012, 0.4, L / 2 - 0.35, GLASS);                // janelas de cima
+    for (let k = 0; k <= nP; k++) {                                                    // colunas dos dois andares
+      const z = -L / 2 + 0.6 + k * ((L - 1.2) / nP);
+      p.box(sx * (W / 2 + 0.02), y2, z, 0.012, 0.4, 0.05, WHITE);
+      if (z < L / 2 - 1.5) p.box(sx * (W / 2 + 0.02), y1, z, 0.012, 0.42, 0.05, WHITE);
+    }
+    d.box(sx * (W / 2 - 0.35), 0.72, L / 2 + 0.012, 0.22, 0.1, 0.012, LAMP_F); d.box(sx * (W / 2 - 0.22), 0.95, -L / 2 - 0.012, 0.12, 0.22, 0.012, LAMP_R);
+    for (const z of [L / 2 - 2.3, -L / 2 + 3.0]) d.wheel(sx * (W / 2 - 0.1), 0.5, z, 0.5, 0.15, TIRE);
+  }
+  // porta da frente do lado da calçada (mão inglesa: à esquerda, que no modelo é +x)
+  d.box(W / 2 + 0.014, 1.3, L / 2 - 0.85, 0.012, 0.95, 0.5, GLASS);
+  d.box(0, 1.6, L / 2 + 0.012, W / 2 - 0.1, 0.7, 0.012, GLASS);                          // para-brisa
+  d.box(0, 2.62, L / 2 + 0.014, W / 2 - 0.3, 0.17, 0.012, [0.9, 0.55, 0.08]);           // letreiro
+  d.box(0, y2, L / 2 + 0.012, W / 2 - 0.12, 0.4, 0.012, GLASS);                          // janela da frente, em cima
+  d.box(0, y2, -L / 2 - 0.012, W / 2 - 0.3, 0.32, 0.012, GLASS);                         // janela de trás, em cima
+  d.box(0, 1.15, -L / 2 - 0.014, W / 2 - 0.35, 0.35, 0.012, DARK);                       // grade do motor
+  d.box(0, 0.45, L / 2 + 0.01, W / 2, 0.12, 0.03, TRIM); d.box(0, 0.45, -L / 2 - 0.01, W / 2, 0.12, 0.03, TRIM);
+  return [p.build(), d.build()];
+}
 function truckGeo(L, W, semi) {
   const p = new GB(), d = new GB(), b = new GB(), cab = semi ? 2.5 : 2.0, zc = L / 2 - cab / 2, top = semi ? 3.9 : 3.3;
   p.box(0, 1.25, zc, W / 2 - 0.05, 0.75, cab / 2, WHITE);                                // cabine
@@ -269,7 +294,7 @@ export const vehicleGeo = (id) => GEO[id]();
 export const shadowTex = () => radialTex([[0, 'rgb(95,95,95)'], [0.45, 'rgb(120,120,120)'], [0.8, 'rgb(215,215,215)'], [1, 'rgb(255,255,255)']]);
 
 class VehView {
-  constructor(scene) {
+  constructor(scene, region) {
     this.scene = scene; this.group = new THREE.Group(); scene.add(this.group);
     this.matPaint = new THREE.MeshLambertMaterial({ vertexColors: true });
     this.matDetail = new THREE.MeshLambertMaterial({ vertexColors: true });
@@ -293,7 +318,7 @@ class VehView {
     });
     // mesma ordem de VTYPES: o worker manda as matrizes de cada tipo nessa sequência
     this.types = VTYPES.map((t) => {
-      const T = { ...t, geo: GEO[t.id]() };
+      const T = { ...t, geo: t.id === 'bus' && region?.dd ? deckerGeo(t.L, t.W) : GEO[t.id]() };
       const mk = (geo, mat) => { const m = new THREE.InstancedMesh(geo, mat, MAXV); m.count = 0; m.frustumCulled = false; m.visible = false; this.group.add(m); return m; };
       T.paint = mk(T.geo[0], this.matPaint); T.detail = mk(T.geo[1], this.matDetail); T.glow = mk(T.kp ? glowGeo(T.L, T.W, false, T.part ? 2 : 1).translate(0, 0, -T.kp) : glowGeo(T.L, T.W, T.moto), this.matGlow);
       tag(T.paint, 'veh:' + t.id); tag(T.detail, 'veh:' + t.id); tag(T.glow, 'veh:glow');
@@ -644,7 +669,7 @@ function tick(kind, ctx, dt) {
   }
   if (life.trip && !life.trip.sent) { const tr = life.trip; tr.sent = true; tripLine(tr, world); post({ type: 'trip', pts: tr.xz, vt: tr.vt }); }
   const scene = ctx.scene, on = (p) => life.parts.has(p);
-  if (on('veh') && !life.veh) life.veh = new VehView(scene);
+  if (on('veh') && !life.veh) life.veh = new VehView(scene, life.region);
   if (on('furn') && !life.furn) { life.furn = new FurnView(scene, life.region); if (life.furnMsg) life.furn.load(life.furnMsg); }
   if (on('trains') && !life.trains) life.trains = new TrainView(scene);
   // caminho do veículo escolhido: só com a depuração ligada (desligou: solta o veículo)

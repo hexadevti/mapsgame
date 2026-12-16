@@ -180,6 +180,54 @@ const LIGHTS_BEGIN = LB.slice(0, dirA) + /* glsl */ `
 // por isso o reflexo "quebra" de janela em janela. À noite parte delas acende.
 // Água: reconhecida pela cor pintada; ondulação leve na normal.
 const REFLECT = /* glsl */ `
+#ifdef A_WINDOWS
+// camada "Arquitetura procedural": vArc = [largura da janela no vão, base, topo (frações do andar), código].
+// De dia o vidro, a moldura, a porta e a linha de laje são pintados aqui, na mesma grade vWin das luzes da noite.
+if (vArc.x > 0.0) {
+  vec3 dN = normalize(inverseTransformDirection(normal, viewMatrix));
+  if (abs(dN.y) < 0.4) {
+    vec2 uv = vWin.xy, fw = fwidth(uv), cell = floor(uv), fr = uv - cell;
+    float lod = clamp(max(fw.x, fw.y) * 3.0 - 0.2, 0.0, 1.0);
+    float cf = floor(vArc.w), tone = fract(vArc.w);
+    float bSlab = mod(cf, 2.0), bSplit = mod(floor(cf * 0.5), 2.0), bFrame = mod(floor(cf * 0.25), 2.0), bDoor = step(7.5, cf);
+    vec2 lo = vec2(0.5 - vArc.x * 0.5, vArc.y), hi = vec2(0.5 + vArc.x * 0.5, vArc.z);
+    vec3 lgt = gl_FragColor.rgb / max(diffuseColor.rgb, vec3(0.04));
+    float nr = 1.0 - lod;
+    // linha de laje entre andares
+    if (bSlab > 0.5 && vWin.y > 1.0) gl_FragColor.rgb *= 1.0 - 0.2 * nr * smoothstep(0.93 - fw.y, 0.93 + fw.y, fr.y);
+    // moldura clara em volta do vão
+    if (bFrame > 0.5) {
+      vec2 fd = vec2(0.035, 0.045);
+      vec2 mf = smoothstep(lo - fd - fw, lo - fd + fw, fr) * (1.0 - smoothstep(hi + fd - fw, hi + fd + fw, fr));
+      gl_FragColor.rgb = mix(gl_FragColor.rgb, lgt * vec3(0.80, 0.79, 0.76), mf.x * mf.y * nr);
+    }
+    vec2 m2 = smoothstep(lo - fw, lo + fw, fr) * (1.0 - smoothstep(hi - fw, hi + fw, fr));
+    float win = mix(m2.x * m2.y, (hi.x - lo.x) * (hi.y - max(lo.y, 0.0)), lod);
+    if (win > 0.0) {
+      vec2 id = cell + vWin.z * vec2(57.0, 113.0) + floor(dN.xz * 4.0 + 0.5) * 31.0;
+      float h1 = aHash(id), h2 = aHash(id + 13.1);
+      vec3 gcol;
+      if (bDoor > 0.5) {
+        vec3 hue = 0.5 + 0.5 * cos(6.2832 * (aHash(vec2(vWin.z * 91.0, cell.x)) + vec3(0.0, 0.33, 0.67)));
+        gcol = lgt * (tone < 0.5 ? mix(vec3(0.16, 0.11, 0.08), hue * 0.45, 0.6) : vec3(tone * 0.8));
+        if (tone >= 0.5) gcol *= 1.0 - 0.12 * nr * step(0.5, fract(fr.y * 9.0)); // porta de enrolar
+      } else {
+        vec3 dV = normalize(vAtmoWP - cameraPosition);
+        float fres = pow(1.0 - clamp(dot(-dV, dN), 0.0, 1.0), 4.0);
+        gcol = lgt * mix(vec3(0.040, 0.052, 0.072), vec3(0.26, 0.37, 0.50), tone) * (0.75 + 0.5 * mix(h1, 0.5, lod));
+        gcol += lgt * vec3(0.30, 0.38, 0.48) * fres * 0.5;
+        gcol = mix(gcol, lgt * vec3(0.72, 0.70, 0.64), step(0.86, h2) * nr * 0.55); // cortina / persiana
+        if (bSplit > 0.5) {
+          float mu = 1.0 - smoothstep(0.012, 0.012 + fw.x, abs(fr.x - 0.5));
+          mu = max(mu, 1.0 - smoothstep(0.014, 0.014 + fw.y, abs(fr.y - mix(lo.y, hi.y, 0.62))));
+          gcol = mix(gcol, lgt * vec3(0.80, 0.79, 0.76), mu * nr);
+        }
+      }
+      gl_FragColor.rgb = mix(gl_FragColor.rgb, gcol, win);
+    }
+  }
+}
+#endif
 #if defined( A_WINDOWS ) || defined( A_WATER )
 if (uReflect > 0.0 || uLamp * uWin > 0.0) {
   vec3 aV = vAtmoWP - cameraPosition; float aD = length(aV); aV /= max(aD, 1e-3);
@@ -192,6 +240,7 @@ if (uReflect > 0.0 || uLamp * uWin > 0.0) {
     float lod = clamp(max(fw.x, fw.y) * 3.0 - 0.2, 0.0, 1.0);   // longe: média da fachada, sem serrilhado
     float office = step(1.5, vWin.w);                           // torre: faixas largas de vidro; casa/prédio baixo: janelas menores
     vec2 lo = mix(vec2(0.22, 0.32), vec2(0.07, 0.26), office), hi = mix(vec2(0.78, 0.84), vec2(0.93, 0.88), office);
+    if (vArc.x > 0.0) { lo = vec2(0.5 - vArc.x * 0.5, vArc.y); hi = vec2(0.5 + vArc.x * 0.5, vArc.z); }
     vec2 m2 = smoothstep(lo - fw, lo + fw, fr) * (1.0 - smoothstep(hi - fw, hi + fw, fr));
     float win = mix(m2.x * m2.y, (hi.x - lo.x) * (hi.y - lo.y), lod);
     if (win > 0.0) {
@@ -329,10 +378,11 @@ THREE.Material.prototype.onBeforeCompile = function (shader, renderer) {
   Object.assign(shader.uniforms, atmo);
   if (atmoOpts.lite) shader.fragmentShader = '#define A_LITE\n' + shader.fragmentShader;
   shader.vertexShader = shader.vertexShader
-    .replace('#include <common>', '#include <common>\nvarying vec3 vAtmoWP;\n#ifdef A_WINDOWS\nattribute vec4 aWin;\nvarying vec4 vWin;\n#endif\n#ifdef A_CANOPY\nattribute float aCanH;\nvarying float vCanH;\n#endif')
+    .replace('#include <common>', '#include <common>\nvarying vec3 vAtmoWP;\n#ifdef A_WINDOWS\nattribute vec4 aWin;\nvarying vec4 vWin;\nattribute vec4 aArc;\nvarying vec4 vArc;\n#endif\n#ifdef A_CANOPY\nattribute float aCanH;\nvarying float vCanH;\n#endif')
     .replace('#include <fog_vertex>', `#include <fog_vertex>
 #ifdef A_WINDOWS
   vWin = aWin;
+  vArc = aArc;
 #endif
 #ifdef A_CANOPY
   vCanH = aCanH;
@@ -343,7 +393,7 @@ THREE.Material.prototype.onBeforeCompile = function (shader, renderer) {
   vAtmoWP = (modelMatrix * vec4(transformed, 1.0)).xyz;
 #endif`);
   shader.fragmentShader = shader.fragmentShader
-    .replace('#include <common>', `#include <common>\nvarying vec3 vAtmoWP;\n#ifdef A_WINDOWS\nvarying vec4 vWin;\n#endif\n#ifdef A_CANOPY\nvarying float vCanH;\n#endif\n${GLSL}
+    .replace('#include <common>', `#include <common>\nvarying vec3 vAtmoWP;\n#ifdef A_WINDOWS\nvarying vec4 vWin;\nvarying vec4 vArc;\n#endif\n#ifdef A_CANOPY\nvarying float vCanH;\n#endif\n${GLSL}
 float aCloudShadow() {
   if (uCloudShadow <= 0.0) return 1.0;
   float t = (uCloudY - vAtmoWP.y) / max(uSunDir.y, 0.1);

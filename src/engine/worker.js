@@ -26,6 +26,7 @@ import { sidewalk, blockZone } from './sidewalk.js';
 import { soft, softFail, chunkKey, loadChunk, saveChunk } from './chunkstore.js';
 import { regionOf } from '../life/common.js';
 import { satImage, classify, groundPaint, canopyMesh, singleTrees, freeGround, beachSand, greenPlants } from './vegetation.js';
+import { archiSetup, archiBuilding, lotsFilter, dropHidden } from './archi.js';
 import { biomeAt, treeKind, treeScale, plantKind, packKind } from './biome.js';
 
 // rede sem resposta não prende o bloco: toda requisição feita no worker (tiles, relevo, satélite, Overture…)
@@ -416,6 +417,7 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
   // vagas demarcadas e os carros. O piso é pintado na textura e, por cima, recortado em malha (nítido de perto).
   const PARK_Y = 0.045, PARK_COL = ROAD.service.col; // a cor dos corredores: piso e corredor são um asfalto só
   let parkLots = null, parkCars = null, parkMarks = null; // áreas em unidades do bloco; carros e linhas em metros
+  let lotOut = null, lotAR = null; // lotes da frente dos prédios (engine/lots.js, camada de arquitetura)
   if (park?.lots.length) {
     const fb = 2 ** (z - park.z), bx = x - park.x * fb, by = y - park.y * fb, k = fb / park.extent;
     parkLots = park.lots.map((l) => l.rings.map((r) => r.map((q) => [(q[0] * k - bx) * E, (q[1] * k - by) * E])));
@@ -678,6 +680,8 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
     }
     blds.length = 0; blds.push(...out);
   }
+  // contorno repetido ou peça escondida dentro de outra mais alta: sai (as faces coplanares piscariam com a câmera)
+  if (blds.length > 1) { const kept = dropHidden(blds, m, gh); if (kept.length !== blds.length) { blds.length = 0; blds.push(...kept); } }
   // sombra de contato dos prédios no chão (oclusão "assada")
   if (lod.bld === 'full' && blds.length) {
     ctx.save();
@@ -1027,10 +1031,17 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
     const bucket = (b) => {
       const k = full ? (b.cx >= E / 2 ? 1 : 0) + (b.cy >= E / 2 ? 2 : 0) : b.h - b.mh >= BLD_CAST ? 0 : 4;
       let B = buckets.get(k);
-      if (!B) buckets.set(k, (B = { bm: new Mesh(true), win: [], cast: k < 4 }));
+      if (!B) buckets.set(k, (B = { bm: new Mesh(true), win: [], arc: [], cast: k < 4 }));
       return B;
     };
+    // camada "Arquitetura procedural": o prédio sai do gerador de estilos (archi.js) no lugar da caixa extrudada
+    // e o lote da frente (lots.js): acesso de carro / rampa, caminho, degraus, muro, jardim — só no detalhe máximo
+    if (opts?.archi && full) lotOut = { mesh: new Mesh(true), garden: [], trees: [], cars: [], holes: [] };
+    const AR = opts?.archi ? archiSetup({ P: opts.archi, earcut, blds, m, E, gh, full, z, x, y, roads: roadsList, landuse: feats('landuse'),
+      lot: lotOut, lotCfg: { sidewalk: !!(opts?.sidewalk && pm), parking: !!opts?.parking } }) : null;
+    if (AR?.lot) lotAR = AR; else lotOut = null;
     for (const b of blds) {
+      if (AR) { archiBuilding(AR, b, bucket(b)); continue; }
       const { bm, win } = bucket(b);
       const rings = [b.poly.outer, ...b.poly.holes].map((r) => r.map((q) => [q[0] * m, q[1] * m]));
       const outer = rings[0];
@@ -1100,6 +1111,7 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
       const o = B.bm.out(transfer);
       if (!o) continue;
       o.win = new Float32Array(B.win); transfer.push(o.win.buffer);
+      if (AR) { o.arc = new Float32Array(B.arc); transfer.push(o.arc.buffer); }
       o.cast = B.cast;
       result.blds.push(o);
     }
@@ -1224,6 +1236,24 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
     if (!a.length) { delete result[k]; continue; }
     result[k] = new Float32Array(a); transfer.push(result[k].buffer);
   }
+  // lotes: a árvore do jardim da frente entra; nenhuma planta no piso da garagem, do caminho ou dos degraus
+  if (lotAR) {
+    if (lod.trees && lotOut.trees.length) {
+      const lt = [];
+      for (let i = 0; i < lotOut.trees.length; i += 3) {
+        const tx = lotOut.trees[i], tz = lotOut.trees[i + 1], wx = tx + x * S, wz = tz + y * S, kind = treeKind(bio, 'park', wx, wz);
+        lt.push(tx, gh(tx, tz), tz, treeScale(bio, kind, wx, wz) * 0.85, packKind(kind, lotOut.trees[i + 2]));
+      }
+      result.trees = new Float32Array(result.trees ? [...result.trees, ...lt] : lt); transfer.push(result.trees.buffer);
+    }
+    for (const k of ['trees', 'shrubs', 'trunks']) {
+      if (!result[k]) continue;
+      const a = lotsFilter(lotAR, result[k], 5, false);
+      if (a === result[k]) continue;
+      if (!a.length) { delete result[k]; continue; }
+      result[k] = new Float32Array(a); transfer.push(result[k].buffer);
+    }
+  }
 
   // CALÇADA (camada "Calçada", opts.sidewalk): faixa de concreto de 2 m na borda do asfalto, pintada no chão, com
   // buraco em volta das árvores (engine/sidewalk.js). Malha própria (result.walk), desenhada com matWalk (world.js).
@@ -1251,6 +1281,24 @@ async function buildChunk({ id, z, x, y, S, opts }, disk = false) {
     });
     if (!wm.empty) result.walk = wm.out(transfer);
     if (garden.length) { result.garden = new Float32Array(garden); transfer.push(result.garden.buffer); }   // jardim na frente dos lotes
+  }
+  // LOTES (lots.js): chão pintado do lote (malha própria, matWalk, fica com a calçada desligada), plantas do jardim
+  // no lugar das da calçada que caíam dentro do lote, e o furo da rampa da garagem no chão
+  if (lotAR) {
+    if (!lotOut.mesh.empty) result.lot = lotOut.mesh.out(transfer);
+    const g0 = result.garden ? lotsFilter(lotAR, result.garden, 6, true) : [];
+    if (lotOut.garden.length || g0 !== result.garden) {
+      const g = new Float32Array(g0.length + lotOut.garden.length);
+      g.set(g0); g.set(lotOut.garden, g0.length);
+      if (g.length) { result.garden = g; transfer.push(g.buffer); } else delete result.garden;
+    }
+    if (lotOut.holes.length) {
+      ctx.save(); ctx.globalCompositeOperation = 'destination-out'; ctx.fillStyle = '#000';
+      for (const h of lotOut.holes) { path([h]); ctx.fill(); }
+      ctx.restore();
+      result.holes = true;
+    }
+    if (lotOut.cars.length) parkCars = parkCars ? [...parkCars, ...lotOut.cars] : lotOut.cars;
   }
 
   // furo da trincheira dos túneis (o chão some ali; os muros de contenção fecham as bordas)

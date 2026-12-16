@@ -67,7 +67,7 @@ export function regionOf(lat, lng) {
   else if (B(-56, 14, -92, -34)) Object.assign(R, { id: 'la', stop: 'PARE', limits: [100, 80, 60, 50, 40, 30, 50], moto: 0.18, taxi: '#f0c419' });
   else if (B(24.5, 49.5, -125, -66)) Object.assign(R, { id: 'us', mph: true, rect: true, limits: [65, 55, 40, 35, 30, 25, 30], moto: 0.02, taxi: '#f7c81e', bus: ['#e9e9e6', '#2a62ac', '#d9dadc'] });
   else if (B(41.5, 72, -141, -52)) Object.assign(R, { id: 'ca', rect: true, limits: [100, 80, 60, 50, 50, 40, 50], moto: 0.02 });
-  else if (B(49.8, 61, -10.8, 1.9)) Object.assign(R, { id: 'uk', left: true, mph: true, limits: [70, 60, 40, 30, 30, 20, 30], moto: 0.03, taxi: '#141414', bus: ['#d11f2a'] });
+  else if (B(49.8, 61, -10.8, 1.9)) Object.assign(R, { id: 'uk', left: true, mph: true, limits: [70, 60, 40, 30, 30, 20, 30], moto: 0.03, taxi: '#141414', bus: ['#d11f2a'], dd: true }); // a caixa pega a Irlanda também; dd = ônibus de dois andares
   else if (B(24, 46, 123, 146)) Object.assign(R, { id: 'jp', left: true, limits: [100, 60, 60, 50, 40, 30, 40], moto: 0.08, taxi: '#1b1b1b', bus: ['#e7e3d6', '#2f8f5b', '#c7d6e8'] });
   else if (B(-48, -9, 112, 180)) Object.assign(R, { id: 'au', left: true, limits: [110, 80, 60, 60, 50, 40, 50], moto: 0.03, taxi: '#f2f2f2' });
   else if (B(5, 37, 60.5, 97.5)) Object.assign(R, { id: 'in', left: true, limits: [100, 80, 60, 50, 40, 30, 40], moto: 0.38, taxi: '#f2c318' });

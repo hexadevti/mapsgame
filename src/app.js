@@ -17,6 +17,7 @@ import { lifeLayers, trafficFrame, trafficTakePick, trafficSelectedPose, traffic
 import { initMinimap } from './minimap.js';
 import { fetchRoutes, searchPlaces, reversePlace } from './life/trip.js';
 import { initTrafficPanel } from './life/traffic-panel.js';
+import { archiLayer, initArchiPanel } from './layers/archi-panel.js';
 import { tag, initInspector } from './debug/inspect.js';
 
 const $ = (id) => document.getElementById(id);
@@ -322,17 +323,14 @@ let arrowAgl = null; // altura sobre o chão travada enquanto as setas andam
 function updateCam(dt) {
   const k = (c) => (keys.has(c) ? 1 : 0);
   const fwd = k('KeyW') - k('KeyS');
-  const turn = k('KeyD') - k('KeyA'); // A/D giram a visão no lugar (rumo), não andam de lado
+  const turn = k('ArrowRight') - k('ArrowLeft'); // ←/→ giram a visão no lugar (rumo), não andam de lado
   const up = k('KeyE') - k('KeyQ');
-  // setas: andam pelo mapa no plano horizontal (altura mantida), seguindo o rumo da câmera;
-  // com Ctrl, giram o ponto de visão (←/→ heading, ↑/↓ pitch)
-  const ax = k('ArrowRight') - k('ArrowLeft'), ay = k('ArrowUp') - k('ArrowDown');
+  // A/D e ↑/↓: andam pelo mapa no plano horizontal (altura mantida), seguindo o rumo da câmera;
+  // com Ctrl, ↑/↓ giram o pitch
+  const ax = k('KeyD') - k('KeyA'), ay = k('ArrowUp') - k('ArrowDown');
   const ctrl = keys.has('ControlLeft') || keys.has('ControlRight');
   const rate = 90 * (keys.has('ShiftLeft') || keys.has('ShiftRight') ? 2 : 1) * dt;
-  if (ctrl && (ax || ay)) {
-    cam.heading = (cam.heading + ax * rate + 360) % 360;
-    cam.pitch = Math.max(CAM_MIN_PITCH, Math.min(CAM_MAX_PITCH, cam.pitch + ay * rate));
-  }
+  if (ctrl && ay) cam.pitch = Math.max(CAM_MIN_PITCH, Math.min(CAM_MAX_PITCH, cam.pitch + ay * rate));
   if (turn) cam.heading = (cam.heading + turn * rate + 360) % 360;
   const flatFwd = ctrl ? 0 : ay, flatSide = ctrl ? 0 : ax;
   const speed = Math.max(8, Math.min(400, camHeight() * 0.9)) * (keys.has('ShiftLeft') || keys.has('ShiftRight') ? 3 : 1);
@@ -344,8 +342,8 @@ function updateCam(dt) {
   const zs = 1 - Math.exp(-dt * 14);
   const zoomStep = camZoomStep.copy(camZoom).multiplyScalar(zs);
   camZoom.sub(zoomStep);
-  // setas mantêm a altura em relação ao chão (segue o relevo), inclusive no deslize ao soltar;
-  // qualquer outro comando (WASD/QE, zoom, arrasto) devolve o controle livre da altura
+  // A/D e ↑/↓ mantêm a altura em relação ao chão (segue o relevo), inclusive no deslize ao soltar;
+  // qualquer outro comando (W/S, Q/E, zoom, arrasto) devolve o controle livre da altura
   const arrows = flatFwd || flatSide;
   const other = fwd || up || camDrag || camZoom.lengthSq() > 0.01;
   if (other) arrowAgl = null;
@@ -539,12 +537,14 @@ const shadowNearLayer = {
 const layers = new LayerManager({
   THREE, scene, renderer, camera, world, sky, sun, hemi, keys, cam, sunDir: SUN_DIR, lightDir: LIGHT_DIR,
   active: () => state === 'exploring', hour: () => timeH,
-}, layersPanel).add(roadsLayer, sidewalkLayer, ...roadTypeLayers, roadMapLayer, riverBedLayer, airportLayer, vegLayer, satGroundLayer, heightsLayer, overtureLayer, skyLayer, fogLayer, shadowLayer, shadowNearLayer, cloudsLayer, cloudShadowLayer, reflectLayer, windowsLayer, toneLayer, vignetteLayer, flareLayer, ...lifeLayers, parkedLayer, lightingLayer, powerLayer, trafficDebugLayer, liteLayer);
+}, layersPanel).add(roadsLayer, sidewalkLayer, ...roadTypeLayers, roadMapLayer, riverBedLayer, airportLayer, vegLayer, satGroundLayer, heightsLayer, overtureLayer, archiLayer, skyLayer, fogLayer, shadowLayer, shadowNearLayer, cloudsLayer, cloudShadowLayer, reflectLayer, windowsLayer, toneLayer, vignetteLayer, flareLayer, ...lifeLayers, parkedLayer, lightingLayer, powerLayer, trafficDebugLayer, liteLayer);
 layersPanel.querySelector('.lp-head').after($('time-ctl')); // hora do dia no topo do painel de camadas
 const toggleLayers = () => layersPanel.classList.toggle('hidden');
 const trafficPanel = initTrafficPanel($('traffic-panel'), [roadMapLayer, trafficDebugLayer].map((l) => ({ ...l, get: () => layers.on.has(l.id), set: (on) => layers.set(l.id, on) })));
 $('layers-btn').addEventListener('click', (e) => { e.currentTarget.blur(); toggleLayers(); });
 $('traffic-btn').addEventListener('click', (e) => { e.currentTarget.blur(); trafficPanel.toggle(); });
+const archiPanel = initArchiPanel($('archi-panel'), { get: () => layers.on.has('archi'), set: (on) => layers.set('archi', on) });
+$('archi-btn').addEventListener('click', (e) => { e.currentTarget.blur(); archiPanel.toggle(); });
 // modo depuração: clique em qualquer elemento → origem dos dados, camada e ponto do código (debug/inspect.js)
 const inspector = initInspector({ scene, camera, canvas, world, layers, active: () => state === 'exploring', panel: $('inspect-panel'), button: $('inspect-btn') });
 $('inspect-btn').addEventListener('click', (e) => { e.currentTarget.blur(); inspector.toggle(); });
@@ -561,6 +561,7 @@ window.addEventListener('keydown', (e) => {
   if (state !== 'exploring' || e.target instanceof HTMLInputElement || e.ctrlKey || e.metaKey || e.altKey) return;
   if (e.code === 'KeyL') toggleLayers();
   else if (e.code === 'KeyT') trafficPanel.toggle();
+  else if (e.code === 'KeyB') archiPanel.toggle();
   else if (e.code === 'KeyI') inspector.toggle();
   else if (e.code === 'KeyH') toggleHelp();
   else if (e.code === 'KeyO') setOpts(optsMenu.classList.contains('hidden'));

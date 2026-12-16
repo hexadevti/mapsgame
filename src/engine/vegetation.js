@@ -183,8 +183,10 @@ const h2 = (i, j, s) => { let h = Math.imul(i, 374761393) ^ Math.imul(j, 6682652
 
 /** Manta das copas: grade de passo gs (m) sobre o bloco de S m; altura = árvores onde a foto diz copa.
  *  gh(x,z) = chão; isWood(x,z) = é mata fechada?; (ox, oz) = canto do bloco no mundo (m). Escreve na malha bm.
- *  shell (blocos perto): a copa é uma casca fechada que começa a ~2,5 m do chão (dá para ver por baixo), com
- *  troncos sob os centros das copas, devolvidos como [x, y, z, altura, grossura] por tronco.
+ *  shell (blocos perto): a copa é uma casca fechada cujo fundo segue o início de cada copa (altura sorteada pela
+ *  forma da árvore) e sobe na borda mais que o alto desce, deixando a parte de baixo mais estreita; troncos de
+ *  grossuras variadas (sob os centros das copas, fustes finos no meio e uma fileira na borda), devolvidos como
+ *  [x, y, z, altura, grossura] por tronco.
  *  Sem shell (blocos longe): a manta desce até o chão na borda, mais barata.
  *  cp = mata do bioma (engine/biome.js, bio.canopy): alturas, cor de base, o quanto o chão de folhagem sobe entre as
  *  copas e a mistura de formas de copa (domo, cone de conífera, guarda-chuva, emergente) com o tom de cada uma e,
@@ -215,12 +217,20 @@ export function canopyMesh(cls, S, gs, gh, isWood, bm, ox, oz, shell, cp = CP0) 
   const [H0, H1] = cp.h, mix = cp.mix, acc = cp.acc;
   const crownE = (i, j) => { const u = h2(i, j, seed + 9); let e = 0; while (e < acc.length - 1 && u >= acc[e]) e++; return e; };
   const crownH = (i, j, e) => (H0 + (H1 - H0) * h2(i, j, seed + 4) ** 1.3) * (mix[e][0] === CROWN.TALL ? 1.15 : mix[e][0] === CROWN.FLAT ? 0.85 : 1);
-  let hitE = -1, hitT = 0;               // copa que dá a altura no último ponto (forma/tom) e quanto do alto dela é
-  const crowns = (xm, zm) => {
+  // início da copa (fração da altura da árvore onde nasce a folhagem), por forma: conífera desce quase ao chão,
+  // domo no meio, guarda-chuva e emergente com fuste longo. Cada copa sorteia o seu dentro da faixa.
+  // ~15% das copas largas (não as cônicas, estreitas demais para a grade) descem até o chão (folhagem desde a base:
+  // árvore nova, arvoreta, cipoal)
+  const BF = [[0.12, 0.45], [0.03, 0.22], [0.28, 0.6], [0.2, 0.55]], LOWF = 0.15;
+  // fundo fofo: o de baixo de cada copa é uma tigela arredondada (mais baixa no centro, sobe em arco até a metade
+  // da copa na beira); a mata por baixo é a união delas por mínimo suave (k m), sem quina nem ponta entre copas
+  const smin = (a, b, k) => { const h = Math.max(k - Math.abs(a - b), 0) / k; return Math.min(a, b) - h * h * k * 0.25; };
+  let hitE = -1, hitT = 0, hitB = 0;     // copa que dá a altura no último ponto (forma/tom), quanto do alto dela é e
+  const crowns = (xm, zm) => {           // a altura (m) do fundo da folhagem ali
     xm += ox; zm += oz;
     const ci = Math.floor(xm / cr), cj = Math.floor(zm / cr);
-    let best = 0, sum = 0;
-    hitE = -1; hitT = 0;
+    let best = 0, sum = 0, ub = Infinity;
+    hitE = -1; hitT = 0; hitB = 0;
     for (let j = cj - 1; j <= cj + 1; j++) for (let i = ci - 1; i <= ci + 1; i++) {
       const [px, pz, r0] = center(i, j), e = crownE(i, j), sh = mix[e][0], hc = crownH(i, j, e);
       // raio: árvore alta = copa larga; conífera = cone estreito; guarda-chuva = largo e chato
@@ -230,9 +240,13 @@ export function canopyMesh(cls, S, gs, gh, isWood, bm, ox, oz, shell, cp = CP0) 
       if (d2 >= 1) continue;
       const prof = sh === CROWN.CONE ? 0.12 + 0.88 * (1 - Math.sqrt(d2)) : sh === CROWN.FLAT ? 0.78 + 0.22 * (1 - d2) ** 0.15 : 0.6 + 0.4 * Math.sqrt(Math.sqrt(1 - d2));
       const hh = hc * prof;
+      const bf = BF[sh] || BF[0], b0 = sh !== CROWN.CONE && h2(i, j, seed + 17) < LOWF ? 0 : hc * (bf[0] + (bf[1] - bf[0]) * h2(i, j, seed + 11));
+      const u = b0 + (hc - b0) * 0.65 * (b0 ? 1 - Math.sqrt(1 - d2) : d2 * d2);   // a do chão fica rente por mais tempo
+      ub = ub === Infinity ? u : smin(ub, u, 1.5);
       if (hh > best) { best = hh; hitE = e; hitT = prof; }
     }
     const fl = (sum / 9) * cp.floor;
+    hitB = ub === Infinity ? fl * 0.75 : smin(ub, fl * 0.75, 2.5);
     if (fl >= best) { hitE = -1; return fl; }
     return best;
   };
@@ -241,12 +255,16 @@ export function canopyMesh(cls, S, gs, gh, isWood, bm, ox, oz, shell, cp = CP0) 
   const nx = Math.ceil(S / gs) + 1, step = S / (nx - 1);
   const H = new Float32Array(nx * nx), top = new Int32Array(nx * nx).fill(-1), bot = new Int32Array(nx * nx).fill(-1);
   const KE = new Int8Array(nx * nx).fill(-1), KT = new Float32Array(nx * nx);   // copa (forma/tom) e alto dela por ponto
+  const CB = shell ? new Float32Array(nx * nx) : null;                          // início da copa (m acima do chão)
   for (let j = 0; j < nx; j++) for (let i = 0; i < nx; i++) {
     const xm = i * step, zm = j * step;
     const cov = sstep(0.28, 0.62, at(tree, xm, zm));
-    if (cov <= 0) continue;
+    if (cov <= 0 && !shell) continue;
     const big = (isWood(xm, zm) ? 1.08 : 0.95) * (0.9 + 0.2 * h2(Math.floor((xm + ox) / 80), Math.floor((zm + oz) / 80), seed + 3));
-    H[j * nx + i] = Math.max(0, cov * (crowns(xm, zm) * big - CLEAR));
+    const top = crowns(xm, zm) * big;
+    if (shell) CB[j * nx + i] = hitB * big;            // também fora da copa: dá a altura da borda
+    if (cov <= 0) continue;
+    H[j * nx + i] = Math.max(0, cov * (top - CLEAR));
     KE[j * nx + i] = hitE; KT[j * nx + i] = hitT;
   }
   // borda arredondada: perto da borda da mata a copa desce em arco (como o lado de uma copa), não em paredão.
@@ -264,23 +282,40 @@ export function canopyMesh(cls, S, gs, gh, isWood, bm, ox, oz, shell, cp = CP0) 
     if (i < nx - 1) relax(k, k + 1, 1);
     if (j < nx - 1) { relax(k, k + nx, 1); if (i < nx - 1) relax(k, k + nx + 1, 1.414); if (i > 0) relax(k, k + nx - 1, 1.414); }
   }
-  for (let k = 0; k < nx * nx; k++) {
+  const circ = (d, r) => { const f = Math.min(1, (d * step) / r); return Math.sqrt(f * (2 - f)); };
+  // perto (shell): a massa é uma lente. TOP = alto da copa, BOT = início da copa (tigelas de cada copa unidas
+  // por mínimo suave), MID = onde as duas faces se encontram na borda. Na borda o alto desce em arco
+  // de RE m e o fundo sobe em arco de RB > RE m: a parte de baixo da mata fica mais estreita que a de cima e os
+  // troncos da borda aparecem por baixo.
+  let TOP = null, BOT = null, MID = null;
+  if (shell) {
+    const RB = 13;
+    TOP = new Float32Array(nx * nx); BOT = new Float32Array(nx * nx); MID = new Float32Array(nx * nx);
+    for (let k = 0; k < nx * nx; k++) {
+      const b0 = Math.max(0.15, CB[k]);
+      if (!(H[k] > 0)) { MID[k] = b0 + 1; continue; }
+      const t = CLEAR + H[k], b = t - 1.5 < 0.15 ? t * 0.5 : Math.min(b0, t - 1.5), m = b + (t - b) * 0.4;
+      TOP[k] = m + (t - m) * circ(Dg[k], RE);
+      BOT[k] = m - (m - b) * circ(Dg[k], RB);
+      MID[k] = m;
+    }
+  } else for (let k = 0; k < nx * nx; k++) {
     if (!(H[k] > 0)) continue;
-    const f = Math.min(1, (Dg[k] * step) / RE);
-    H[k] *= Math.sqrt(f * (2 - f));
+    H[k] *= circ(Dg[k], RE);
   }
   const vert = (k, under) => {
     const xm = (k % nx) * step, zm = Math.floor(k / nx) * step, h = H[k], g = gh(xm, zm);
-    if (h < 0.8) return bm.v(xm, shell ? g + CLEAR : g - 0.6, zm, 0, 1, 0, BASE.map((x) => x * 0.55));   // borda: comum às duas faces
-    if (under) return bm.v(xm, g + CLEAR + h * 0.22, zm, 0, -1, 0, BASE.map((x) => x * 0.45));
+    if (h < 0.8) return bm.v(xm, shell ? g + MID[k] : g - 0.6, zm, 0, 1, 0, BASE.map((x) => x * 0.32));   // borda: comum às duas faces
+    if (under) return bm.v(xm, shell ? g + BOT[k] : g - 0.6, zm, 0, -1, 0, BASE.map((x) => x * 0.26));
     const s = colAt(xm, zm).map(s2l), l = 0.2126 * s[0] + 0.7152 * s[1] + 0.0722 * s[2] + 1e-4;
     const hue = s.map((x) => Math.min(1.6, Math.max(0.5, x / l)));            // tom da foto (mais amarelo / mais azul)
     const lit = Math.min(1.3, Math.max(0.75, (l / 0.035) ** 0.3));           // copa clara / escura na foto
     const tip = 0.72 + 0.28 * Math.min(1, h / 10);                           // mais escuro por baixo
+    const side = shell ? 0.45 + 0.55 * sstep(0, 5, TOP[k] - MID[k]) : 1;    // lado da copa perto do início: escuro
     const e = KE[k], tint = e >= 0 ? mix[e][2] : null, bloom = e >= 0 ? mix[e][3] : null;
-    const c = BASE.map((x, q) => x * (0.5 + 0.5 * hue[q]) * lit * tip * (tint ? tint[q] : 1));
+    const c = BASE.map((x, q) => x * (0.5 + 0.5 * hue[q]) * lit * tip * side * (tint ? tint[q] : 1));
     if (bloom) { const w = 0.85 * sstep(0.55, 0.85, KT[k]); for (let q = 0; q < 3; q++) c[q] += (bloom[q] * 0.8 * Math.min(1.15, lit) - c[q]) * w; }
-    return bm.v(xm, g + CLEAR + h, zm, 0, 1, 0, c);
+    return bm.v(xm, g + (shell ? TOP[k] : h), zm, 0, 1, 0, c);
   };
   const idOf = (k, under) => {
     const a = under && H[k] >= 0.8 ? bot : top;
@@ -299,15 +334,45 @@ export function canopyMesh(cls, S, gs, gh, isWood, bm, ox, oz, shell, cp = CP0) 
     face(i, j, false);
     if (shell) face(i, j, true);
   }
-  // troncos: sob cada centro de copa onde a copa é cheia
+  // borda do bloco: a casca para aí, e a do vizinho só a continua se bater (mesmo nível de detalhe, já carregado,
+  // mesma leitura da foto). Uma parede do alto ao fundo (longe: até o chão) fecha o lado; com vizinho igual ela
+  // fica escondida dentro da massa dele e, virada para fora, não aparece de dentro deste bloco.
+  const wall = (ka, kb, wx, wz) => {
+    if (Math.max(H[ka], H[kb]) < 0.8) return;
+    const Ta = idOf(ka, false), Tb = idOf(kb, false), Ba = idOf(ka, true), Bb = idOf(kb, true);
+    if (Bb !== Tb) bm.tri(Ta, Tb, Bb, wx, 0, wz);
+    if (Ba !== Ta) bm.tri(Ta, Bb, Ba, wx, 0, wz);
+  };
+  for (let t = 0; t < nx - 1; t++) {
+    wall(t, t + 1, 0, -1);                                            // z = 0
+    wall((nx - 1) * nx + t, (nx - 1) * nx + t + 1, 0, 1);             // z = S
+    wall(t * nx, (t + 1) * nx, -1, 0);                                // x = 0
+    wall(t * nx + nx - 1, (t + 1) * nx + nx - 1, 1, 0);               // x = S
+  }
+  // troncos: cada um sobe do chão até entrar ~0,8 m no fundo da copa logo acima (BOT), então a altura do fuste
+  // segue o início de cada copa. Grossura: árvore alta = tronco grosso, com sorteio.
   const trunks = [];
   if (shell) {
+    const kAt = (xm, zm) => Math.min(nx - 1, Math.max(0, Math.round(zm / step))) * nx + Math.min(nx - 1, Math.max(0, Math.round(xm / step)));
+    const H1 = cp.h[1], TW = 1.8;   // grossura geral dos troncos (escala do cilindro de raio 0,16–0,24 m)
     for (let cj = Math.floor(oz / cr); cj <= Math.floor((oz + S) / cr); cj++) for (let ci = Math.floor(ox / cr); ci <= Math.floor((ox + S) / cr); ci++) {
       const [px, pz, rr] = center(ci, cj), xm = px - ox, zm = pz - oz;
       if (xm < 0 || zm < 0 || xm >= S || zm >= S) continue;
-      const k = Math.min(nx - 1, Math.round(zm / step)) * nx + Math.min(nx - 1, Math.round(xm / step));
+      const k = kAt(xm, zm);
       if (H[k] < 3) continue;
-      trunks.push(xm, gh(xm, zm) - 0.3, zm, CLEAR + H[k] * 0.3 + 0.6, 0.45 + 0.8 * rr / cr);
+      const th = (0.55 + 0.9 * h2(ci, cj, seed + 12)) * (0.45 + 1.8 * Math.min(1, TOP[k] / H1) ** 2) * (0.8 + 0.4 * rr / cr);
+      trunks.push(xm, gh(xm, zm) - 0.2, zm, BOT[k] + 1.1, Math.min(5.5, th * TW));   // até ~2,6 m de diâmetro no pé
+    }
+    // fustes do meio da mata: árvores mais novas e finas entre as grandes, ~1 a cada 8 m (sorteio fixo no mundo),
+    // a maioria fina e algumas médias
+    const TS = 5;
+    for (let cj = Math.floor(oz / TS); cj <= Math.floor((oz + S) / TS); cj++) for (let ci = Math.floor(ox / TS); ci <= Math.floor((ox + S) / TS); ci++) {
+      if (h2(ci, cj, seed + 13) > 0.4) continue;
+      const xm = (ci + h2(ci, cj, seed + 14)) * TS - ox, zm = (cj + h2(ci, cj, seed + 15)) * TS - oz;
+      if (xm < 0 || zm < 0 || xm >= S || zm >= S) continue;
+      const k = kAt(xm, zm);
+      if (H[k] < 1.5) continue;
+      trunks.push(xm, gh(xm, zm) - 0.2, zm, BOT[k] + 0.8, (0.3 + 0.75 * h2(ci, cj, seed + 16) ** 2) * TW);
     }
     // borda da mata: uma fileira de troncos logo para dentro da borda da copa (é o que se vê de fora)
     const E = Math.max(1, Math.round(2.5 / step));
@@ -322,7 +387,7 @@ export function canopyMesh(cls, S, gs, gh, isWood, bm, ox, oz, shell, cp = CP0) 
       const wx = Math.floor((i * step + ox) / step), wz = Math.floor((j * step + oz) / step);
       if (!edge || h2(wx, wz, seed + 5) > 0.45) continue;
       const xm = (i + (h2(wx, wz, seed + 6) - 0.5) * 0.6) * step, zm = (j + (h2(wx, wz, seed + 7) - 0.5) * 0.6) * step;
-      trunks.push(xm, gh(xm, zm) - 0.3, zm, CLEAR + H[k] * 0.25 + 0.6, 0.6 + 0.5 * h2(wx, wz, seed + 8));
+      trunks.push(xm, gh(xm, zm) - 0.2, zm, BOT[kAt(xm, zm)] + 0.9, (0.4 + 1.1 * h2(wx, wz, seed + 8) ** 1.5) * TW);
     }
   }
   return trunks;

@@ -43,6 +43,7 @@ A última vista fica salva no navegador: recarregar a página volta para o mesmo
   - **Leito dos rios**: o relevo afunda sob rios, canais e lagos;
   - **Altura estimada**: prédios sem altura no mapa ganham a altura dos vizinhos parecidos;
   - **Prédios Overture**: prédios do Overture Maps no lugar dos do OpenStreetMap;
+  - **Arquitetura procedural** (painel na tecla B): cada planta do mapa vira um prédio de um estilo (casa vitoriana, prédio paulistano, galpão...) com andares, janelas, varandas e telhado parametrizáveis;
   - céu, neblina, sombra de nuvens, tone mapping, vinheta e reflexo do sol.
 
 ## Estrutura
@@ -56,6 +57,10 @@ A última vista fica salva no navegador: recarregar a página volta para o mesmo
 | `src/engine/roads.js` | Ruas realistas: perfil das vias, pontes, viadutos, rampas, túneis |
 | `src/engine/heights.js` | Altura estimada dos prédios sem dado |
 | `src/engine/overture.js` | Prédios do Overture Maps |
+| `src/engine/archi-defs.js` | Arquitetura procedural: catálogo de estilos, regiões e parâmetros do painel |
+| `src/engine/archi.js` | Arquitetura procedural: gera o prédio (fachada, varandas, telhado, extras) a partir da planta e do estilo |
+| `src/engine/lots.js` | Lote da frente de cada prédio: acesso de carro ou rampa da garagem, caminho e degraus, muro/cerca e portão, jardim, árvore, carro na vaga |
+| `src/layers/archi-panel.js` | Camada e painel de controle da arquitetura procedural |
 | `src/engine/pmtiles.js` | Leitor de arquivos PMTiles (usado pelo Overture) |
 | `src/engine/tiles.js` | Leitor de tiles vetoriais (MVT) e geometria básica |
 | `src/engine/ground.js` | Relevo Terrarium suavizado (remove os "morrinhos" de prédios e árvores) |

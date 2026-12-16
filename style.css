@@ -102,6 +102,13 @@ body[data-inspect] #scene3d { cursor: crosshair; }
 .side-panel::-webkit-scrollbar-track, .side-panel ::-webkit-scrollbar-track { background: transparent; }
 .side-panel::-webkit-scrollbar-thumb, .side-panel ::-webkit-scrollbar-thumb { background: rgba(140, 180, 255, 0.3); border-radius: 4px; }
 .side-panel::-webkit-scrollbar-thumb:hover, .side-panel ::-webkit-scrollbar-thumb:hover { background: rgba(140, 180, 255, 0.5); }
+#archi-panel { left: 14px; width: min(330px, calc(100vw - 28px)); display: flex; flex-direction: column; overflow: hidden; padding-right: 6px; }
+#archi-panel > .lp-head, #archi-panel > .ap-master, #archi-panel > .tp-actions { flex: none; margin-right: 8px; }
+#archi-panel .tp-body { flex: 1 1 auto; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-right: 8px; }
+#archi-panel .tp-sec label small { display: block; line-height: 1.3; }
+#archi-panel .ap-note { margin: 0 0 4px; font-size: 11px; line-height: 1.35; color: #8ea6d6; }
+#archi-panel .ap-sel { grid-template-columns: 1fr; }
+#archi-panel select { width: 100%; margin-top: 2px; padding: 4px 6px; font: inherit; color: #e8f0ff; background: #1a2a4c; border: 1px solid rgba(140, 180, 255, 0.3); border-radius: 6px; cursor: pointer; }
 @media (max-width: 700px) { #traffic-panel .tp-body { columns: 1; } #traffic-panel .tp-stats { grid-template-columns: 1fr 1fr; } }
 .side-panel .lp-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 4px; }
 .side-panel .lp-head button { padding: 2px 8px; font-size: 13px; background: transparent; color: #9fb3d8; }

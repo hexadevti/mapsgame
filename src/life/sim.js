@@ -1214,8 +1214,10 @@ function buildFurniture(net, R, kinds, cx, cz, rad) {
         if (n.ctl && en.ph >= 0) {
           if (!kSig) continue;
           // semáforo: coluna na calçada, braço sobre a pista, grupo focal no braço e repetidor na coluna
-          // a coluna fica 2,5 m atrás da linha de retenção (longe da pintura e do para-choque de quem para nela)
-          const A = approach(en, Math.max(en.sl + 2.5, (en.cd || 0) + 0.6), lat), reach = Math.min(lat + (e.ow ? 0 : -e.w / 4), 7.5), H = 6.1;
+          // a coluna fica na esquina, logo depois do arco do meio-fio, À FRENTE da faixa de pedestres e da linha de
+          // retenção (que ficam recuadas atrás dela: life/net.js) — quem para na linha vê o grupo focal adiante
+          const dp = Math.min(Math.max(en.sd, en.cd || 0) + 0.6, en.zebra ? en.xd - 2.6 : en.sl - 1.9);
+          const A = approach(en, dp, lat), reach = Math.min(lat + (e.ow ? 0 : -e.w / 4), 7.5), H = 6.1;
           // o grupo focal fica sobre a faixa; se a coluna precisa sair da pista, o braço vai da nova coluna até ele
           const hx = A.x - A.Rv[0] * reach, hz = A.z - A.Rv[2] * reach;
           if (!seat(A)) continue;

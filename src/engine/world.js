@@ -29,6 +29,38 @@ const key = (z, x, y) => `${z}/${x}/${y}`;
 // compara chaves de ordem de carga ([trecho, desempate, substituto/detalhe, bloco]) em ordem lexicográfica
 const cmpOrder = (a, b) => (a[0] - b[0]) || (a[1] - b[1]) || (a[2] - b[2]);
 
+/** Tronco da mata (instanciado: x/z = grossura, y = altura do fuste; unidades: altura 1, raio 0,24 no pé do
+ *  fuste): fuste de 6 lados que afina para cima, pé alargado e 5 raízes em aba saindo da base, rentes ao chão.
+ *  Faces chapadas (baixo-poli), viradas para fora. */
+function trunkGeometry() {
+  const P = [], N = 6, TAU = Math.PI * 2;
+  const tri = (a, b, c, out) => {          // out = direção para fora: acerta o sentido da face
+    const u = [b[0] - a[0], b[1] - a[1], b[2] - a[2]], v = [c[0] - a[0], c[1] - a[1], c[2] - a[2]];
+    const n = [u[1] * v[2] - u[2] * v[1], u[2] * v[0] - u[0] * v[2], u[0] * v[1] - u[1] * v[0]];
+    if (n[0] * out[0] + n[1] * out[1] + n[2] * out[2] < 0) P.push(...a, ...c, ...b); else P.push(...a, ...b, ...c);
+  };
+  const ring = [[0.4, 0], [0.25, 0.08], [0.16, 1]];   // (raio, altura): pé alargado e fuste
+  for (let r = 0; r < ring.length - 1; r++) for (let s = 0; s < N; s++) {
+    const a0 = (s / N) * TAU, a1 = ((s + 1) / N) * TAU, am = (a0 + a1) / 2, [r0, y0] = ring[r], [r1, y1] = ring[r + 1];
+    const p = (rr, a, y) => [rr * Math.cos(a), y, rr * Math.sin(a)], out = [Math.cos(am), 0, Math.sin(am)];
+    tri(p(r0, a0, y0), p(r0, a1, y0), p(r1, a1, y1), out);
+    tri(p(r0, a0, y0), p(r1, a1, y1), p(r1, a0, y1), out);
+  }
+  // raízes: aba fina que sai do pé e desce até o chão, comprimentos alternados
+  for (let k = 0; k < 5; k++) {
+    const a = (k / 5) * TAU + 0.35 * (k % 2), c = Math.cos(a), s = Math.sin(a), R = k % 2 ? 0.7 : 0.95, w = 0.06;
+    const o = [-s * w, 0, c * w], top = [0.22 * c, 0.09, 0.22 * s], tip = [R * c, -0.01, R * s], foot = [0.22 * c, -0.01, 0.22 * s];
+    const add = (q, f) => [q[0] + o[0] * f, q[1], q[2] + o[2] * f];
+    const T1 = add(top, 1), T2 = add(top, -1), F1 = add(foot, 1), F2 = add(foot, -1);
+    tri(F1, tip, T1, o); tri(F2, T2, tip, [-o[0], 0, -o[2]]);                        // os dois lados da aba
+    tri(T1, tip, T2, [c * 0.09, R - 0.22, s * 0.09]);                                 // a crista (de cima)
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(P, 3));
+  g.computeVertexNormals();
+  return g;
+}
+
 export class World {
   constructor(scene, renderer) {
     this.root = new THREE.Group();
@@ -66,13 +98,13 @@ export class World {
     this.matWalk = new THREE.MeshLambertMaterial({ vertexColors: true, depthWrite: false, polygonOffset: true, polygonOffsetFactor: -4, polygonOffsetUnits: -4 });
     // camada "Mapa das vias" (depuração): eixos do dado de origem, sempre por cima do 3D
     this.matDbg = new THREE.MeshBasicMaterial({ vertexColors: true, depthTest: false, depthWrite: false, fog: false, toneMapped: false, side: THREE.DoubleSide, transparent: true, opacity: 0.9 });
-    this.opts = { realRoads: false, riverBeds: false, estHeights: false, overture: false, satVeg: false, satGround: false, airports: false, roadMap: false, roadSkip: '', life: false, lifeZ: 16, parking: false, lighting: false, sidewalk: false,
+    this.opts = { realRoads: false, riverBeds: false, estHeights: false, overture: false, satVeg: false, satGround: false, airports: false, roadMap: false, roadSkip: '', life: false, lifeZ: 16, parking: false, lighting: false, sidewalk: false, archi: null,
       disk: typeof location === 'undefined' || !new URLSearchParams(location.search).has('nodisk') }; // blocos montados em disco (?nodisk desliga)
     // manta das copas (vegetação pela foto de satélite): facetada, cor por vértice
     this.matCanopy = new THREE.MeshLambertMaterial({ vertexColors: true, flatShading: true });
     this.matCanopy.defines = { A_CANOPY: 1 };
     this.matTrunk = new THREE.MeshLambertMaterial({ color: new THREE.Color().setRGB(0.17, 0.11, 0.07) });
-    this.trunkGeo = new THREE.CylinderGeometry(0.16, 0.24, 1, 6, 1, true).translate(0, 0.5, 0);
+    this.trunkGeo = trunkGeometry();
     this.matTree = new THREE.MeshLambertMaterial({ vertexColors: true });
     this.matTree.shadowSide = THREE.BackSide;
     // espécies de árvore e de planta baixa por bioma (engine/biome.js, modelos em engine/plantgeo.js)
@@ -112,7 +144,7 @@ export class World {
       this.changed = true;
       return;
     }
-    for (const c of this.chunks.values()) if (k === 'riverBeds' || k === 'estHeights' || k === 'overture' || k === 'satVeg' || k === 'satGround' || k === 'airports' || k === 'roadSkip' || c.z === MAX_Z || (k === 'life' && c.z >= this.opts.lifeZ)) c.stale = true; // leito dos rios muda o relevo, e a altura estimada os prédios, de todos os níveis
+    for (const c of this.chunks.values()) if (k === 'riverBeds' || k === 'estHeights' || k === 'archi' || k === 'overture' || k === 'satVeg' || k === 'satGround' || k === 'airports' || k === 'roadSkip' || c.z === MAX_Z || (k === 'life' && c.z >= this.opts.lifeZ)) c.stale = true; // leito dos rios muda o relevo, e a altura estimada os prédios, de todos os níveis
   }
   /** opções que valem para o bloco z (a rede do trânsito só até o zoom mínimo dela): o que vai para o worker e para a chave do disco */
   optsFor(z) {
@@ -427,6 +459,7 @@ export class World {
       if (o.col) bg.setAttribute('color', new THREE.BufferAttribute(o.col, 3));
       if (o.uv) bg.setAttribute('uv', new THREE.BufferAttribute(o.uv, 2));
       if (o.win) bg.setAttribute('aWin', new THREE.BufferAttribute(o.win, 4));
+      if (o.arc) bg.setAttribute('aArc', new THREE.BufferAttribute(o.arc, 4));
       bg.setIndex(new THREE.BufferAttribute(o.idx, 1));
       return bg;
     };
@@ -456,6 +489,12 @@ export class World {
       w.visible = this.opts.sidewalk; // montada com a camada ligada, mas desligada no meio do caminho
       tag(w, 'walk', msg.walk);
       g.add(w); c.walk = w;
+    }
+    if (msg.lot) { // chão dos lotes da frente (engine/lots.js): entrada de carro, caminho, gramado, canteiros
+      const w = new THREE.Mesh(geo(msg.lot), this.matWalk);
+      w.receiveShadow = true; w.renderOrder = -1;
+      tag(w, 'lot', msg.lot);
+      g.add(w);
     }
     if (msg.roads) {
       const r = new THREE.Mesh(geo(msg.roads), this.matRoad);
@@ -503,7 +542,15 @@ export class World {
     if (msg.trunks) {
       const t = msg.trunks, n = t.length / 5, mtx = new THREE.Matrix4(), q = new THREE.Quaternion(), s = new THREE.Vector3(), p = new THREE.Vector3();
       const im = new THREE.InstancedMesh(this.trunkGeo, this.matTrunk, n);
-      for (let i = 0; i < n; i++) { const k = i * 5; im.setMatrixAt(i, mtx.compose(p.set(t[k], t[k + 1], t[k + 2]), q, s.set(t[k + 4], t[k + 3], t[k + 4]))); }
+      // leve inclinação (2–7°, para um lado qualquer) e giro em volta do eixo (raízes variam), sorteados pela posição
+      const qy = new THREE.Quaternion(), ax = new THREE.Vector3(), Y = new THREE.Vector3(0, 1, 0);
+      const rnd = (a, b) => { const v = Math.sin(a * 12.9898 + b * 78.233) * 43758.5453; return v - Math.floor(v); };
+      for (let i = 0; i < n; i++) {
+        const k = i * 5, u1 = rnd(t[k], t[k + 2]), u2 = rnd(t[k + 2] + 3.1, t[k] - 7.7), u3 = rnd(t[k] + 11.3, t[k + 2] + 5.9);
+        ax.set(Math.cos(u1 * 6.2832), 0, Math.sin(u1 * 6.2832));
+        q.setFromAxisAngle(ax, 0.035 + 0.085 * u2).multiply(qy.setFromAxisAngle(Y, u3 * 6.2832));
+        im.setMatrixAt(i, mtx.compose(p.set(t[k], t[k + 1], t[k + 2]), q, s.set(t[k + 4], t[k + 3], t[k + 4])));
+      }
       im.computeBoundingSphere();
       im.castShadow = true; im.receiveShadow = true;
       tag(im, 'trunks');

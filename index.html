@@ -65,6 +65,7 @@
     <div id="opts-menu" class="hidden">
       <button id="layers-btn" type="button" title="Liga e desliga as melhorias visuais e muda a hora do dia">🗂️ Camadas <kbd>L</kbd></button>
       <button id="traffic-btn" type="button" title="Painel de controle do trânsito: volume, frota, motoristas, semáforos">🚦 Trânsito <kbd>T</kbd></button>
+      <button id="archi-btn" type="button" title="Painel da arquitetura procedural: estilos, andares, janelas, varandas, telhados, cores">🏛️ Arquitetura <kbd>B</kbd></button>
       <button id="inspect-btn" type="button" title="Modo depuração: clique em qualquer elemento da cena para ver a origem dos dados, a camada e onde o código o desenha">🔎 Inspetor <kbd>I</kbd></button>
       <button id="cache-btn" type="button" title="O que está guardado em disco neste navegador: ver, exportar, importar, limpar">💾 Cache</button>
       <button id="help-btn" type="button" title="Teclas e comandos">❓ Ajuda e teclas <kbd>H</kbd></button>
@@ -96,7 +97,7 @@
     <dl>
       <dt><kbd>O</kbd></dt><dd>menu de opções</dd>
       <dt><kbd>L</kbd></dt><dd>camadas e hora do dia</dd>
-      <dt><kbd>T</kbd></dt><dd>trânsito</dd>
+      <dt><kbd>T</kbd></dt><dd>trânsito</dd><dt><kbd>B</kbd></dt><dd>arquitetura dos prédios</dd>
       <dt><kbd>I</kbd></dt><dd>inspetor</dd>
       <dt><kbd>H</kbd></dt><dd>esta ajuda</dd>
       <dt><kbd>Esc</kbd></dt><dd>solta o veículo; sem veículo, volta ao mapa</dd>
@@ -118,6 +119,8 @@
   </div>
   <!-- Painel de controle do trânsito (preenchido por src/life/traffic-panel.js) -->
   <div id="traffic-panel" class="side-panel hidden"></div>
+  <!-- Painel da arquitetura procedural (preenchido por src/layers/archi-panel.js) -->
+  <div id="archi-panel" class="side-panel hidden"></div>
   <!-- Inspetor: o que é o elemento clicado, de onde vem e onde o código o monta (src/debug/inspect.js) -->
   <div id="inspect-panel" class="side-panel hidden"></div>
   <div id="loading-more" class="hidden"><span id="loading-more-text"></span></div>
