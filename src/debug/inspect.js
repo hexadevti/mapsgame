@@ -31,7 +31,7 @@ export function tag(obj, key, data) {
 }
 
 // discos com textura redonda: o canto transparente do quadrado não conta como clique
-const DISC = new Set(['treeao', 'light:pool', 'parked:shadow', 'veh:shadow']);
+const DISC = new Set(['treeao', 'light:pool']);
 const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 const up = (o, k) => { for (let p = o; p; p = p.parent) if (p.userData[k] !== undefined) return p.userData[k]; return undefined; };
 

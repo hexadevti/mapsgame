@@ -167,6 +167,16 @@ float aSunShadow() {
     r = mix( far, nearS, w );
   }
   #endif
+  #if NUM_DIR_LIGHT_SHADOWS > 2
+  // luz 2 = só os veículos (refeita todo quadro, mesma caixa da luz 1): soma com a sombra fixa sem escurecer duas vezes
+  vec3 cv = vDirectionalShadowCoord[ 2 ].xyz / vDirectionalShadowCoord[ 2 ].w;
+  vec2 ev = min( cv.xy, 1.0 - cv.xy );
+  float wv = smoothstep( 0.0, 0.08, min( ev.x, ev.y ) );
+  if ( wv > 0.0 && cv.z <= 1.0 && cv.z >= 0.0 ) {
+    DirectionalLightShadow s2 = directionalLightShadows[ 2 ];
+    r = min( r, mix( 1.0, getShadow( directionalShadowMap[ 2 ], s2.shadowMapSize, s2.shadowIntensity, s2.shadowBias, s2.shadowRadius, vDirectionalShadowCoord[ 2 ] ), wv ) );
+  }
+  #endif
   return r;
 }
 #endif
@@ -248,18 +258,27 @@ if ( uVN > 0 || uSLN > 0 ) {
           // PERTO (campo próximo: a uns poucos metros o facho ainda não se formou — o refletor inteiro brilha e
           // espalha): a 1 m o facho cobre ~1 m de altura, do chão até ~35 cm acima do farol, e vai se fechando no
           // facho de longe até ~3 m
-          // dois faróis, cada um com o seu facho (em ±(tp − 1) ao longo de rt): perto, duas manchas separadas;
-          // longe, os dois se sobrepõem num facho só
-          float qr = dot( q, rt ), hw = tp - 1.0;
-          // bordas macias perto: além do ângulo, uma faixa de ~0,2 m de penumbra (o refletor não é um ponto) — de
-          // perto a borda em metros não fica fina como um recorte; longe o termo some e vale o ângulo
-          float iqf = 1.0 / qf, e0 = max( 0.16 - 0.05 * iqf, 0.06 ), e1 = 0.38 + 0.25 * iqf;
-          float hl = 0.5 * ( ( 1.0 - smoothstep( e0, e1, abs( qr - hw ) * iqf ) ) + ( 1.0 - smoothstep( e0, e1, abs( qr + hw ) * iqf ) ) );
-          float nf = 1.0 - smoothstep( 1.0, 3.0, qf ), iq = iqf * iqf;
-          float pv = v < -0.06 ? pow( 0.06 / -v, 2.5 ) : 1.0;
-          pv = mix( pv, max( pv, 0.12 ), nf );
-          float top = 1.0 - smoothstep( -0.02 + 0.3 * iq - 0.04 * iqf, 0.01 + 0.45 * iq + 0.06 * iqf, v );
-          e += uVC[ i ] * hl * pv * smoothstep( -1.6, -0.75, v ) * top;
+          // dois faróis, cada um com o seu facho saindo da própria lente (em ±(tp − 1) ao longo de rt): ângulo,
+          // distância, queda e o lado que a superfície encara contados de cada farol — perto, duas manchas separadas,
+          // cada uma nascendo do seu farol; longe, os dois se sobrepõem num facho só
+          float hw = tp - 1.0;
+          for ( int sl = 0; sl < 2; sl++ ) {
+            vec3 qs = q - rt * ( sl == 0 ? hw : -hw );
+            float qfs = dot( qs, f ), ds2 = dot( qs, qs );
+            if ( qfs <= 0.05 * sqrt( ds2 ) || ds2 >= r2 ) continue;
+            float nls = dot( vlN, -qs * inversesqrt( max( ds2, 1e-4 ) ) ); if ( nls <= 0.0 ) continue;
+            float vs = dot( qs, up ) / qfs;
+            // bordas macias perto: além do ângulo, uma faixa de ~0,2 m de penumbra (o refletor não é um ponto) — de
+            // perto a borda em metros não fica fina como um recorte; longe o termo some e vale o ângulo
+            float iqf = 1.0 / qfs, e0 = max( 0.16 - 0.05 * iqf, 0.06 ), e1 = 0.38 + 0.25 * iqf;
+            float hl = 1.0 - smoothstep( e0, e1, abs( dot( qs, rt ) ) * iqf );
+            float nf = 1.0 - smoothstep( 1.0, 3.0, qfs ), iq = iqf * iqf;
+            float pv = vs < -0.06 ? pow( 0.06 / -vs, 2.5 ) : 1.0;
+            pv = mix( pv, max( pv, 0.12 ), nf );
+            float top = 1.0 - smoothstep( -0.02 + 0.3 * iq - 0.04 * iqf, 0.01 + 0.45 * iq + 0.06 * iqf, vs );
+            float ws = 1.0 - ds2 / r2;
+            vlE += uVC[ i ] * ( 0.5 * hl * pv * smoothstep( -1.6, -0.75, vs ) * top * nls * ws * ws / max( ds2, 2.0 ) );
+          }
         } else {
           float h = max( abs( dot( q, rt ) ) - ( -tp - 1.0 ), 0.0 ) / qf;
           // traseira (lanterna e freio): o mesmo jeito de facho, virado para trás e bem mais aberto e difuso — sai da
@@ -297,6 +316,9 @@ const REFLECT = /* glsl */ `
   vec3 R = reflect(pV, pN);
   float kp = float(A_PAINT), pm = step(0.75, kp);   // pm: lataria (verniz forte, quase espelho); o resto, verniz leve
   kp *= uPaint;
+  #ifdef A_PAINT_K
+  kp *= vPaintK;   // caixa de roda e assoalho: sem verniz (life.js, paintMask)
+  #endif
   float f0 = mix(0.16, 0.34, pm), fres = f0 + (1.0 - f0) * pow(1.0 - clamp(dot(-pV, pN), 0.0, 1.0), mix(4.0, 3.0, pm));
   float lit = step(0.0, dot(pN, uSunDir)) * aCloudShadow();
   #if defined( USE_SHADOWMAP ) && NUM_DIR_LIGHT_SHADOWS > 0

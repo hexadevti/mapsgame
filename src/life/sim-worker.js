@@ -42,7 +42,7 @@ onmessage = ({ data: m }) => {
       const out = { ...b, cnt: new Int32Array(VTYPES.length * 2), tcnt: new Int32Array(3), nSh: 0 };
       sim.step(m.dt, m.h, m.cam, m.focus, m.planes, m.night, out);
       sendFurn(); // rede mudou ou a câmera andou: sinalização nova, antes do quadro que a usa
-      postMessage({ type: 'frame', bufs: b, cnt: out.cnt, tcnt: out.tcnt, nSh: out.nSh, sig: sim.sigCodes(), sel: sim.selPath(), pk: sim.pk, snd: soundOf(m.cam), furnVer: sim.furnVer, night: m.night, ts: m.ts, stats: sim.stats() },
+      postMessage({ type: 'frame', bufs: b, cnt: out.cnt, tcnt: out.tcnt, nSh: out.nSh, sig: sim.sigCodes(), sel: sim.selPath(), pk: sim.pk, snd: soundOf(m.ear || m.cam), furnVer: sim.furnVer, night: m.night, ts: m.ts, stats: sim.stats() },
         Object.values(b).map((a) => a.buffer));
       sim.pk = null;
       break;

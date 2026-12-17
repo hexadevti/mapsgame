@@ -12,6 +12,8 @@
 //  · turbo: assobio (ruído em banda estreita) que sobe com a pressão, e o "tsss" da válvula de alívio ao tirar o pé.
 //  · freio-motor (carreta): pulsos curtos e fortes, silencioso aberto ("brrrap").
 //  · pneus: ruído rosa em duas faixas (rolagem ~0,5–1,5 kHz e o ronco grave), com a textura do asfalto variando.
+//  · freio (stop 0..1 = intensidade da freada): atrito das pastilhas (cresce com a força e a velocidade); chiado
+//    tonal perto de parar, só nos veículos que chiam (c.sq, tom c.sqf); freada forte: pneu cantando, pulsado pelo ABS.
 // Parâmetros (k-rate, alisados no lado principal): on, rpm, load 0..1, dop (Doppler), eng/tire (volumes), spd (m/s),
 // brake (freio-motor). A forma do motor chega pela porta (cfg) quando a voz é atribuída a um veículo.
 
@@ -35,19 +37,19 @@ class BQ {   // biquad RBJ, forma direta II transposta
 class Engine extends AudioWorkletProcessor {
   static get parameterDescriptors() {
     const k = (name, defaultValue, maxValue) => ({ name, defaultValue, minValue: 0, maxValue, automationRate: 'k-rate' });
-    return [k('on', 0, 1), k('rpm', 800, 20000), k('load', 0, 1), k('dop', 1, 2), k('eng', 0, 8), k('tire', 0, 8), k('spd', 0, 120), k('brake', 0, 1)];
+    return [k('on', 0, 1), k('rpm', 800, 20000), k('load', 0, 1), k('dop', 1, 2), k('eng', 0, 8), k('tire', 0, 8), k('spd', 0, 120), k('brake', 0, 1), k('stop', 0, 1)];
   }
   constructor() {
     super();
     this.c = null; this.s = ((Math.random() * 4294967295) >>> 0) || 1;
     this.d1 = new Float32Array(DL); this.d2 = new Float32Array(DL);
-    this.f = Array.from({ length: 10 }, () => new BQ());
+    this.f = Array.from({ length: 13 }, () => new BQ());
     this.clear();
-    this.port.onmessage = (ev) => { this.c = ev.data; this.clear(); this.ph = Math.random(); };
+    this.port.onmessage = (ev) => { if ('scr' in ev.data) { this.scrOK = ev.data.scr; return; } this.scrOK = 0; this.c = ev.data; this.clear(); this.egP = this.tAP = undefined; this.ph = Math.random(); };
   }
   clear() {
     this.w = 0; this.ph = 0; this.j = 0; this.e1 = this.e2 = this.ke = this.lpL = 0; this.boost = 0; this.bov = 0; this.lastLoad = 0;
-    this.p0 = this.p1 = this.p2 = 0; this.slow = 0; this.lw = 0;
+    this.p0 = this.p1 = this.p2 = 0; this.slow = 0; this.lw = 0; this.sqPh = 0; this.vib = 0; this.abs = 0;
     this.d1.fill(0); this.d2.fill(0); for (const f of this.f) f.reset();
   }
   rnd() { let x = this.s; x ^= x << 13; x ^= x >>> 17; x ^= x << 5; this.s = x >>> 0; return this.s / 2147483648 - 1; }   // −1..1
@@ -57,15 +59,15 @@ class Engine extends AudioWorkletProcessor {
     const c = this.c;
     if (!c || P.on[0] < 0.5) { out.fill(0); return true; }
     const n = out.length, sr = sampleRate, f = this.f;
-    const rpm = Math.max(P.rpm[0], 1), load = P.load[0], dop = Math.min(Math.max(P.dop[0], 0.5), 2), eg = P.eng[0], tg = P.tire[0], spd = P.spd[0], brk = P.brake[0] > 0.5;
+    const rpm = Math.max(P.rpm[0], 1), load = P.load[0], dop = Math.min(Math.max(P.dop[0], 0.5), 2), eg = P.eng[0], tg = P.tire[0], spd = P.spd[0], brk = P.brake[0] > 0.5, stop = P.stop[0];
 
     // pulso: largura proporcional ao intervalo entre explosões (limitada), mais estreito no freio-motor
     const fire = (rpm / 60) * (c.cyl / 2);
     let tau = Math.min(Math.max(c.tau / fire, 0.0006), 0.006) / dop; if (brk) tau *= 0.45;
     const a = Math.exp(-1 / (tau * sr)), ia = 1 - a, norm = tau * sr * Math.E;   // pico do pulso = amplitude pedida
     const dph = ((rpm / 120) * dop) / sr;                                         // ciclo de 4 tempos = 2 voltas
-    const D1 = Math.min(DL - 1, Math.max(8, Math.round(((2 * c.pipe) / C) * sr / dop)));
-    const D2 = Math.min(DL - 1, Math.max(4, Math.round(((2 * c.pipe2) / C) * sr / dop)));
+    const D1 = Math.min(DL - 1, Math.max(8, Math.round(((2 * c.pipe) / C) * sr)));
+    const D2 = Math.min(DL - 1, Math.max(4, Math.round(((2 * c.pipe2) / C) * sr)));
 
     const muf = c.muf * (1 + 1.4 * load) * (brk ? 2.6 : 1) * dop;
     f[0].set(LP, muf, 0.7); f[1].set(LP, muf * 1.7, 0.6);
@@ -84,14 +86,23 @@ class Engine extends AudioWorkletProcessor {
     f[8].set(LP, 150 * dop, 0.7);                  // ronco grave do pneu
     f[9].set(HP, 26, 0.7);                         // tira o nível contínuo dos pulsos
     this.slow += (this.rnd() * 0.6 - this.slow) * 0.03;   // textura do asfalto (varia a cada bloco)
+    // freio: atrito ∝ força × velocidade; chiado só bem perto de parar; pneu cantando acima de ~65% da força máxima
+    const fric = stop > 0.02 ? 0.16 * stop * Math.min(1, spd / 10) : 0;
+    const sqA = c.sq && spd > 0.2 && spd < 7 ? 0.12 * c.sq * stop ** 1.5 * (1 - spd / 7) * Math.min(1, spd / 0.8) : 0;
+    const scr = this.scrOK && spd > 1.5 ? 0.55 * Math.max(0, (stop - 0.65) / 0.35) * Math.min(1, spd / 6) : 0;
+    if (fric) f[10].set(BP, (500 + 20 * spd) * dop, 0.8);
+    if (scr) { f[11].set(BP, (1250 + 25 * spd) * dop, 7); f[12].set(BP, 2600 * dop, 9); }
+    this.vib += (5.5 * TAU) / sr * n;   // vibrato do chiado
+    const sqF = c.sqf * dop * (1 + 0.012 * Math.sin(this.vib)) / sr, absF = (14 * TAU) / sr;
 
     const kA = Math.exp(-1 / (0.00035 * sr)), bovD = Math.exp(-1 / (0.14 * sr));
     const ld = brk ? 1.3 : c.ld0 + (1 - c.ld0) * load;   // carga mínima: o diesel bate forte mesmo em marcha lenta
     const knock = c.knock * (brk ? 0.15 : 1.15 - 0.6 * load), nz = c.noise * (brk ? 1.7 : 1);
     const refl = c.refl, r2 = c.refl2, g1 = c.g1, g2 = c.g2, jit = c.jit, intake = c.intake * (0.2 + load), tb = c.turbo * this.boost;
-    const tAmp = tg * (1 + this.slow), cyl = c.cyl, offs = c.offs, cg = c.cg, d1 = this.d1, d2 = this.d2;
+    const eg0 = this.egP ?? eg, deg = (eg - eg0) / n, tA0 = this.tAP ?? tg * (1 + this.slow), tA1 = tg * (1 + this.slow), dtA = (tA1 - tA0) / n; this.egP = eg; this.tAP = tA1;
+    let egI = eg0, tAmp = tA0; const cyl = c.cyl, offs = c.offs, cg = c.cg, d1 = this.d1, d2 = this.d2;
     let ph = this.ph, j = this.j, e1 = this.e1, e2 = this.e2, ke = this.ke, lpL = this.lpL, w = this.w, bov = this.bov;
-    let p0 = this.p0, p1 = this.p1, p2 = this.p2, lw = this.lw;
+    let p0 = this.p0, p1 = this.p1, p2 = this.p2, lw = this.lw, sqPh = this.sqPh, abs = this.abs;
 
     for (let i = 0; i < n; i++) {
       ph += dph;
@@ -120,17 +131,21 @@ class Engine extends AudioWorkletProcessor {
       if (tb > 0.002) y += f[6].run(wn) * tb * 6;
       if (bov > 0.002) { y += (wn - lw) * bov * 0.12; bov *= bovD; }
       lw = wn;
-      y = f[9].run(y) * eg;
+      egI += deg; tAmp += dtA;
+      y = f[9].run(y) * egI;
       if (tAmp > 0.0005) {   // ruído rosa (filtro de Paul Kellet)
         const w2 = this.rnd();
         p0 = 0.99765 * p0 + w2 * 0.099046; p1 = 0.963 * p1 + w2 * 0.2965164; p2 = 0.57 * p2 + w2 * 1.0526913;
         const pk = (p0 + p1 + p2 + w2 * 0.1848) * 0.2;
         y += (f[7].run(pk) * 1.5 + f[8].run(pk) * 0.8) * tAmp;
       }
-      out[i] = y / (1 + Math.abs(y) * 0.3);   // saturação suave: picos não estouram
+      if (fric) y += f[10].run(wn) * fric;
+      if (sqA) { sqPh += sqF; if (sqPh > 1) sqPh -= 1; y += (Math.sin(TAU * sqPh) + 0.3 * Math.sin(2 * TAU * sqPh)) * sqA; }
+      if (scr) { abs += absF; const pulse = 0.55 + 0.45 * Math.sin(abs); y += (f[11].run(wn) * 1.6 + f[12].run(wn)) * scr * pulse * 3; }
+      out[i] = y / (1 + Math.abs(y) * 0.12);   // saturação bem suave (o limitador no fim da cadeia cuida dos picos)
     }
     this.ph = ph; this.j = j; this.e1 = e1; this.e2 = e2; this.ke = ke; this.lpL = lpL; this.w = w; this.bov = bov;
-    this.p0 = p0; this.p1 = p1; this.p2 = p2; this.lw = lw;
+    this.p0 = p0; this.p1 = p1; this.p2 = p2; this.lw = lw; this.sqPh = sqPh; this.abs = abs % TAU;
     return true;
   }
 }

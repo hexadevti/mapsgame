@@ -2,8 +2,8 @@
 // no Web Worker (life/sim-worker.js). A página só manda a câmera e os blocos com rede e recebe, a cada quadro, as
 // matrizes prontas para as malhas instanciadas (life/life.js).
 
-import { BUSWAY, hash2, sample, Net, laneOffset, junctionCurve, bezPrep, bezAt, surfY, surfK, movements, exitLane } from './net.js';
-import { MAXV, MAXC, LOD_NEAR, V_DENS, ROUTE_W, DAY_V, END_V, BUS_F, TRUCK_F, tpDefaults, tab, hexLin, regionOf, tuneCtl, sigState, sigClear,
+import { BUSWAY, hash2, sample, Net, laneOffset, junctionCurve, bezPrep, bezAt, bezK, surfY, surfK, movements, exitLane } from './net.js';
+import { SH_W, SH_L, MAXV, MAXC, LOD_NEAR, V_DENS, ROUTE_W, DAY_V, END_V, BUS_F, TRUCK_F, tpDefaults, tab, hexLin, regionOf, tuneCtl, sigState, sigClear,
   KIND, VTYPES, CAR_COL, TRUCK_COL, MOTO_COL, RAILT, RAIL_KEYS, MAXT, GB, WHITE, Frust } from './common.js';
 
 export const TP = tpDefaults(); // a página manda os valores guardados logo ao criar o worker
@@ -92,16 +92,17 @@ function lightsOf(a, rn, dt, W, k) {
 }
 // PÉ NO FREIO (e no acelerador) de um motorista: a aceleração não salta para o que a velocidade-alvo pede — cresce
 // aos poucos (limite de "tranco", m/s³) e, perto de parar, ele alivia o freio para o carro não dar o solavanco do fim.
-// Cada freada tem seu jeito: firmeza e alívio variam (B.f), e de vez em quando (~12%) o motorista se distrai — demora
+// Cada freada tem seu jeito: firmeza e alívio variam (B.f), e de vez em quando (~5%) o motorista se distrai — demora
 // um instante e freia brusco, sem aliviar no fim (o carro balança). O limite de espaço (gap) continua valendo por fora.
 // velocidade para parar em g m atrás de quem anda a vl: freada constante (v² = k·g) de longe e, no último ~1,2 m, a
 // freada vai sumindo aos poucos (v² = k·g²/(g + 1,2)) — o carro encosta sem o tranco do fim
+const KST = 4.2;   // v² = k·g: freada de ~2,1 m/s² até quem está parado (a confortável de um motorista comum, 1,5–2,5)
 function stopV(g, k, vl) { return g <= 0 ? 0 : Math.sqrt(vl * vl * 0.9 + (k * g * g) / (g + 1.2)); }
 // O QUE O MOTORISTA VÊ do carro da frente (lead): cada um tem seu tempo de reação (dr.rt, 0,3–1,2 s — a velocidade
 // do da frente chega a ele atrasada: quem demora, freia tarde e mais forte) e sua antecipação (dr.an, 0–1: quem é
 // atento já tira o pé ao ver a luz de freio do da frente ou o carro logo adiante dele — no máximo um à frente — frear)
 function leadSeen(a, lead, vl, dt) {
-  let r = a.dr; if (!r) r = a.dr = { rt: 0.3 + rnd() * 0.9, an: rnd() < 0.3 ? 0 : rnd(), pv: vl, ld: null };
+  let r = a.dr; if (!r) r = a.dr = { rt: 0.3 + rnd() * 0.9, an: rnd() < 0.15 ? 0 : 0.3 + 0.7 * rnd(), pv: vl, ld: null };
   if (r.ld !== lead) { r.ld = lead; r.pv = vl; }
   r.pv += (vl - r.pv) * Math.min(1, dt / r.rt);
   let p = Math.max(vl - 1.5, Math.min(vl + 3, r.pv));
@@ -111,6 +112,46 @@ function leadSeen(a, lead, vl, dt) {
   }
   return Math.max(0, p);
 }
+// TROCA DE FAIXA — modelo de jerk mínimo. O deslocamento lateral é um polinômio de grau 5 na distância andada, que
+// sai do estado em que o carro está (posição, inclinação a.ol e curvatura a.oc do caminho em relação à faixa) e
+// chega ao meio da faixa nova com inclinação e curvatura 0: volante e rumo mudam sem salto em nenhum instante (o
+// controle antigo, de inclinação limitada, virava a curvatura de +máx para −máx de uma vez — o tranco no meio da
+// manobra). O comprimento vem do conforto: o pico de aceleração lateral da quíntica é 5,77·Δ·v²/D², então
+// D ≥ v·√(5,77·Δ/a) — com a = 1 m/s² (carro), 0,7 (ônibus, caminhão) e 2 (moto), uns 4,5 s para trocar 3,5 m, como
+// um motorista faz; devagar, o limite é o esterço: a inclinação de pico 1,875·Δ/D não passa de 0,55 (moto 0,88).
+// Mudou o alvo no meio (outra faixa, ultrapassagem, corredor) ou a velocidade cresceu: replaneja do estado atual,
+// sem quebra — mas nunca mais longo do que a inclinação que já leva permite sem passar do meio da faixa.
+const lcTau = (a, ad) => Math.sqrt(5.77 * ad / (a.T.moto ? 2 : a.heavy ? 0.7 : 1)) || 1;   // s de manobra no conforto
+const lcMin = (a, ad) => 1.875 * ad / (a.T.moto ? 0.88 : 0.55);                                 // m: o esterço de pico
+function lcLen(a, d, v, cap) {
+  const ad = Math.abs(d);
+  return Math.max(lcMin(a, ad), Math.min(cap, v * lcTau(a, ad)), 0.5);
+}
+// velocidade de projeto (a.lpV): aquela para a qual o comprimento D dá a aceleração lateral de conforto. Se a
+// velocidade real se afasta dela, o que falta é reescalado (aceleração lateral ∝ v²/D²: D ∝ v a mantém)
+function lcPlan(a, to, D, x0, vp) {
+  const q = a.lq || (a.lq = new Float64Array(6)), d = to - a.off, v0 = a.ol, a0 = a.oc || 0, D2 = D * D;
+  q[0] = a.off; q[1] = v0; q[2] = a0 / 2;
+  q[3] = (20 * d - 12 * v0 * D - 3 * a0 * D2) / (2 * D2 * D);
+  q[4] = (-30 * d + 16 * v0 * D + 3 * a0 * D2) / (2 * D2 * D2);
+  q[5] = (12 * d - 6 * v0 * D - a0 * D2) / (2 * D2 * D2 * D);
+  a.lpD = D; a.lpX = x0; a.lpT = to; a.lpV = vp;
+}
+// avança a troca até `x` m andados desde o começo dela; devolve false quando acabou
+function lcAt(a, x) {
+  const q = a.lq;
+  if (x >= a.lpD) { a.off = a.lpT; a.ol = 0; a.oc = 0; a.lpD = 0; return false; }
+  a.off = q[0] + x * (q[1] + x * (q[2] + x * (q[3] + x * (q[4] + x * q[5]))));
+  a.ol = q[1] + x * (2 * q[2] + x * (3 * q[3] + x * (4 * q[4] + x * 5 * q[5])));
+  a.oc = 2 * q[2] + x * (6 * q[3] + x * (12 * q[4] + x * 20 * q[5]));
+  return true;
+}
+// fração da troca (0..1 da distância D) em que a quíntica chega à fração `f` do deslocamento (smootherstep inversa)
+function lcFrac(f) {
+  let lo = 0, hi = 1;
+  for (let i = 0; i < 14; i++) { const m = (lo + hi) / 2, y = m * m * m * (m * (m * 6 - 15) + 10); if (y < f) lo = m; else hi = m; }
+  return (lo + hi) / 2;
+}
 function footStep(a, vt, dt) {
   let B = a.bk; if (!B) B = a.bk = { ac: 0, f: 1, m: 0, on: false, w: 0, pv: vt, dv: 0 };
   const amax = a.T.acc * TP.accel, v = a.v;
@@ -118,11 +159,11 @@ function footStep(a, vt, dt) {
   if (dt > 0) B.dv += (Math.max(-6, Math.min(0, (vt - B.pv) / dt)) - B.dv) * Math.min(1, dt * 8); B.pv = vt;
   let want = Math.max(-9, Math.min(amax, (vt - v) / (B.m ? 0.22 : 0.45 * B.f) + (v > vt - 0.5 ? B.dv : 0)));
   if (want < -0.5 && !B.on) {                                                      // começa uma freada: sorteia o jeito dela
-    B.on = true; B.d = 0; B.f = 0.75 + rnd() * 0.6; B.m = v > 3 && rnd() < 0.12 ? 1 : 0; B.w = B.m ? 0.2 + rnd() * 0.35 : 0;
+    B.on = true; B.d = 0; B.f = 0.75 + rnd() * 0.6; B.m = v > 3 && rnd() < 0.05 ? 1 : 0; B.w = B.m ? 0.2 + rnd() * 0.35 : 0;
   } else if (want > 0.3 && !B.d) B.on = false;
   if (B.w > 0) { B.w -= dt; if (want > -6) want = Math.max(want, 0); }             // distraído: ainda não tirou o pé (a não ser em emergência)
   if (B.m && B.on && v < 4 && (B.d || vt < v + 0.5)) {                                       // brusco: não alivia — freada constante até o ponto, para de uma vez (balança)
-    if (!B.d) { const k = 5.2 / TP.gap, v2 = vt * vt, g = (v2 + Math.sqrt(v2 * v2 + 4.8 * k * v2)) / (2 * k); B.d = Math.min(5, (v * v) / (2 * Math.max(g, 0.3))); }   // g: a distância que o alvo (stopV) supõe
+    if (!B.d) { const k = KST / TP.gap, v2 = vt * vt, g = (v2 + Math.sqrt(v2 * v2 + 4.8 * k * v2)) / (2 * k); B.d = Math.min(3.5, (v * v) / (2 * Math.max(g, 0.3))); }   // g: a distância que o alvo (stopV) supõe
     want = Math.min(want, -B.d);
   } else {
     B.d = 0;
@@ -413,9 +454,10 @@ class Vehicles {
     // aderência aguenta — aceleração lateral v²·tan(δ)/entre-eixos <= AL (~0,8 g; freio de mão: derrapa, o dobro) —,
     // então o raio mínimo cresce com v² (54 km/h ≈ 30 m, 100 km/h ≈ 100 m); e a tecla enche o volante mais devagar
     // em alta (a 100 km/h, ~3× mais devagar que parado), para corrigir de leve sem guinada.
-    const k = TP.driveSteer || 1, cu = TP.driveCurve || 1, va = Math.abs(v), wb = Math.max(1.2, a.L * 0.6), AL = (T.moto ? 9 : 8) * (hb ? 2 : 1);
-    const smax = Math.min(1, k * (T.moto ? 0.7 : 0.6), Math.atan(k * AL * wb / Math.max(1, va * va)));
-    const fill = 2 * k * dt / (1 + va / 14), back = 5 * dt;
+    // Quanto disso vale é o controle "perda com a velocidade" (sl): 0 = volante igual em qualquer velocidade, 1 = o descrito acima.
+    const k = TP.driveSteer || 1.15, cu = TP.driveCurve || 0.9, sl = TP.driveSpeedLoss ?? 0.55, va = Math.abs(v), wb = Math.max(1.2, a.L * 0.6), AL = (T.moto ? 9 : 8) * (hb ? 2 : 1);
+    const smax = Math.min(1, k * (T.moto ? 0.7 : 0.6), Math.atan(k * AL * wb / Math.max(1, sl * va * va)));
+    const fill = 2 * k * dt / (1 + sl * va / 14), back = 5 * dt;
     if (steer && (f.si || 0) * steer >= 0) f.si = Math.max(-1, Math.min(1, (f.si || 0) + steer * fill));
     else f.si = Math.sign(f.si || 0) * Math.max(0, Math.abs(f.si || 0) - back);     // soltou ou trocou de lado: volta ao centro antes
     const want = Math.sign(f.si) * Math.pow(Math.abs(f.si), cu) * smax, rate = 6 * k;
@@ -429,7 +471,7 @@ class Vehicles {
       const tx = p.tx * dir, tz = p.tz * dir;
       let dyaw = Math.atan2(tx, tz) - a.yaw; dyaw = Math.atan2(Math.sin(dyaw), Math.cos(dyaw));
       if (Math.abs(dyaw) < 0.6) {
-        const ak = TP.driveAssistK ?? 1;   // intensidade (painel): ganho da correção e o teto dela
+        const ak = TP.driveAssistK ?? 0.7;   // intensidade (painel): ganho da correção e o teto dela
         const fix = -dyaw * Math.min(1, ak), lim = smax * Math.min(0.9, 0.6 * ak), ast = Math.max(-lim, Math.min(lim, fix));   // st > 0 vira à direita
         aim = want + ast * (1 - Math.min(1, Math.abs(f.si || 0) * 1.5)) * (1 - Math.abs(dyaw) / 0.6);
       }
@@ -503,7 +545,7 @@ class Vehicles {
     const s1 = Math.max(0.02, Math.min(e.len - 0.5, su + 4 + v * 1.2)), q3 = sample(e, dir > 0 ? s1 : e.len - s1, ag);
     const off = laneOffset(e, lane, false, 0, side), tx = q3.tx * dir, tz = q3.tz * dir;
     const x3 = q3.x - tz * off * q3.sc, z3 = q3.z + tx * off * q3.sc, ch = Math.hypot(x3 - a.x, z3 - a.z);
-    const s0 = Math.max(0.01, Math.min(s1 - 0.01, s1 - Math.max(4, ch * 1.2))), k = Math.max(2, 0.38 * ch);
+    const s0 = Math.max(0.01, Math.min(s1 - 0.01, s1 - Math.max(4, ch * 1.2))), k = Math.max(2, bezK(hx, hz, tx, tz, ch));
     a.fr = null; a.edge = e; a.dir = dir; a.di = di; a.s = s0; a.k = 0; a.lane = lane; a.laneOld = -1; a.off = this.laneOff(e, lane, -1, a); a.ol = 0; a.v = v;
     a.prev.length = 0; a.route.length = 0; a.rEnd = false; a.stopped = false; a.replan = false;
     a.cv = bezPrep({ x0: a.x, z0: a.z, x1: a.x + hx * k, z1: a.z + hz * k, x2: x3 - tx * k, z2: z3 - tz * k, x3, z3, y0: a.y, y3: surfY(e, q3, dir * off * q3.sc), ra: -s0, tot: s1 - s0, from: null, to: e, vc: Math.max(5, v) });
@@ -523,7 +565,7 @@ class Vehicles {
     const s1 = Math.max(0.02, Math.min(e.len - 0.5, su + 5 + T.L / 2)), q3 = sample(e, dir > 0 ? s1 : e.len - s1, ag);
     const off = laneOffset(e, lane, false, 0, this.L.region.side), tx = q3.tx * dir, tz = q3.tz * dir;
     const x3 = q3.x - tz * off * q3.sc, z3 = q3.z + tx * off * q3.sc, y3 = surfY(e, q3, dir * off * q3.sc), ch = Math.hypot(x3 - p.x, z3 - p.z);
-    const s0 = Math.max(0.01, Math.min(s1 - 0.01, s1 - Math.max(6, ch * 1.25))), k = Math.max(2.5, 0.38 * ch);
+    const s0 = Math.max(0.01, Math.min(s1 - 0.01, s1 - Math.max(6, ch * 1.25))), k = Math.max(2.5, bezK(hx, hz, tx, tz, ch));
     const a = this.make(T, e, dir, s0);
     a.lane = lane; a.off = this.laneOff(e, lane, -1, a); a.fac = T.vf; a.v = 0;
     for (let i = e.q[di].length - 1; i >= 0; i--) { const b = e.q[di][i]; if (Math.abs(b.s - s1) < (a.L + b.L) / 2 + 2 && (b.lane === lane || b.laneOld === lane)) this.remove(b); }   // abre lugar na saída
@@ -621,7 +663,7 @@ class Vehicles {
   make(T, e, dir, s) {
     const di = dir > 0 ? 0 : 1, heavy = T.id === 'bus' || T.id === 'truck' || T.id === 'semi';
     const a = { sid: ++SID, T, edge: e, dir, di, s, k: 0, lane: 0, laneOld: -1, cor: false, cl: 0, corT: 0, moT: 0, mo: T.moto ? (rnd() < 0.5 ? -1 : 1) * (0.5 + 0.15 * rnd()) : 0, heavy, v: 0, alive: true, sc: 0, dying: false, hold: null,
-      route: [], rEnd: false, cv: null, sig: false, blk: 0, replan: false, stopped: false, wt: 0, slowT: 0, off: 0, ol: 0, yaw: 0, g: 0, x: 0, y: 0, z: 0, rx: 0, rz: 0, ux: 0, uz: 1, kx: 0, kz: 0, qx: 0, qz: 0, bx: 0, bz: 0, tyaw: 0, lyaw: 0, has: false, ov: false, drv: null,
+      route: [], rEnd: false, cv: null, sig: false, blk: 0, replan: false, stopped: false, wt: 0, slowT: 0, off: 0, ol: 0, oc: 0, lpD: 0, lpX: 0, lpT: 0, lpE: 0, lpV: 0, lq: null, yaw: 0, g: 0, x: 0, y: 0, z: 0, rx: 0, rz: 0, ux: 0, uz: 1, kx: 0, kz: 0, qx: 0, qz: 0, bx: 0, bz: 0, tyaw: 0, lyaw: 0, has: false, ov: false, drv: null,
       bus: T.id === 'bus' ? 150 + rnd() * 350 : 0, dwell: 0, L: T.L, col: null, qi: 0, hx: 0, hz: 0, lcT: rnd() * 1.5, prev: [], pullT: 0, pullG: 0, byp: false };
     a.fac = (0.84 + rnd() * 0.24) * T.vf;
     a.lane = heavy ? e.nd - 1 : (rnd() * e.nd) | 0;
@@ -1319,7 +1361,7 @@ class Vehicles {
           if (hp && pv && pv.edge === fy.en.edge && this.mustStop(a, fy.n, fy.en, hp, dist, now, fy.d - fy.en.edge.len) && dist + 1.2 < gap) { why = 1; gap = dist + 1.2; vl = 0; a.blk = 6; }
         }
         if (nx && nx.vc * TP.speed < vmax) { const vt = nx.vc * TP.speed; vmax = Math.min(vmax, Math.sqrt(vt * vt + 3.2 * Math.max(0, rem - zr))); }   // chega à curva do nó na velocidade dela
-        if (nx && !fast) { let vn = R.ms[nx.edge.cls] * a.fac * TP.speed; if (nx.edge.ramp) vn = Math.min(vn, 12.5); if (vn < vmax) vmax = Math.min(vmax, Math.sqrt(vn * vn + 4 * rem)); } // próximo trecho mais lento: freia antes
+        if (nx && !fast) { let vn = R.ms[nx.edge.cls] * a.fac * TP.speed; if (nx.edge.ramp) vn = Math.min(vn, 12.5); if (vn < vmax) vmax = Math.min(vmax, Math.sqrt(vn * vn + 3 * rem)); } // próximo trecho mais lento: freia antes
         if (!nx && !n.open && n.e.length === 1) vmax = Math.min(vmax, Math.sqrt(9 + 3 * Math.max(0, rem - 4)));
       }
       // qualquer outro veículo (de outro trecho ou sentido) dentro do corredor logo à frente: trata como o da frente
@@ -1371,8 +1413,8 @@ class Vehicles {
       }
       // ---- velocidade: distância segura do que está à frente; nunca avança mais do que o espaço livre
       let vt = vmax;
-      if (kc) { const g = dist + 1.2 - 2.2 * TP.gap; vt = Math.min(vt, stopV(g, 5.2 / TP.gap, 0)); }   // não cabe do outro lado: freia para a retenção desde já, mesmo atrás de quem ainda vai passar
-      if (gap < Infinity && !free) { const g = gap - (a.pullT > now && a.blk === 1 ? a.pullG : (a.T.moto && !(lead && lead.T && !lead.T.moto) ? 1.6 : 2.2) * TP.gap); vt = Math.min(vt, stopV(g, 5.2 / TP.gap, lead && !dv ? leadSeen(a, lead, vl, dt) : vl)); }
+      if (kc) { const g = dist + 1.2 - 2.2 * TP.gap; vt = Math.min(vt, stopV(g, KST / TP.gap, 0)); }   // não cabe do outro lado: freia para a retenção desde já, mesmo atrás de quem ainda vai passar
+      if (gap < Infinity && !free) { const g = gap - (a.pullT > now && a.blk === 1 ? a.pullG : (a.T.moto && !(lead && lead.T && !lead.T.moto) ? 1.6 : 2.2) * TP.gap); vt = Math.min(vt, stopV(g, KST / TP.gap, lead && !dv ? leadSeen(a, lead, vl, dt) : vl)); }
       if (dv) vt = this.driveSpeed(a, dv, vt, vmax, dt, rem, zr, en, free);
       let ds;
       if (dv && (dv.rev || this.driveGear(a, dv, dt))) {
@@ -1403,7 +1445,13 @@ class Vehicles {
         // fila dos que viram como ele; só contorna (`byp`) uma fila que NÃO é dessa conversão, com distância de
         // sobra para voltar à faixa. Caminhão e ônibus ficam na faixa de fora.
         if (a.byp && rem < en.sl + 70) a.byp = false;
-        const need = nx ? nx.need : -1, want = dv ? (need >= 0 ? need : dv.lane) : need >= 0 ? (a.byp ? -1 : need) : nx && nx.pre >= 0 ? nx.pre : a.heavy ? e.nd - 1 : -1;   // dirigido: a faixa da conversão, senão a que o motorista pediu
+        const need = nx ? nx.need : -1;
+        let want = dv ? (need >= 0 ? need : dv.lane) : need >= 0 ? (a.byp ? -1 : need) : nx && nx.pre >= 0 ? nx.pre : a.heavy ? e.nd - 1 : -1;   // dirigido: a faixa da conversão, senão a que o motorista pediu
+        // ANTECIPA: segue em frente para um trecho curto que acaba numa conversão de faixa certa — a troca é feita já
+        // aqui, para a faixa daqui que dá de frente para aquela (no trecho curto não haveria espaço para ela sem pressa)
+        const h2 = a.route[1];
+        if (!dv && need < 0 && nx && nx.st && nx.tl == null && nx.pre < 0 && h2 && h2.need >= 0 && nx.edge.len < 60 + 5 * a.v)
+          for (let l = 0; l < e.nd; l++) if (exitLane(e, l, nx.m, R.side) === h2.need) { want = l; break; }
         if (rem > en.sl + 10) {
           let nl = -1, disc = false;
           if (want >= 0 && want !== a.lane) nl = a.lane + Math.sign(want - a.lane);
@@ -1421,7 +1469,8 @@ class Vehicles {
           if (nl >= 0) {
             // espaço à frente para a manobra: devagar, o carro esterça forte e precisa só do bastante para a frente dele
             // passar ao lado do veículo da frente (larguras ÷ inclinação máxima do caminho); depressa, 12 m
-            const room = Math.max((1.6 + (a.T.moto ? 0 : 0.6)) * TP.gap + 1.2 + ((a.T.W + (lead?.T?.W ?? 1.9)) / 2 + 0.2) / 0.55, Math.min(12, 4 + a.v));
+            const dl = this.laneOff(e, nl, -1, a) - this.laneOff(e, a.lane, -1, a), clr = (a.T.W + (lead?.T?.W ?? 1.9)) / 2 + 0.2;
+            const room = Math.max((1.6 + (a.T.moto ? 0 : 0.6)) * TP.gap + 1.2 + lcLen(a, dl, a.v, Infinity) * lcFrac(Math.min(1, clr / Math.max(0.1, Math.abs(dl)))), Math.min(12, 4 + a.v));
             if (gap > room) {
               // na faixa de destino: ninguém ao lado, e quem vem atrás tem de conseguir frear sem susto (mais folga quanto mais depressa ele vem em relação a mim)
               let free = true;
@@ -1481,7 +1530,7 @@ class Vehicles {
             this.unq(a); a.dir = -a.dir; a.di = 1 - a.di; a.s = 0.01; a.k = a.dir > 0 ? 0 : e.n - 2; e.q[a.di].push(a); a.qi = e.q[a.di].length - 1;
             a.route.length = 0; a.prev.length = 0; a.tp = null; a.rEnd = false; a.slowT = 3; a.laneOld = -1; a.off = this.laneOff(e, a.lane, a.cor ? a.cl : -1, a); a.ol = 0;
             const rb = Math.min(7, e.len * 0.4), p = sample(e, a.dir > 0 ? rb : e.len - rb, a), tx = p.tx * a.dir, tz = p.tz * a.dir, x3 = p.x - tz * a.off * p.sc, z3 = p.z + tx * a.off * p.sc;
-            const k = Math.max(4.5, 0.38 * Math.hypot(x3 - a.x, z3 - a.z)), sy = Math.sin(a.yaw), cy = Math.cos(a.yaw);
+            const sy = Math.sin(a.yaw), cy = Math.cos(a.yaw), k = Math.max(4.5, bezK(sy, cy, tx, tz, Math.hypot(x3 - a.x, z3 - a.z)));
             a.cv = bezPrep({ x0: a.x, z0: a.z, x1: a.x + sy * k, z1: a.z + cy * k, x2: x3 - tx * k, z2: z3 - tz * k, x3, z3, y0: a.y, y3: surfY(e, p, a.dir * a.off * p.sc), ra: 0, tot: rb, from: null, to: e });
           } else if (keep) { a.s = e.len - 0.01; a.v = 0; }
           else { this.remove(a); continue; }
@@ -1520,17 +1569,24 @@ class Vehicles {
         }
       } else {
         const tx = p.tx * a.dir, tz = p.tz * a.dir;
-        // troca de faixa em S: a inclinação lateral (a.ol, metros de lado por metro andado) cresce e diminui aos poucos,
-        // como o volante — uns 3 a 4 s de manobra. Só desloca de lado andando para a frente.
-        const er = to - a.off, mo = a.T.moto ? 1.6 : 1, mx = Math.min(0.55 * mo, Math.max(0.08, 1.5 / Math.max(1, a.v))), cr = mo * mo * mx / Math.max(2, a.v * 1.2);   // manobrando devagar o volante vai até o fim: sai de trás de um carro parado em ~5 m
+        // troca de faixa em S (TROCA DE FAIXA, lcLen): a quíntica de jerk mínimo leva a.off ao alvo pela distância andada
+        // (a.od). Só desloca de lado andando para a frente.
+        const er = to - a.off;
         a.lc = Math.abs(er) > 0.6 && !a.cor ? Math.sign(er) : 0;            // trocando de faixa (+: para a direita): seta
-        if (Math.abs(er) < 0.01 && Math.abs(a.ol) < 0.01) { a.off = to; a.ol = 0; }
-        else if (ds > 0) {
-          const sd = Math.sign(er) * Math.min(mx, Math.sqrt(1.6 * cr * Math.abs(er))), dm = cr * ds;
-          a.ol += Math.min(dm, Math.max(-dm, sd - a.ol));
-          a.off += a.ol * ds;
-          if ((to - a.off) * er < 0) { a.off = to; a.ol = 0; }                           // não passa do meio da faixa
-        }
+        if (a.lpD && Math.abs(a.lpE - a.off) > 1e-4) { a.lpD = 0; a.oc = 0; }  // alguém pôs o carro em outro lugar (troca de trecho, volta à rede): começa do zero
+        const xo = a.od || 0, cap = nx ? Math.max(0, rem - zr - 0.5) : Infinity;   // termina antes da curva do nó
+        if (a.lpD) {
+          const x = xo - a.lpX, dr = a.lpD - x, tg = Math.abs(a.lpT - to) > 1e-3, ve = Math.max(a.v, lcMin(a, 3.5) / lcTau(a, 3.5)), rt = ve / Math.max(0.1, a.lpV);
+          if (tg || rt > 1.3 || rt < 0.65) {   // alvo novo, ou a velocidade mudou muito desde o plano (acelerou: alonga; freou: encurta)
+            lcAt(a, x);
+            const d2 = to - a.off, lim = a.ol * d2 > 1e-6 ? 2.4 * Math.abs(d2) / Math.abs(a.ol) : Infinity;   // alongar a curva com a inclinação que já leva passaria do meio da faixa
+            const Dn = Math.max(0.5, Math.min(tg ? lcLen(a, d2, a.v, cap) : dr * rt, lim, tg ? Infinity : Math.max(dr, cap)));
+            if (tg || Math.abs(Dn - dr) > 0.15 * dr) lcPlan(a, to, Dn, xo, ve); else a.lpV = ve;
+          }
+        } else if (Math.abs(er) > 0.01) lcPlan(a, to, lcLen(a, er, a.v, cap), xo, Math.max(a.v, lcMin(a, 3.5) / lcTau(a, 3.5)));
+        else { a.off = to; a.ol = 0; a.oc = 0; }
+        if (a.lpD) lcAt(a, xo - a.lpX);
+        a.lpE = a.off;
         // e ninguém anda num trilho: um vaivém lento de poucos cm pela distância andada (some perto das pontas do trecho,
         // onde a curva do nó assume)
         const wf = a.T.moto || a.drv ? 0 : Math.min(1, a.s / 8, (e.len - a.s) / 8), od = a.od || 0;
@@ -1634,7 +1690,7 @@ class Vehicles {
         if (SU && a.fr && !T.part) { a.su.st = -a.fr.st; SU[k * 8 + 2] = a.su.st; }
         SV[si * 4] = fx * a.v; SV[si * 4 + 1] = fy * a.v; SV[si * 4 + 2] = fz * a.v; SV[si * 4 + 3] = w;
         if (si >= MAXV) continue;
-        const q = si++ * 16, sw = T.W * 1.75 * s, sl = (T.sl || T.L) * 1.22 * s, so = T.so || 0;
+        const q = si++ * 16, sw = T.W * SH_W * s, sl = (T.sl || T.L) * SH_L * s, so = T.so || 0;
         SH[q] = xx * sw; SH[q + 1] = xy * sw; SH[q + 2] = xz * sw; SH[q + 3] = 0;
         SH[q + 4] = yx; SH[q + 5] = yy; SH[q + 6] = yz; SH[q + 7] = 0;
         SH[q + 8] = fx * sl; SH[q + 9] = fy * sl; SH[q + 10] = fz * sl; SH[q + 11] = 0;
@@ -2251,7 +2307,12 @@ export class Sim {
     pts.push(a.x, a.y, a.z); const nPast = pts.length / 3; pts.push(a.x, a.y, a.z);
     if (!a.fr) seg(a.edge, a.dir, a.off, a.s, Infinity);
     for (const h of a.route) seg(h.edge, h.dir, laneOffset(h.edge, h.lane, false, a.mo, side), 0, Infinity);
-    return { pts: new Float32Array(pts), nPast, info: { kind: KIND[a.T.id], kmh: a.v * 3.6, blk: a.blk | 0, wt: a.wt || 0, ahead: a.route.length, end: !!a.rEnd, pose: [a.x, a.y, a.z, a.yaw, a.g || 0, a.v, a.L, a.wr || 0],
+    // ty/sid/cab: para o interior (câmera C, life/cockpit.js) e o som de dentro dele — tipo, voz, ângulo das rodas
+    // da frente (st, rad), seta (bl: −1 esquerda, +1 direita; ph: fase do pisca) e freio (br); e a carroceria como é
+    // desenhada (h, p, r: sobe/desce, arfagem, rolagem; cr: caimento da pista; dy: rumo do cavalo − rumo do conjunto)
+    // e as acelerações que a cabeça do motorista sente (ax ao longo, ay para a esquerda, m/s²)
+    const su = a.su, lt = a.lt, kp = a.T.kp;
+    return { pts: new Float32Array(pts), nPast, info: { kind: KIND[a.T.id], ty: a.T.id, sid: a.sid, cab: { st: su ? su.st : 0, bl: lt ? lt.b || 0 : 0, ph: lt ? lt.ph : 0, br: lt && lt.h > 0 ? 1 : 0, h: su ? su.h : 0, p: su && !kp ? su.p : 0, r: su ? su.r : 0, cr: a.cr || 0, dy: kp ? wrapPi(a.tyaw - a.yaw) : 0, ax: su ? su.ax : 0, ay: su ? su.ay : 0 }, kmh: a.v * 3.6, blk: a.blk | 0, wt: a.wt || 0, ahead: a.route.length, end: !!a.rEnd, pose: [a.x, a.y, a.z, a.yaw, a.g || 0, a.v, a.L, a.wr || 0],
       trip: a.trip ? { rem: a.trip.tot - a.trip.s, tot: a.trip.tot, s: a.trip.s, off: a.trip.off, done: a.trip.done } : null, drive: a.drv ? this.driveInfo(a, a.drv) : null } };
   }
   // estado de cada semáforo (vermelho/amarelo/verde dos dois tempos) para acender as luzes

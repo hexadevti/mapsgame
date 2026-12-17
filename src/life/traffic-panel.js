@@ -51,7 +51,7 @@ export function initTrafficPanel(panel, debug = []) {
     if (d.type === 'bool') {
       label.innerHTML = `<input type="checkbox" /> <span>${d.name}<br><small>${d.desc}</small></span>`;
       const box = label.querySelector('input');
-      box.addEventListener('change', () => { setTraffic(d.id, box.checked); box.blur(); });
+      box.addEventListener('change', () => { setTraffic(d.id, box.checked); box.blur(); sync(); });   // sync: as que dependem desta
       rows.set(d.id, () => { box.checked = trafficParams[d.id]; });
     } else {
       label.className = 'tp-row';
@@ -63,6 +63,8 @@ export function initTrafficPanel(panel, debug = []) {
       label.addEventListener('dblclick', (e) => { e.preventDefault(); setTraffic(d.id, d.def); rows.get(d.id)(); }); // duplo clique: volta ao padrão
       rows.set(d.id, () => { range.value = trafficParams[d.id]; show(); });
     }
+    const upd = rows.get(d.id), off = d.off, on = d.on && [].concat(d.on);
+    if (off || on) rows.set(d.id, () => { upd(); label.classList.toggle('tp-off', !!(off && trafficParams[off])); label.classList.toggle('tp-hide', !!(on && !on.every((k) => trafficParams[k]))); });
     sec.appendChild(label);
   }
   if (debug.length) {
@@ -107,10 +109,10 @@ export function initTrafficPanel(panel, debug = []) {
   const setOpen = (open) => {
     panel.classList.toggle('hidden', !open);
     clearInterval(timer);
-    if (open) { refresh(); timer = setInterval(refresh, 500); }
+    if (open) { sync(); refresh(); timer = setInterval(refresh, 500); }
   };
   panel.querySelector('[data-close]').addEventListener('click', () => setOpen(false));
   panel.querySelector('[data-respawn]').addEventListener('click', (e) => { e.currentTarget.blur(); respawnTraffic(); });
   panel.querySelector('[data-reset]').addEventListener('click', (e) => { e.currentTarget.blur(); resetTraffic(); sync(); });
-  return { toggle: () => setOpen(panel.classList.contains('hidden')) };
+  return { toggle: () => setOpen(panel.classList.contains('hidden')), get open() { return !panel.classList.contains('hidden'); } };
 }

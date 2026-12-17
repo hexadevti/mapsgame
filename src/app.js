@@ -13,8 +13,10 @@ import { roadsLayer, sidewalkLayer, roadMapLayer, trafficDebugLayer, roadTypeLay
 import { heightsLayer, overtureLayer } from './layers/buildings.js';
 import { parkedLayer } from './life/parked.js';
 import { lightingLayer, powerLayer } from './layers/lighting.js';
-import { lifeLayers, soundLayer, soundHorn, soundUnlock, soundState, trafficFrame, trafficTakePick, trafficSelectedPose, trafficSelected, trafficDebugHide, trafficFollow, trafficWaiting, trafficRoute, startTrip, cancelTrip, trafficDrivePick, trafficTakeDrivePick, trafficDrive, setTraffic, trafficParams } from './life/life.js';
+import { lifeLayers, soundLayer, soundHorn, soundUnlock, soundState, soundCabin, soundRpm, rpmSilent, vehicleMirror, trafficFrame, trafficTakePick, trafficSelectedPose, trafficSelected, trafficDebugHide, trafficFollow, trafficWaiting, trafficRoute, startTrip, cancelTrip, trafficDrivePick, trafficTakeDrivePick, trafficDrive, setTraffic, trafficParams, VEH_LAYER, PARK_LAYER } from './life/life.js';
+import { Cockpit, cockpitSeat } from './life/cockpit.js';
 import { initMinimap } from './minimap.js';
+import { initGps } from './gps.js';
 import { fetchRoutes, searchPlaces, reversePlace } from './life/trip.js';
 import { initTrafficPanel } from './life/traffic-panel.js';
 import { archiLayer, initArchiPanel } from './layers/archi-panel.js';
@@ -117,6 +119,19 @@ sunNear.shadow.mapSize.set(SHADOW_RES, SHADOW_RES);
 sunNear.shadow.bias = 0; sunNear.shadow.normalBias = 0; sunNear.shadow.radius = 0.8;
 sunNear.shadow.autoUpdate = false;
 scene.add(sunNear, sunNear.target);
+// SOMBRA DOS VEÍCULOS: as duas cascatas acima só são refeitas quando a vista muda, então quem anda não pode entrar
+// nelas. Terceira luz (intensidade 0, mesma caixa da cascata de perto) com um mapa só dos veículos (camada VEH_LAYER),
+// refeito todo quadro — barato, só eles são desenhados. O shader (atmosphere.js, aSunShadow) junta os três mapas.
+// O three usa as camadas da câmera principal quando a da sombra só tem a camada 0: as cascatas fixas ligam a
+// camada 1 (vazia) para usarem as próprias camadas e deixarem os veículos de fora.
+camera.layers.enable(VEH_LAYER);
+sun.shadow.camera.layers.enable(1); sunNear.shadow.camera.layers.enable(1);
+const sunVeh = new THREE.DirectionalLight('#ffffff', 0);
+sunVeh.castShadow = true;
+sunVeh.shadow.mapSize.set(SHADOW_RES, SHADOW_RES);
+sunVeh.shadow.bias = 0; sunVeh.shadow.normalBias = 0.02; sunVeh.shadow.radius = 0.8;
+sunVeh.shadow.camera.layers.set(VEH_LAYER); sunVeh.shadow.camera.layers.enable(PARK_LAYER);   // + as caixas de sombra dos estacionados (parked.js, proxyGeo)
+scene.add(sunVeh, sunVeh.target);
 // Hora do dia: o sol segue a hora solar local, a latitude do cenário e a época do ano (declinação de hoje).
 // SUN_DIR = onde o sol está de verdade (céu físico); LIGHT_DIR = de onde vem a luz direta e a sombra
 // (o sol; à noite não há luz direta, só a direção da sombra muda no crepúsculo, quando ela já não aparece).
@@ -178,7 +193,8 @@ function axes(heading, pitch, out = newAxes()) {
 function applyCamera() {
   const { f } = axes(cam.heading, cam.pitch, AX1);
   camera.position.copy(cam.pos);
-  camera.lookAt(tmpV.copy(cam.pos).add(f));
+  if (cam.q) camera.quaternion.copy(cam.q);   // dentro do carro: a cabeça do motorista, com o tombo (rolagem) que o lookAt não tem
+  else camera.lookAt(tmpV.copy(cam.pos).add(f));
   camera.updateMatrixWorld();
 }
 function groundAt(x, z) {
@@ -235,12 +251,13 @@ canvas.addEventListener('pointermove', (e) => {
   const dx = e.clientX - camDrag.x, dy = e.clientY - camDrag.y;
   camDrag.x = e.clientX; camDrag.y = e.clientY;
   if (camDrag.mode === 'look') {
-    cam.heading = (cam.heading + dx * 0.2 + 360) % 360;
-    cam.pitch = Math.max(CAM_MIN_PITCH, Math.min(CAM_MAX_PITCH, cam.pitch - dy * 0.2));
+    const sens = 0.2 * camera.fov / FOV;   // com zoom (câmera de dentro), o olhar gira mais devagar
+    cam.heading = (cam.heading + dx * sens + 360) % 360;
+    cam.pitch = Math.max(CAM_MIN_PITCH, Math.min(CAM_MAX_PITCH, cam.pitch - dy * sens));
   } else if (camDrag.mode === 'pan') {
     // como no Roblox Studio: desliza no plano da tela; o ponto agarrado acompanha o cursor
     const dist = Math.max(5, camDrag.anchor.distanceTo(cam.pos));
-    const k = (2 * Math.tan((FOV * DEG) / 2) * dist) / canvas.clientHeight;
+    const k = (2 * Math.tan((camera.fov * DEG) / 2) * dist) / canvas.clientHeight;
     const { r, u } = axes(cam.heading, cam.pitch);
     cam.pos.addScaledVector(r, -dx * k).addScaledVector(u, dy * k);
     camDrag.anchor.addScaledVector(r, -dx * k).addScaledVector(u, dy * k);
@@ -291,6 +308,7 @@ canvas.addEventListener('wheel', (e) => {
   if (state !== 'exploring') return;
   e.preventDefault();
   const delta = e.deltaY * (e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1);
+  if (vcam?.mode === 'ride') { setRideFov(rideFov * Math.exp(delta * 0.0008)); return; }   // dentro: a roda abre / fecha o campo de visão
   // rolagem contínua (touchpad): reaproveita o ponto de mira por um instante
   const now = performance.now();
   let hit;
@@ -364,12 +382,15 @@ function updateCam(dt) {
 let shadowAt = null;
 const shadowFit = new Map();
 const shRight = new THREE.Vector3(), shUp = new THREE.Vector3(), shP = new THREE.Vector3();
-function fitShadow(light, B, g, force) {
+// busy: a outra cascata já foi refeita neste quadro — esta espera o próximo (a não ser na primeira vez)
+function fitShadow(light, B, g, force, busy) {
   const { f } = axes(cam.heading, 0, AX2);
   const fx = cam.pos.x + f.x * B * 0.45, fz = cam.pos.z + f.z * B * 0.45;
   const fy = world.heightAt(fx, fz) ?? g;
   const prev = shadowFit.get(light);
-  if (!force && prev && Math.hypot(fx - prev.x, fz - prev.z) < B * 0.05 && Math.abs(B - prev.B) < B * 0.15 && Math.abs(fy - prev.y) < Math.max(2, B * 0.03)) return;
+  // anda 12% do lado da caixa antes de refazer (a caixa vai 45% à frente da câmera: ainda sobra chão coberto adiante)
+  if (!force && prev && Math.hypot(fx - prev.x, fz - prev.z) < B * 0.12 && Math.abs(B - prev.B) < B * 0.15 && Math.abs(fy - prev.y) < Math.max(2, B * 0.03)) return false;
+  if (busy && prev) return false;
   const texel = (2 * B) / light.shadow.mapSize.x;
   // a sombra acompanha a luz direta (sol ou lua)
   const right = shRight.crossVectors(UP, LIGHT_DIR);
@@ -388,7 +409,12 @@ function fitShadow(light, B, g, force) {
   light.target.updateMatrixWorld(); light.updateMatrixWorld();
   light.shadow.needsUpdate = true;
   shadowFit.set(light, { x: fx, z: fz, y: fy, B });
+  shadowPend.delete(light);
+  return true;
 }
+// cascatas que ficaram devendo uma refeita (bloco chegou, sol andou): uma por quadro, nunca as duas juntas — refazer
+// as duas no mesmo quadro (milhões de triângulos cada) dava o pico que engasgava o movimento
+const shadowPend = new Set();
 let shadowForceT = 0;
 const shadowSunT = new Map();
 function updateSunAndView(g) {
@@ -398,19 +424,23 @@ function updateSunAndView(g) {
   // carregando: a leva de blocos troca o tempo todo, então espera 1 s entre refeitas (a sombra fica um instante
   // atrasada nas bordas); assentou, volta aos 250 ms
   const force = !shadowAt || (world.changed && now - shadowForceT > (world.loading ? 1000 : 250));
-  if (force) { world.changed = false; shadowForceT = now; sunDirty.clear(); }
+  if (force) { world.changed = false; shadowForceT = now; sunDirty.clear(); shadowPend.add(sunNear).add(sun); }
   shadowAt = true;
   // sol andando (hora correndo: 6°/s): a cascata perto segue a cada 100 ms e a longe a cada 250 ms, nunca as duas
   // no mesmo quadro — refazer as duas (4096²) todo quadro derrubava o FPS
-  let fNear = force, fFar = force;
-  if (!force && sunDirty.size) {
-    if (sunDirty.has(sunNear) && now - (shadowSunT.get(sunNear) ?? 0) > 100) fNear = true;
-    else if (sunDirty.has(sun) && now - (shadowSunT.get(sun) ?? 0) > 250) fFar = true;
+  if (sunDirty.size) {
+    if (sunDirty.has(sunNear) && now - (shadowSunT.get(sunNear) ?? 0) > 100) { sunDirty.delete(sunNear); shadowSunT.set(sunNear, now); shadowPend.add(sunNear); }
+    else if (sunDirty.has(sun) && now - (shadowSunT.get(sun) ?? 0) > 250) { sunDirty.delete(sun); shadowSunT.set(sun, now); shadowPend.add(sun); }
   }
-  if (fNear) { sunDirty.delete(sunNear); shadowSunT.set(sunNear, now); }
-  if (fFar) { sunDirty.delete(sun); shadowSunT.set(sun, now); }
-  fitShadow(sun, Math.min(900, Math.max(160, hAbove * 1.3 + 160)), g, fFar);
-  fitShadow(sunNear, Math.min(160, Math.max(40, hAbove * 0.5 + 40)), g, fNear);
+  // a de perto primeiro (é a que se vê); a de longe, se a de perto não precisou neste quadro
+  const did = fitShadow(sunNear, Math.min(160, Math.max(40, hAbove * 0.5 + 40)), g, shadowPend.has(sunNear), false);
+  fitShadow(sun, Math.min(900, Math.max(160, hAbove * 1.3 + 160)), g, shadowPend.has(sun), did);
+  if (sunVeh.castShadow) {   // a dos veículos segue a caixa da cascata de perto (todo quadro: é só copiar)
+    const a = sunNear.shadow.camera, b = sunVeh.shadow.camera;
+    b.left = a.left; b.right = a.right; b.top = a.top; b.bottom = a.bottom; b.near = a.near; b.far = a.far; b.updateProjectionMatrix();
+    sunVeh.position.copy(sunNear.position); sunVeh.target.position.copy(sunNear.target.position);
+    sunVeh.target.updateMatrixWorld(); sunVeh.updateMatrixWorld();
+  }
   // neblina e planos de corte acompanham a altura
   const far = Math.min(16000, 11000 + hAbove * 1.5);
   scene.fog.near = far * 0.22; scene.fog.far = far;
@@ -510,8 +540,8 @@ const shadowOpt = { on: true, near: true };
 function applyShadows() {
   const on = shadowOpt.on, near = on && shadowOpt.near;
   renderer.shadowMap.enabled = on;
-  sun.castShadow = on; sunNear.castShadow = near;
-  for (const l of [sun, sunNear]) if (!l.castShadow && l.shadow.map) { l.shadow.map.dispose(); l.shadow.map = null; }
+  sun.castShadow = on; sunNear.castShadow = near; sunVeh.castShadow = near;   // a dos veículos vai junto com a de perto: o shader conta os mapas pela ordem (sol, perto, veículos)
+  for (const l of [sun, sunNear, sunVeh]) if (!l.castShadow && l.shadow.map) { l.shadow.map.dispose(); l.shadow.map = null; }
   shadowAt = null; // ao religar, as caixas e os mapas são refeitos na hora
 }
 const shadowLayer = {
@@ -542,6 +572,16 @@ layersPanel.querySelector('.lp-head').after($('time-ctl')); // hora do dia no to
 const toggleLayers = () => layersPanel.classList.toggle('hidden');
 const trafficPanel = initTrafficPanel($('traffic-panel'), [roadMapLayer, trafficDebugLayer].map((l) => ({ ...l, get: () => layers.on.has(l.id), set: (on) => layers.set(l.id, on) })));
 $('layers-btn').addEventListener('click', (e) => { e.currentTarget.blur(); toggleLayers(); });
+// painel de trânsito aberto: o centro da imagem anda para a direita, para o meio do espaço entre a borda do painel e a
+// da tela (setViewOffset desloca a projeção: o clique, o recorte e o que sai na tela continuam batendo). Anda suave.
+let viewShift = 0;
+function updateViewShift(dt) {
+  const el = $('traffic-panel'), W = window.innerWidth, H = window.innerHeight;
+  const want = trafficPanel.open ? Math.max(0, Math.min(W * 0.45, el.getBoundingClientRect().right / 2)) : 0;
+  if (Math.abs(want - viewShift) < 0.5) { const v = camera.view; if (want === viewShift && (viewShift ? v?.enabled && v.fullWidth === W && v.fullHeight === H : !v?.enabled)) return; viewShift = want; }
+  else viewShift += (want - viewShift) * Math.min(1, dt * 8);
+  if (viewShift) camera.setViewOffset(W, H, -viewShift, 0, W, H); else camera.clearViewOffset();
+}
 $('traffic-btn').addEventListener('click', (e) => { e.currentTarget.blur(); trafficPanel.toggle(); });
 const archiPanel = initArchiPanel($('archi-panel'), { get: () => layers.on.has('archi'), set: (on) => layers.set('archi', on) });
 $('archi-btn').addEventListener('click', (e) => { e.currentTarget.blur(); archiPanel.toggle(); });
@@ -580,6 +620,8 @@ window.addEventListener('keydown', (e) => {
   else if (e.code === 'KeyO') setOpts(optsMenu.classList.contains('hidden'));
   else if (e.code === 'KeyF') toggleVcam('follow');
   else if (e.code === 'KeyC') toggleVcam('ride');
+  else if (vcam?.mode === 'ride' && (e.code === 'Equal' || e.code === 'NumpadAdd')) setRideFov(rideFov - 5);       // = aproxima
+  else if (vcam?.mode === 'ride' && (e.code === 'Minus' || e.code === 'NumpadSubtract')) setRideFov(rideFov + 5);  // − abre
   else if (e.code === 'KeyG' && drive && !e.repeat) soundHorn();   // buzina
   else if (e.code === 'KeyK' && !e.repeat) toggleSound();
   else if (drive && !e.repeat && trafficParams.driveGTA && (e.code === 'KeyQ' || e.code === 'KeyE')) trafficDrive({ blink: e.code === 'KeyQ' ? -1 : 1 });   // modo livre: Q/E é a alavanca da seta
@@ -591,12 +633,24 @@ window.addEventListener('keydown', (e) => {
 // dele (botão direito olha em volta). A mesma tecla, Esc, uma tecla de movimento ou perder o veículo solta.
 let vcam = null, vehHintKey = '', tripAuto = false;
 const vehHint = $('veh-hint');
-const VEH_EYE = { cars: [1.22, 0.04], motos: [1.45, -0.1], bus: [2.25, 0.38], trucks: [2.45, 0.34] }; // altura do olho e avanço (× comprimento)
+// campo de visão de dentro (vertical, °): = / − e a roda; fica guardado. Fora do veículo, sempre FOV
+let rideFov = Math.max(30, Math.min(110, +localStorage.getItem('rideFov') || FOV));
+function setRideFov(v) { rideFov = Math.round(Math.max(30, Math.min(110, v)) * 10) / 10; localStorage.setItem('rideFov', rideFov); vehHintKey = null; }
+function updateFov(dt) {
+  const want = vcam?.mode === 'ride' ? rideFov : FOV;
+  if (camera.fov === want) return;
+  camera.fov = Math.abs(want - camera.fov) < 0.05 ? want : camera.fov + (want - camera.fov) * (1 - Math.exp(-dt * 12));
+  camera.updateProjectionMatrix();
+}
+const gps = initGps({ world });   // a tela do GPS de dentro: mapa de verdade
+const cockpit = new Cockpit(vehicleMirror, (p, b, cy) => gps.frame(p, b, trafficRoute(), cy));
+// giro do painel: o do motor que se ouve; sem som, o mesmo câmbio rodando calado
+const rpmGhost = {}, cabRpm = (p, dt) => soundRpm(p.sid) || rpmSilent(rpmGhost, p.ty, p.sid, Math.abs(p.v ?? (p.kmh || 0) / 3.6), p.cab?.ax || 0, p.g || 0, dt); // dentro (C): o olho no banco do motorista de cada tipo e o interior desenhado por cima do mundo
 function stopVcam(back) { if (!vcam) return; stopDrive(); if (back) { const b = vcam.back; cam.pos.copy(b.pos); cam.heading = b.h; cam.pitch = b.p; } vcam = null; camVel.set(0, 0, 0); camZoom.set(0, 0, 0); cam.pitch = Math.max(CAM_MIN_PITCH, Math.min(CAM_MAX_PITCH, cam.pitch)); }
 function toggleVcam(mode) {
   if (vcam?.mode === mode) { stopVcam(); return; }
   const p = trafficSelectedPose(); if (!p) return;
-  vcam = { mode, yaw: 0, pitch: mode === 'follow' ? -16 : -2, dist: vcam?.dist || Math.max(11, p.L * 2.6), h: 180 - p.yaw / DEG, lh: null, lp: 0, back: vcam?.back || { pos: cam.pos.clone(), h: cam.heading, p: cam.pitch } }; // back: a visão de antes, para o Esc
+  vcam = { mode, yaw: 0, pitch: mode === 'follow' ? -16 : cockpitSeat(p.ty, p.left).pitch, dist: vcam?.dist || Math.max(11, p.L * 2.6), h: 180 - p.yaw / DEG, lh: null, lp: 0, back: vcam?.back || { pos: cam.pos.clone(), h: cam.heading, p: cam.pitch } }; // back: a visão de antes, para o Esc
 }
 function updateVcam(dt) {
   const p = trafficSelectedPose(), v = vcam;
@@ -608,17 +662,23 @@ function updateVcam(dt) {
   }
   else for (const c of MOVE_KEYS) if (keys.has(c) && !c.startsWith('Shift')) { stopVcam(); return false; }
   if (v.lh != null) { v.yaw += ((cam.heading - v.lh + 540) % 360) - 180; v.pitch = Math.max(-80, Math.min(40, v.pitch + cam.pitch - v.lp)); } // o que o botão direito girou desde o último quadro
-  let dh = 180 - p.yaw / DEG - v.h; dh -= Math.round(dh / 360) * 360; v.h += dh * (1 - Math.exp(-dt * (v.mode === 'ride' ? 14 : 4)));
-  const ride = v.mode === 'ride', heading = (((v.h + v.yaw) % 360) + 360) % 360, pitch = v.pitch + (ride ? Math.atan(p.g) / DEG * Math.cos(v.yaw * DEG) : 0);
-  const { f } = axes(heading, pitch);
-  if (ride) {
-    const [eye, adv] = VEH_EYE[p.kind] || VEH_EYE.cars, d = adv * p.L;
-    cam.pos.set(p.x + Math.sin(p.yaw) * d, p.y + eye, p.z + Math.cos(p.yaw) * d);
-  } else {
-    v.dist = Math.max(4, Math.min(300, v.dist - camZoom.dot(f)));
-    cam.pos.set(p.x, p.y + 1.3, p.z).addScaledVector(f, -v.dist);
-    const g = groundAt(cam.pos.x, cam.pos.z); if (cam.pos.y < g + 0.6) cam.pos.y = g + 0.6;
+  const ride = v.mode === 'ride';
+  // dentro, a cabeça segue o rumo do que se dirige (na carreta, o cavalo) e se antecipa um pouco para dentro da curva
+  const tgt = ride ? 180 - cockpit.yawOf(p) / DEG - Math.max(-12, Math.min(12, (p.w || 0) * 0.3 / DEG)) : 180 - p.yaw / DEG;
+  let dh = tgt - v.h; dh -= Math.round(dh / 360) * 360; v.h += dh * (1 - Math.exp(-dt * (v.mode === 'ride' ? 14 : 4)));
+  if (ride) {   // a pose desenhada da carroceria (a mesma da visão F) e a cabeça sobre ela; rumo e inclinação saem da cabeça
+    const hd = cockpit.ride(p, dt, v.h, v.yaw, v.pitch); v.pose = p;
+    cam.pos.copy(hd.pos); cam.q = hd.q;
+    const f = tmpV.set(0, 0, -1).applyQuaternion(hd.q);
+    camZoom.set(0, 0, 0); camVel.set(0, 0, 0);
+    cam.heading = v.lh = ((Math.atan2(f.x, -f.z) / DEG) % 360 + 360) % 360; cam.pitch = v.lp = Math.asin(Math.max(-1, Math.min(1, f.y))) / DEG;
+    return true;
   }
+  const heading = (((v.h + v.yaw) % 360) + 360) % 360, pitch = v.pitch + (ride ? Math.atan(p.g) / DEG * Math.cos(v.yaw * DEG) : 0);
+  const { f } = axes(heading, pitch);
+  v.dist = Math.max(4, Math.min(300, v.dist - camZoom.dot(f)));
+  cam.pos.set(p.x, p.y + 1.3, p.z).addScaledVector(f, -v.dist);
+  const g = groundAt(cam.pos.x, cam.pos.z); if (cam.pos.y < g + 0.6) cam.pos.y = g + 0.6;
   camZoom.set(0, 0, 0); camVel.set(0, 0, 0);
   cam.heading = v.lh = heading; cam.pitch = v.lp = pitch;
   return true;
@@ -630,22 +690,6 @@ function updateVcam(dt) {
 // de faixa ou, em mão dupla, ultrapassam pela contramão e voltam. A câmera é a de seguir (ou a de dentro, com C).
 let drive = null;
 const DRIVE_KEYS = { KeyA: { turn: -1 }, KeyD: { turn: 1 }, KeyQ: { lane: -1 }, KeyE: { lane: 1 } };
-const dash = $('drive-dash'), dashEl = (c) => dash.querySelector(c);
-const dashSpeed = dashEl('.dd-speed b'), dashUnit = dashEl('.dd-speed small'), dashL = dashEl('.dd-l'), dashR = dashEl('.dd-r'), dashLimit = dashEl('.dd-limit'), dashLanes = dashEl('.dd-lanes'), dashPedal = dashEl('.dd-pedal'), dashMsg = dashEl('.dd-msg');
-let dashKey = '';
-// opções de direção (acima do limite, passar no vermelho, direção livre): parâmetros do trânsito, valem só para o veículo dirigido
-const driveOpts = $('drive-opts'), driveBoxes = [...driveOpts.querySelectorAll('input[data-tp]')];
-for (const b of driveBoxes) b.addEventListener('change', () => { setTraffic(b.dataset.tp, b.checked); b.blur(); });   // blur: o teclado volta para o carro
-// modo GTA: botão à parte (o carro sai do trilho; as opções de cima deixam de valer e ficam apagadas)
-const gtaBtn = driveOpts.querySelector('.do-gta-btn'), gtaState = gtaBtn.querySelector('b'), railBox = driveOpts.querySelector('.do-rail');
-gtaBtn.addEventListener('click', () => { setTraffic('driveGTA', !trafficParams.driveGTA); gtaBtn.blur(); });
-// sensibilidade e curva do volante (só aparecem com a direção totalmente livre)
-const steerBoxes = [...driveOpts.querySelectorAll('.do-range')].map((box) => {
-  const inp = box.querySelector('input'), val = box.querySelector('b'), id = inp.dataset.tpr, fmt = (v) => v.toFixed(2) + (id === 'driveCurve' ? '' : '×');
-  inp.addEventListener('input', () => { setTraffic(id, +inp.value); val.textContent = fmt(+inp.value); });
-  inp.addEventListener('change', () => inp.blur());
-  return { box, inp, val, id, fmt };
-});
 function startDrive() {
   if (!vcam) toggleVcam('follow');
   if (!vcam) return;
@@ -659,36 +703,9 @@ function updateDrive() {
   const info = drive ? trafficSelected() : null, d = info?.drive;
   if (drive && !d && performance.now() - drive.t > 800) drive = null;   // a simulação já não o dirige (outro veículo escolhido, veículo perdido)
   const on = !!drive && !!d && state === 'exploring';
-  dash.classList.toggle('hidden', !on); driveOpts.classList.toggle('hidden', !on);
-  if (!on) { dashKey = ''; return; }
-  for (const b of driveBoxes) b.checked = !!trafficParams[b.dataset.tp];   // também mudam no painel de trânsito
-  const gta = !!trafficParams.driveGTA;
-  gtaBtn.classList.toggle('on', gta); gtaState.textContent = gta ? 'ligado' : 'desligado'; railBox.classList.toggle('off', gta);
-  driveOpts.querySelector('.do-sub').classList.toggle('hidden', !gta);
-  for (const r of steerBoxes) {
-    r.box.classList.toggle('hidden', !gta || (r.id === 'driveAssistK' && !trafficParams.driveAssist));   // a intensidade só com o ajuste fino ligado
-    if (document.activeElement !== r.inp) { const sv = +(trafficParams[r.id] ?? r.inp.value); if (+r.inp.value !== sv) { r.inp.value = sv; r.val.textContent = r.fmt(sv); } }
-  }
-  const k = d.mph ? 1 / 1.609 : 1, sp = Math.round((d.rev ? d.rkmh : info.kmh) * k), far = d.dist >= 0 ? fmtDist(d.dist) : '';
-  const pedal = d.rev ? 'rev' : d.thr < 0 ? 'brake' : d.auto ? 'auto' : d.thr > 0 ? 'gas' : '';
-  const msg = d.free ? 'Direção livre · <kbd>A</kbd>/<kbd>D</kbd> volante, <kbd>W</kbd>/<kbd>S</kbd> acelera, freia e ré, <kbd>Espaço</kbd> freio de mão' : d.rev ? 'Marcha ré · <kbd>S</kbd> anda para trás, <kbd>W</kbd> freia e engata a frente' : d.deny ? '⛔ Sem espaço para ultrapassar agora'
-    : d.ovt === 1 ? `Ultrapassando · <kbd>${d.left ? 'Q' : 'E'}</kbd> volta para a faixa` : d.ovt === 2 ? 'Voltando para a faixa assim que couber…'
-    : d.turn ? (d.dist >= 0 ? `${d.turn < 0 ? '↰ Esquerda' : '↱ Direita'} em ${far}` + (d.n > 1 ? ` · saída ${d.opt + 1} de ${d.n} (<kbd>${d.turn < 0 ? 'A' : 'D'}</kbd> troca)` : '') : `Seta ligada: sem ${d.turn < 0 ? 'esquerda' : 'direita'} permitida à vista`)
-    : d.auto ? (d.sig ? '🚦 Parando no sinal' : '🛑 Freio automático') : '';
-  const key = [sp, d.blink, d.turn, d.limit, d.lane, d.want, d.nd, d.ow, d.ovt, pedal, msg].join('|');
-  if (key === dashKey) return;
-  dashKey = key;
-  dashSpeed.textContent = sp; dashUnit.textContent = d.mph ? 'mph' : 'km/h'; dashLimit.textContent = d.limit;
-  dashSpeed.classList.toggle('over', sp > d.limit + 2);
-  dashL.className = 'dd-arrow dd-l' + (d.blink < 0 ? ' on' : ''); dashR.className = 'dd-arrow dd-r' + (d.blink > 0 ? ' on' : '');
-  // faixas, da esquerda para a direita de quem dirige: as do seu sentido e, em mão dupla, a da contramão ao lado do eixo
-  const cells = [];
-  for (let l = 0; l < d.nd; l++) cells.push(`<i class="${l === d.lane && !d.ovt ? 'me' : l === d.want ? 'want' : ''}"></i>`);
-  if (!d.ow) cells.unshift(`<i class="opp${d.ovt ? ' me' : ''}"></i>`);
-  if (d.left) cells.reverse();
-  dashLanes.innerHTML = cells.join('');
-  dashPedal.className = 'dd-pedal ' + pedal; dashPedal.textContent = pedal === 'rev' ? 'RÉ' : pedal === 'brake' ? 'FREIO' : pedal === 'auto' ? 'AUTO' : pedal === 'gas' ? 'ACEL' : '—';
-  dashMsg.innerHTML = msg; dashMsg.classList.toggle('hidden', !msg);
+  if (!on) { minimap.drive(null); return; }
+  const k = d.mph ? 1 / 1.609 : 1, sp = Math.round((d.rev ? d.rkmh : info.kmh) * k);
+  minimap.drive({ sp, unit: d.mph ? 'mph' : 'km/h', limit: d.limit, over: sp > d.limit + 2, blink: d.blink });   // velocidade, setas e limite nos cantos do minimapa
 }
 const minimap = initMinimap({ world });
 function updateMinimap(dt) {
@@ -702,13 +719,12 @@ function updateVehHint() {
   if (tripAuto && tr) { if (vcam?.mode !== 'follow') toggleVcam('follow'); if (vcam) tripAuto = false; }
   if (trafficTakePick() && on && !vcam) toggleVcam('follow'); // clique num veículo: já passa a segui-lo (já seguindo ou dentro de outro, troca de veículo e fica no modo)
   const tripTxt = (vcam && trafficWaiting() ? '⏳ Parado: carregando o mapa à frente' + (tr ? ' · ' : '') : '') + (!tr ? '' : tr.done ? '🏁 Você chegou ao destino' : `🧭 Faltam ${fmtDist(tr.rem)} de ${fmtDist(tr.tot)}`);
-  const mode = !on ? '' : drive ? 'drive' : vcam ? vcam.mode : 'sel', key = mode && mode + '|' + tripTxt;
+  const mode = !on ? '' : drive ? 'drive' : vcam ? vcam.mode : 'sel', key = mode && mode !== 'drive' && mode + '|' + tripTxt;   // dirigindo: sem a caixa de instruções
   trafficFollow(!!vcam); trafficDebugHide(!!vcam); // seguindo ou de dentro do veículo, sem os desenhos de depuração na frente
   if (key === vehHintKey) return;
   vehHintKey = key; vehHint.classList.toggle('hidden', !key);
-  vehHint.innerHTML = (tripTxt ? `<b>${tripTxt}</b> · ` : '') + (mode === 'drive' ? '🚗 Dirigindo · <kbd>W</kbd> acelera · <kbd>S</kbd> freia · <kbd>A</kbd> <kbd>D</kbd> seta para a próxima esquina · <kbd>Q</kbd> <kbd>E</kbd> faixa / ultrapassar · <kbd>Esc</kbd> soltar o volante'
-    : mode === 'follow' ? 'Seguindo o veículo · <kbd>F</kbd> soltar · <kbd>C</kbd> câmera do veículo · <kbd>Esc</kbd> voltar · Botão direito: girar · Roda: distância · <kbd>M</kbd> minimapa'
-    : mode === 'ride' ? 'Câmera do veículo · <kbd>C</kbd> soltar · <kbd>F</kbd> seguir · <kbd>Esc</kbd> voltar · Botão direito: olhar em volta · <kbd>M</kbd> minimapa'
+  vehHint.innerHTML = (tripTxt ? `<b>${tripTxt}</b> · ` : '') + (mode === 'follow' ? 'Seguindo o veículo · <kbd>F</kbd> soltar · <kbd>C</kbd> câmera do veículo · <kbd>Esc</kbd> voltar · Botão direito: girar · Roda: distância · <kbd>M</kbd> minimapa'
+    : mode === 'ride' ? `Câmera do veículo · <kbd>C</kbd> soltar · <kbd>F</kbd> seguir · <kbd>Esc</kbd> voltar · Botão direito: olhar em volta · <kbd>=</kbd> <kbd>−</kbd> / roda: campo de visão (${Math.round(rideFov)}°) · <kbd>M</kbd> minimapa`
     : mode ? 'Veículo selecionado · <kbd>F</kbd> seguir · <kbd>C</kbd> câmera do veículo · Botão direito nele: dirigir' : '');
 }
 
@@ -748,13 +764,16 @@ renderer.setAnimationLoop(() => {
   last = now;
   trafficFrame(dt); // relógio do trânsito: antes da câmera que segue o veículo e do desenho dele
   if (state === 'exploring') {
+    cam.q = null;   // só a câmera de dentro rola; quem não a define volta ao lookAt
     if (!(vcam && updateVcam(dt))) updateCam(dt);
+    updateFov(dt);
     adaptResolution(now, rawDt);
     if (timePlay && !trafficWaiting()) { const h = timeH + dt * 0.4; if (h >= 24) wx.day++; setTime(h, false); } // um dia inteiro em 1 minuto
   }
   const g = groundAt(cam.pos.x, cam.pos.z);
   if (world.heightAt(cam.pos.x, cam.pos.z) != null) lastGround = g;
   pmark('cam');
+  updateViewShift(dt);
   applyCamera(); // a matriz da câmera em dia: o mundo monta só o que ela enxerga
   // quadtree: refeito com a câmera andando (até ~15×/s) ou a cada 200 ms parado; na carga, todo quadro
   const pose = cam.pos.x + cam.pos.y * 7 + cam.pos.z * 13 + cam.heading * 17 + cam.pitch * 19;
@@ -781,6 +800,9 @@ renderer.setAnimationLoop(() => {
   let gq = null;
   if (tq && prof.q.length < 4) { gq = glx.createQuery(); glx.beginQuery(tq.TIME_ELAPSED_EXT, gq); }
   renderer.render(scene, camera);
+  const inside = state === 'exploring' && vcam?.mode === 'ride' && vcam.pose;
+  if (inside) cockpit.draw(renderer, camera, vcam.pose, { scene, hemi, sun, rpm: cabRpm(vcam.pose, dt), timeH }, dt);
+  soundCabin(inside ? cockpit.cabin(vcam.pose) : null);   // som de dentro: abafado, o próprio motor pelo cofre
   if (gq) { glx.endQuery(tq.TIME_ELAPSED_EXT); prof.q.push(gq); }
   pmark('render');
   if (prof) {

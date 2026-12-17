@@ -932,12 +932,12 @@ export function junctionCurve(e, dir, en, f, fdir, fen, off, ol, o3, la = 0, lb 
   SC.k = fdir > 0 ? 0 : f.n - 2;
   p = sample(f, fdir > 0 ? rb : f.len - rb, SC);
   const t3x = p.tx * fdir, t3z = p.tz * fdir, x3 = p.x - t3z * o3 * p.sc, z3 = p.z + t3x * o3 * p.sc, y3 = surfY(f, p, fdir * o3 * p.sc), c3 = -fdir * surfK(f, p, fdir * o3 * p.sc);
-  const k = 0.38 * Math.hypot(x3 - x0, z3 - z0);
   const hx = t0x - t0z * ol, hz = t0z + t0x * ol, hn = Math.hypot(hx, hz);
+  const k = bezK(hx / hn, hz / hn, t3x, t3z, Math.hypot(x3 - x0, z3 - z0));
   return bezPrep({ x0, z0, x1: x0 + hx / hn * k, z1: z0 + hz / hn * k, x2: x3 - t3x * k, z2: z3 - t3z * k, x3, z3, y0, y3, c0, c3, ra, tot: ra + rb, from: e, to: f });
 }
 
-// ---- andar sobre a curva (cv: Bézier cúbica x0..x3 / z0..z3; tot = metros de rua que o veículo anda enquanto está nela)
+// ---- andar sobre a curva (cv: pontas x0/z0, x3/z3 e alças x1/z1, x2/z2 — ver CURVA DE TRANSIÇÃO abaixo; tot = metros de rua que o veículo anda enquanto está nela)
 // O veículo anda `tot` metros pela conta da simulação (fila, distância, freio), mas a Bézier tem outro comprimento (lb)
 // e o parâmetro dela NÃO é proporcional ao arco: avançar o parâmetro junto com a distância andada faz a velocidade
 // aparente saltar ao entrar e ao sair da curva e oscilar dentro dela — o tranco que se vê em toda conversão. Aqui a
@@ -948,11 +948,27 @@ export function junctionCurve(e, dir, en, f, fdir, fen, off, ol, o3, la = 0, lb 
 // Curva bem mais curta que o andado (conversão pela faixa de dentro): o meio iria a ~0 (parada aparente); aí a
 // compensação é só parcial (β < 1) — o meio não passa de 60 % da velocidade proporcional, e as pontas aceitam um
 // pequeno salto no lugar disso:  arco(σ) = lb·σ + β·(tot − lb)·(σ − h(σ)).
+//
+// CURVA DE TRANSIÇÃO. Rua de verdade não emenda reta com arco direto: no meio há a espiral (clotoide), em que a
+// curvatura cresce aos poucos de 0 — o motorista gira o volante devagar, sem tranco. A Bézier cúbica emendava a
+// faixa (curvatura 0) com curvatura já cheia na ponta: o rumo do carro mudava de ritmo de uma vez ao entrar e ao
+// sair de toda conversão. Aqui a curva é uma Bézier QUÍNTICA cujos três primeiros pontos (e os três últimos) ficam
+// sobre a tangente da faixa: curvatura 0 nas duas pontas, contínua no meio (G2 com a faixa, como a clotoide).
+//   Q0 = P0, Q1 = P0 + 0,2·(A1 − P0), Q2 = A1, Q3 = A2, Q4 = P3 + 0,2·(A2 − P3), Q5 = P3
+// (A1, A2 = as alças x1/z1, x2/z2 da curva). Com a alça de bezK, o pico de curvatura fica em ~1,04/R do arco de
+// raio R que a concordância do nó supõe (fit, vc) para qualquer ângulo — a cúbica ia de 1,07/R a 2/R.
 const BZN = 32, BZ = { x: 0, z: 0 };
 function bezPt(c, u) {
-  const w = 1 - u, b0 = w * w * w, b1 = 3 * w * w * u, b2 = 3 * w * u * u, b3 = u * u * u;
-  BZ.x = b0 * c.x0 + b1 * c.x1 + b2 * c.x2 + b3 * c.x3; BZ.z = b0 * c.z0 + b1 * c.z1 + b2 * c.z2 + b3 * c.z3;
+  const w = 1 - u, u2 = u * u, w2 = w * w, b0 = w2 * w2 * w, b1 = 5 * w2 * w2 * u, b2 = 10 * w2 * w * u2, b3 = 10 * w2 * u2 * u, b4 = 5 * w * u2 * u2, b5 = u2 * u2 * u;
+  const q1x = c.x0 + 0.2 * (c.x1 - c.x0), q1z = c.z0 + 0.2 * (c.z1 - c.z0), q4x = c.x3 + 0.2 * (c.x2 - c.x3), q4z = c.z3 + 0.2 * (c.z2 - c.z3);
+  BZ.x = b0 * c.x0 + b1 * q1x + b2 * c.x1 + b3 * c.x2 + b4 * q4x + b5 * c.x3; BZ.z = b0 * c.z0 + b1 * q1z + b2 * c.z1 + b3 * c.z2 + b4 * q4z + b5 * c.z3;
   return BZ;
+}
+/** comprimento da alça (x1/z1 a partir de P0, x2/z2 a partir de P3) para rumos unitários t0 (saída) e t3 (chegada)
+ *  e corda `ch`: a que dá o menor pico de curvatura da quíntica para aquele ângulo de conversão */
+export function bezK(t0x, t0z, t3x, t3z, ch) {
+  const th = Math.acos(Math.max(-1, Math.min(1, t0x * t3x + t0z * t3z)));
+  return Math.min(0.42, 0.38 + 0.012 * th * th * th) * ch;   // conversão fechada: alça mais longa abriria a curva para fora da pista estreita
 }
 /** tabela de comprimento de arco da curva (cv.lut, cv.lb); devolve a própria curva */
 export function bezPrep(c) {

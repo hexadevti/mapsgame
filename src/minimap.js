@@ -19,7 +19,9 @@ export function initMinimap({ world }) {
     <button type="button" class="mm-in" title="Aproximar (+)">+</button>
     <button type="button" class="mm-out" title="Afastar (−)">−</button>
     <span class="mm-dist"></span>
-    <span class="mm-attr">© OpenFreeMap © OpenStreetMap</span>`;
+    <span class="mm-attr">© OpenFreeMap © OpenStreetMap</span>
+    <div class="mm-drive hidden"><span class="mm-arrow l">◀</span><span class="mm-arrow r">▶</span>
+      <span class="mm-limit" title="Limite da via">50</span><div class="mm-speed"><b>0</b><small>km/h</small></div></div>`;
   const el = (c) => box.querySelector(c);
   const car = el('.mm-car'), nBtn = el('.mm-n'), distEl = el('.mm-dist');
   let map = null, ready = false, zoom = opt.zoom, shown = false, avail = false, routeT = 0, lastVer = null, tripXZ = null, tripLL = null;
@@ -114,5 +116,16 @@ export function initMinimap({ world }) {
     if (distEl.textContent !== label) distEl.textContent = label;
     if (ready && route && (routeT -= dt) <= 0 && route.ver !== lastVer) { routeT = 1 / ROUTE_HZ; lastVer = route.ver; setRoute(route, pose); }
   }
-  return { update };
+  // dirigindo (app.js: updateDrive): velocidade, setas e o limite da via nos cantos do minimapa; null esconde
+  const dr = el('.mm-drive'), drSp = el('.mm-speed b'), drUnit = el('.mm-speed small'), drLim = el('.mm-limit'), drL = el('.mm-arrow.l'), drR = el('.mm-arrow.r');
+  let drKey = null;
+  function drive(d) {
+    const key = d ? [d.sp, d.unit, d.limit, d.over, d.blink].join('|') : '';
+    if (key === drKey) return;   // o DOM só muda quando algo muda
+    drKey = key; dr.classList.toggle('hidden', !d);
+    if (!d) return;
+    drSp.textContent = d.sp; drSp.classList.toggle('over', d.over); drUnit.textContent = d.unit; drLim.textContent = d.limit;
+    drL.classList.toggle('on', d.blink < 0); drR.classList.toggle('on', d.blink > 0);
+  }
+  return { update, drive };
 }
