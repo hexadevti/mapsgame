@@ -393,19 +393,14 @@ function drawLcd(cl, gear, kmh, clock, moto) {
   }
   t.needsUpdate = true;
 }
-// tela do GPS (desenhada em 256×160, a textura tem o dobro): o mapa de verdade (gps, ver src/gps.js) ou, enquanto
-// ele carrega, quadras de 70 m; a rota e o veículo embaixo, a barra de cima com hora, rumo e velocidade
+// tela do GPS (desenhada em 256×160, a textura tem o dobro): as ruas de verdade (gps, ver src/gps.js) ou, sem ele,
+// quadras de 70 m; a rota e o veículo embaixo, a barra de cima com hora, rumo e velocidade
 const GPS_CAR = (160 - 34 - 22) / (160 - 22);   // altura do veículo na área do mapa (0 topo, 1 base)
 function drawScreen(sc, p, bearing, clock, gps) {
   const { g, t } = sc, W = 256, H = 160;
   g.setTransform(2, 0, 0, 2, 0, 0);
   g.fillStyle = '#0b1320'; g.fillRect(0, 0, W, H);
-  const img = gps?.(p, bearing, GPS_CAR);
-  if (img) {
-    const night = clamp(p.night || 0, 0, 1);   // de noite, o modo escuro dos GPS
-    if (night > 0.5) g.filter = 'invert(0.9) hue-rotate(180deg) saturate(0.7) brightness(0.9)';
-    g.drawImage(img, 0, 22, W, H - 22); g.filter = 'none';
-  } else {
+  if (!gps?.(g, p, bearing, 0, 22, W, H - 22, GPS_CAR, clamp(p.night || 0, 0, 1))) {
   g.save(); g.beginPath(); g.rect(0, 22, W, H - 22); g.clip();
   g.translate(W / 2, H - 34); g.rotate(-bearing * D2R);
   const k = 0.9, Q = 70, ox = ((p.x % Q) + Q) % Q, oz = ((p.z % Q) + Q) % Q;
@@ -446,7 +441,7 @@ function ik(S, H, A, B, pole, out) {   // dois ossos: cotovelo no plano de S, H 
 
 export class Cockpit {
   /** mirrorOf(ty): o vidro do retrovisor externo do modelo de fora (life.js vehicleMirror) */
-  /** gps(p, bearing, carY): o canvas do mapa da tela do GPS (src/gps.js), ou null enquanto carrega */
+  /** gps(g, p, bearing, x0, y0, w, h, carY, night): desenha o mapa da tela do GPS em g (src/gps.js) */
   constructor(mirrorOf, gps) {
     this.mirrorOf = mirrorOf; this.gps = gps;
     this.scene = new THREE.Scene();
@@ -552,7 +547,7 @@ export class Cockpit {
     X.negate(); Z.negate();
     cw.matrixWorld.makeBasis(X, Y, Z).setPosition(E); cw.matrixWorldInverse.copy(cw.matrixWorld).invert();
     const rev = renderer.state.buffers.depth.getReversed(); cw._reversedDepth = ci._reversedDepth = rev;
-    cw.projectionMatrix.makePerspective((ox - m.w / 2) * k, (ox + m.w / 2) * k, (oy + m.h / 2) * k, (oy - m.h / 2) * k, near, camera.far, cw.coordinateSystem, rev);
+    cw.projectionMatrix.makePerspective((ox - m.w / 2) * k, (ox + m.w / 2) * k, (oy + m.h / 2) * k, (oy - m.h / 2) * k, near, Math.min(camera.far, 600), cw.coordinateSystem, rev);   // reflexo: só o entorno (menos objetos a desenhar)
     cw.projectionMatrixInverse.copy(cw.projectionMatrix).invert();
     ci.matrixWorld.multiplyMatrices(this.Mi, cw.matrixWorld); ci.matrixWorldInverse.copy(ci.matrixWorld).invert();
     ci.projectionMatrix.copy(cw.projectionMatrix); ci.projectionMatrixInverse.copy(cw.projectionMatrixInverse);
@@ -601,7 +596,7 @@ export class Cockpit {
     const hh = Math.floor(env.timeH ?? 12), mm = Math.floor(((env.timeH ?? 12) % 1) * 60), clock = String(hh).padStart(2, '0') + ':' + String(mm).padStart(2, '0');
     drawLcd(cl, kmh < 0.5 && !r ? 'N' : gear, o.spd, clock, o.moto);
     if (o.prnd) { const auto = !r || r.auto; o.prnd.forEach((m, i) => { m.visible = auto; set(m, i === 3 && kmh >= 0.5 || i === 0 && kmh < 0.5); }); }
-    if (o.scr && now - o.scrT > 250) { o.scrT = now; drawScreen(o.scr, p, ((180 - this.yawOf(p) / D2R) % 360 + 360) % 360, clock, this.gps); }
+    if (o.scr && now - o.scrT > 125) { o.scrT = now; drawScreen(o.scr, p, ((180 - this.yawOf(p) / D2R) % 360 + 360) % 360, clock, this.gps); }
     if (o.pl) { o.pl.intensity = 0.05 * night; o.ps.intensity = 0.03 * night; }
     // volante: o ângulo das rodas da frente × relação de direção; as mãos o acompanham até ~100° e depois deslizam
     if (o.mount) {
@@ -628,7 +623,7 @@ export class Cockpit {
       this.fr.setFromProjectionMatrix(tD4.multiplyMatrices(oc.projectionMatrix, oc.matrixWorldInverse), oc.coordinateSystem, oc.reversedDepth);
       const vis = o.mirrors.filter((m) => this.fr.intersectsSphere(this.sph.set(tA.setFromMatrixPosition(m.glass.matrixWorld), Math.max(m.w, m.h) * 0.6)));
       if (vis.length) {
-        const todo = now - o.t0 < 100 ? vis : [vis[this.mRR++ % vis.length]];
+        const todo = now - o.t0 < 100 ? vis : (this.mF = (this.mF | 0) + 1) & 1 ? [] : [vis[this.mRR++ % vis.length]];   // um espelho a cada 2 quadros
         const rt = renderer.getRenderTarget(), sm = renderer.shadowMap.autoUpdate; renderer.shadowMap.autoUpdate = false;
         for (const m of o.mirrors) m.glass.visible = false;   // nenhum vidro dentro do próprio reflexo
         for (const m of todo) this.mirror(renderer, env.scene, camera, m);

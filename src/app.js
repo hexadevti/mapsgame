@@ -642,8 +642,8 @@ function updateFov(dt) {
   camera.fov = Math.abs(want - camera.fov) < 0.05 ? want : camera.fov + (want - camera.fov) * (1 - Math.exp(-dt * 12));
   camera.updateProjectionMatrix();
 }
-const gps = initGps({ world });   // a tela do GPS de dentro: mapa de verdade
-const cockpit = new Cockpit(vehicleMirror, (p, b, cy) => gps.frame(p, b, trafficRoute(), cy));
+const gps = initGps({ world });   // a tela do GPS de dentro: as ruas de verdade
+const cockpit = new Cockpit(vehicleMirror, (g, p, b, x0, y0, w, h, cy, night) => gps.draw(g, p, b, trafficRoute(), x0, y0, w, h, cy, night));
 // giro do painel: o do motor que se ouve; sem som, o mesmo câmbio rodando calado
 const rpmGhost = {}, cabRpm = (p, dt) => soundRpm(p.sid) || rpmSilent(rpmGhost, p.ty, p.sid, Math.abs(p.v ?? (p.kmh || 0) / 3.6), p.cab?.ax || 0, p.g || 0, dt); // dentro (C): o olho no banco do motorista de cada tipo e o interior desenhado por cima do mundo
 function stopVcam(back) { if (!vcam) return; stopDrive(); if (back) { const b = vcam.back; cam.pos.copy(b.pos); cam.heading = b.h; cam.pitch = b.p; } vcam = null; camVel.set(0, 0, 0); camZoom.set(0, 0, 0); cam.pitch = Math.max(CAM_MIN_PITCH, Math.min(CAM_MAX_PITCH, cam.pitch)); }
